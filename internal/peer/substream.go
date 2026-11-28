@@ -1,10 +1,10 @@
 package peer
 
 import (
-	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
 	"sync"
 	"time"
 
@@ -14,15 +14,18 @@ import (
 )
 
 // Substream carries length-framed, AEAD-authenticated records on one ordered
-// QUIC stream derived from an authenticated Channel's Noise session.
+// QUIC stream derived from an authenticated Channel's Noise session. It holds
+// zero persistent read/write buffers while idle or backpressured, borrowing
+// pooled packetbuf storage only for the active record in flight.
 type Substream struct {
-	raw      *transport.QUICSubstream
-	cipher   *secure.SubstreamCipher
-	reader   *bufio.Reader
-	sendMu   sync.Mutex
-	readMu   sync.Mutex
-	sendBuf  []byte
-	plainBuf []byte
+	raw        *transport.QUICSubstream
+	cipher     *secure.SubstreamCipher
+	sendMu     sync.Mutex
+	readMu     sync.Mutex
+	hdr        [4]byte
+	hdrRead    uint8
+	pending    *packetbuf.Buffer
+	pendingOff int
 }
 
 func newSubstream(raw *transport.QUICSubstream, session *secure.Session) (*Substream, error) {
@@ -31,13 +34,9 @@ func newSubstream(raw *transport.QUICSubstream, session *secure.Session) (*Subst
 		raw.Close()
 		return nil, err
 	}
-	// Buffer at least one full maximum ciphertext frame so Peek never splits a
-	// record across a read deadline expiration.
-	bufSize := max(128*1024, 4+secure.MaxPlaintext+secure.SubstreamTagSize+1024)
 	return &Substream{
 		raw:    raw,
 		cipher: cipher,
-		reader: bufio.NewReaderSize(raw, bufSize),
 	}, nil
 }
 
@@ -50,19 +49,47 @@ func (s *Substream) SetPriority(urgency int8, incremental bool) {
 func (s *Substream) SetReadDeadline(t time.Time) error  { return s.raw.SetReadDeadline(t) }
 func (s *Substream) SetWriteDeadline(t time.Time) error { return s.raw.SetWriteDeadline(t) }
 func (s *Substream) CloseWrite() error                  { return s.raw.CloseWrite() }
-func (s *Substream) Cancel(code uint64)                 { s.raw.Cancel(code) }
-func (s *Substream) Close() error                       { return s.raw.Close() }
 
-// SendRecord encrypts and writes one record, reporting whether any byte of the
-// framed record was written to the underlying stream before an error occurred.
+func (s *Substream) Cancel(code uint64) {
+	s.raw.Cancel(code)
+	if s.readMu.TryLock() {
+		if s.pending != nil {
+			s.pending.Release()
+			s.pending = nil
+			s.pendingOff = 0
+		}
+		s.hdrRead = 0
+		s.readMu.Unlock()
+	}
+}
+
+func (s *Substream) Close() error {
+	err := s.raw.Close()
+	if s.readMu.TryLock() {
+		if s.pending != nil {
+			s.pending.Release()
+			s.pending = nil
+			s.pendingOff = 0
+		}
+		s.hdrRead = 0
+		s.readMu.Unlock()
+	}
+	return err
+}
+
+// SendRecord encrypts and writes one record using pooled storage, reporting
+// whether any byte was written to the underlying stream before an error occurred.
 func (s *Substream) SendRecord(kind byte, body []byte) (bool, error) {
+	total := 4 + 1 + len(body) + secure.SubstreamTagSize
+	buf := packetbuf.Get(total)
+	defer buf.Release()
+
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	out, err := s.cipher.SealRecord(s.sendBuf[:0], kind, body, &s.plainBuf)
+	out, err := s.cipher.SealRecordInPlace(buf.Data[:0], kind, body)
 	if err != nil {
 		return false, err
 	}
-	s.sendBuf = out
 	n, err := s.raw.Write(out)
 	if err != nil && n == 0 {
 		s.cipher.UndoSeal()
@@ -71,43 +98,117 @@ func (s *Substream) SendRecord(kind byte, body []byte) (bool, error) {
 	return n > 0, err
 }
 
+// SendRecordBatch encrypts and writes a batch of records on a packet substream,
+// packing records into pooled 16 KiB buffers without retaining per-stream slices.
 func (s *Substream) SendRecordBatch(kind byte, bodies [][]byte) error {
 	if len(bodies) == 0 {
 		return nil
 	}
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	out := s.sendBuf[:0]
-	var err error
+
+	const batchCap = 16384
+	buf := packetbuf.Get(batchCap)
+	defer buf.Release()
+
+	used := 0
+	flush := func() error {
+		if used == 0 {
+			return nil
+		}
+		_, err := s.raw.Write(buf.Data[:used])
+		used = 0
+		return err
+	}
+
 	for _, body := range bodies {
-		out, err = s.cipher.SealRecord(out, kind, body, &s.plainBuf)
+		recLen := 4 + 1 + len(body) + secure.SubstreamTagSize
+		if recLen > batchCap {
+			if err := flush(); err != nil {
+				return err
+			}
+			single := packetbuf.Get(recLen)
+			out, err := s.cipher.SealRecordInPlace(single.Data[:0], kind, body)
+			if err != nil {
+				single.Release()
+				return err
+			}
+			_, err = s.raw.Write(out)
+			single.Release()
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if used+recLen > batchCap {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		_, err := s.cipher.SealRecordInPlace(buf.Data[used:used:used+recLen], kind, body)
 		if err != nil {
 			return err
 		}
+		used += recLen
 	}
-	s.sendBuf = out
-	_, err = s.raw.Write(out)
-	return err
+	return flush()
 }
 
 func (s *Substream) ReceiveOwnedRecord() (byte, []byte, *packetbuf.Buffer, error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
-	prefix, err := s.reader.Peek(4)
-	if err != nil {
-		return 0, nil, nil, err
+
+	for s.hdrRead < 4 {
+		n, err := s.raw.Read(s.hdr[s.hdrRead:])
+		s.hdrRead += uint8(n)
+		if s.hdrRead == 4 {
+			break
+		}
+		if err != nil {
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				s.hdrRead = 0
+			}
+			return 0, nil, nil, err
+		}
 	}
-	size := int(binary.BigEndian.Uint32(prefix))
-	if size < 1+secure.SubstreamTagSize || size > secure.MaxPlaintext+secure.SubstreamTagSize {
-		return 0, nil, nil, errors.New("invalid substream frame size")
+
+	if s.pending == nil {
+		size := int(binary.BigEndian.Uint32(s.hdr[:]))
+		if size < 1+secure.SubstreamTagSize || size > secure.MaxPlaintext+secure.SubstreamTagSize {
+			s.hdrRead = 0
+			return 0, nil, nil, errors.New("invalid substream frame size")
+		}
+		s.pending = packetbuf.Get(size)
+		s.pendingOff = 0
 	}
-	framed, err := s.reader.Peek(4 + size)
-	if err != nil {
-		return 0, nil, nil, err
+
+	for s.pendingOff < len(s.pending.Data) {
+		n, err := s.raw.Read(s.pending.Data[s.pendingOff:])
+		s.pendingOff += n
+		if s.pendingOff == len(s.pending.Data) {
+			break
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				if s.pendingOff == 0 {
+					s.pending.Release()
+					s.pending = nil
+				}
+				return 0, nil, nil, err
+			}
+			s.pending.Release()
+			s.pending = nil
+			s.pendingOff = 0
+			s.hdrRead = 0
+			return 0, nil, nil, err
+		}
 	}
-	buf := packetbuf.Get(size)
-	copy(buf.Data, framed[4:4+size])
-	_, _ = s.reader.Discard(4 + size)
+
+	buf := s.pending
+	s.pending = nil
+	s.pendingOff = 0
+	s.hdrRead = 0
+
 	kind, body, err := s.cipher.OpenInPlace(buf.Data)
 	if err != nil {
 		buf.Release()

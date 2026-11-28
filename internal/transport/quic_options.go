@@ -1,14 +1,14 @@
 package transport
 
 const (
-	DefaultQUICInitialStreamWindow     uint64 = 512 << 10
-	DefaultQUICInitialConnectionWindow uint64 = 1 << 20
+	DefaultQUICInitialStreamWindow     uint64 = 64 << 10
+	DefaultQUICInitialConnectionWindow uint64 = 512 << 10
 	DefaultQUICMaxStreamWindow         uint64 = 6 << 20
 	DefaultQUICMaxConnectionWindow     uint64 = 16 << 20
 )
 
 // QUICOptions configures flow-control windows for a QUICHub.
-// Zero fields use the defaults (6 MiB stream / 16 MiB connection max, 512 KiB / 1 MiB initial).
+// Zero fields use the defaults (6 MiB stream / 16 MiB connection max, 64 KiB / 512 KiB initial).
 type QUICOptions struct {
 	InitialStreamReceiveWindow     uint64
 	MaxStreamReceiveWindow         uint64

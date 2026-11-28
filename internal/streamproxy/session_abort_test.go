@@ -195,3 +195,83 @@ func TestCloseAfterBothDirectionsEndedExpiresOnSilentHop(t *testing.T) {
 		t.Fatalf("retained ends = %d, want 0", ends)
 	}
 }
+
+type stalledWriteHop struct {
+	abortTestHop
+	inReader    io.Reader
+	writeGate   chan struct{}
+	writeCalled chan struct{}
+	callOnce    sync.Once
+}
+
+func (h *stalledWriteHop) Read(p []byte) (int, error) {
+	return h.inReader.Read(p)
+}
+
+func (h *stalledWriteHop) Write(p []byte) (int, error) {
+	h.callOnce.Do(func() { close(h.writeCalled) })
+	select {
+	case <-h.writeGate:
+		return len(p), nil
+	case <-h.done:
+		return 0, io.ErrClosedPipe
+	}
+}
+
+func TestAcceptReadsWhileResendBackpressured(t *testing.T) {
+	counters := &Counters{}
+	gen0 := newAbortTestHop(false)
+	e := NewEgress(t.Context(), gen0, func(uint32) {}, counters)
+	defer e.Abort()
+
+	// Retain unacknowledged outgoing bytes so Accept's resend must write them.
+	e.keep.Add([]byte("kept-downstream"), nil, 0)
+
+	inR, inW := io.Pipe()
+	defer inW.Close()
+	gen1 := &stalledWriteHop{
+		abortTestHop: *newAbortTestHop(false),
+		inReader:     inR,
+		writeGate:    make(chan struct{}),
+		writeCalled:  make(chan struct{}),
+	}
+
+	acceptDone := make(chan error, 1)
+	go func() {
+		acceptDone <- e.Accept(gen1, 1, 0, 0, true, func(uint64) error { return nil })
+	}()
+
+	select {
+	case <-gen1.writeCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Accept did not enter resend Write")
+	}
+
+	// Feed incoming data on gen1 while outgoing resend is still backpressured.
+	want := "upstream-live"
+	go func() { _, _ = inW.Write([]byte(want)) }()
+
+	buf := make([]byte, len(want))
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(e, buf)
+		readDone <- err
+	}()
+
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("ReadFull during backpressured resend: %v", err)
+		}
+		if string(buf) != want {
+			t.Fatalf("Read = %q, want %q", buf, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("End.Read blocked behind outgoing resend backpressure")
+	}
+
+	close(gen1.writeGate)
+	if err := <-acceptDone; err != nil {
+		t.Fatalf("Accept error: %v", err)
+	}
+}

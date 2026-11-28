@@ -295,8 +295,9 @@ type SubstreamCipher struct {
 	session *Session
 	send    noise.Cipher
 	recv    noise.Cipher
-	sendAD  []byte
-	recvAD  []byte
+	adLen   int
+	sendAD  [64]byte
+	recvAD  [64]byte
 	sendSeq uint64
 	recvSeq uint64
 }
@@ -324,24 +325,26 @@ func (s *Session) NewSubstreamCipher(streamID uint64) (*SubstreamCipher, error) 
 	copy(rdk[:], rk)
 	fn := cipherFunction(s.suite)
 	adLen := len(s.binding) + 16
-	sendAD := make([]byte, adLen)
-	recvAD := make([]byte, adLen)
-	copy(sendAD, s.binding)
-	copy(recvAD, s.binding)
-	binary.BigEndian.PutUint64(sendAD[len(s.binding):], streamID)
-	binary.BigEndian.PutUint64(recvAD[len(s.binding):], streamID)
-	return &SubstreamCipher{
+	if adLen > 64 {
+		return nil, errors.New("substream binding exceeds AD capacity")
+	}
+	c := &SubstreamCipher{
 		session: s,
 		send:    fn.Cipher(sdk),
 		recv:    fn.Cipher(rdk),
-		sendAD:  sendAD,
-		recvAD:  recvAD,
-	}, nil
+		adLen:   adLen,
+	}
+	copy(c.sendAD[:], s.binding)
+	copy(c.recvAD[:], s.binding)
+	binary.BigEndian.PutUint64(c.sendAD[len(s.binding):], streamID)
+	binary.BigEndian.PutUint64(c.recvAD[len(s.binding):], streamID)
+	return c, nil
 }
 
-// SealRecord appends [4-byte ciphertext length][AEAD(kind || body)] to dst.
+// SealRecordInPlace formats [4-byte ciphertext length][AEAD(kind || body)]
+// directly inside dst, which must have capacity >= 4 + 1 + len(body) + SubstreamTagSize.
 // Callers serialize writes on one SubstreamCipher.
-func (c *SubstreamCipher) SealRecord(dst []byte, kind byte, body []byte, plainScratch *[]byte) ([]byte, error) {
+func (c *SubstreamCipher) SealRecordInPlace(dst []byte, kind byte, body []byte) ([]byte, error) {
 	plainLen := 1 + len(body)
 	if plainLen > MaxPlaintext {
 		return nil, errors.New("invalid substream record size")
@@ -349,22 +352,23 @@ func (c *SubstreamCipher) SealRecord(dst []byte, kind byte, body []byte, plainSc
 	if c.sendSeq >= MaxMessages-1 || time.Since(c.session.created) >= MaxSessionAge {
 		return nil, ErrRekey
 	}
+	total := 4 + plainLen + SubstreamTagSize
+	if cap(dst) < total {
+		return nil, errors.New("insufficient substream seal buffer capacity")
+	}
 	c.sendSeq++
 	seq := c.sendSeq
-	binary.BigEndian.PutUint64(c.sendAD[len(c.sendAD)-8:], seq)
-	if cap(*plainScratch) < plainLen {
-		*plainScratch = make([]byte, plainLen)
-	}
-	plain := (*plainScratch)[:plainLen]
-	plain[0] = kind
-	copy(plain[1:], body)
-	cipherLen := plainLen + SubstreamTagSize
-	dst = binary.BigEndian.AppendUint32(dst, uint32(cipherLen))
-	return c.send.Encrypt(dst, seq, c.sendAD, plain), nil
+	ad := c.sendAD[:c.adLen]
+	binary.BigEndian.PutUint64(ad[c.adLen-8:], seq)
+	buf := dst[:total]
+	binary.BigEndian.PutUint32(buf[0:4], uint32(plainLen+SubstreamTagSize))
+	buf[4] = kind
+	copy(buf[5:5+len(body)], body)
+	return c.send.Encrypt(buf[:4], seq, ad, buf[4:4+plainLen]), nil
 }
 
-// UndoSeal rolls back the last SealRecord sequence number when zero bytes of
-// that record were written to the underlying stream before a deadline expired.
+// UndoSeal rolls back the last SealRecordInPlace sequence number when zero bytes
+// of that record were written to the underlying stream before a deadline expired.
 func (c *SubstreamCipher) UndoSeal() {
 	if c.sendSeq > 0 {
 		c.sendSeq--
@@ -382,8 +386,9 @@ func (c *SubstreamCipher) OpenInPlace(frame []byte) (byte, []byte, error) {
 	}
 	c.recvSeq++
 	seq := c.recvSeq
-	binary.BigEndian.PutUint64(c.recvAD[len(c.recvAD)-8:], seq)
-	plain, err := c.recv.Decrypt(frame[:0], seq, c.recvAD, frame)
+	ad := c.recvAD[:c.adLen]
+	binary.BigEndian.PutUint64(ad[c.adLen-8:], seq)
+	plain, err := c.recv.Decrypt(frame[:0], seq, ad, frame)
 	if err != nil {
 		return 0, nil, err
 	}

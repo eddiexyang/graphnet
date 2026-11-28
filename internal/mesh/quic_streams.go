@@ -698,13 +698,11 @@ func (w *qhopSliceWriter) Write(p []byte) (int, error) {
 }
 
 func (s *qhopStream) ReadFrom(src io.Reader) (int64, error) {
-	reader, ok := src.(interface{ ReadInto(io.Writer) (int, error) })
-	if !ok {
-		return io.CopyBuffer(muxWriterOnly{s}, src, make([]byte, 64*1024))
-	}
+	reader, hasReadInto := src.(interface{ ReadInto(io.Writer) (int, error) })
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	var scratch [qhopMaxChunk]byte
+	buf := packetbuf.Get(qhopMaxChunk)
+	defer buf.Release()
 	var total int64
 	for {
 		room, err := s.waitKeep(1)
@@ -712,15 +710,21 @@ func (s *qhopStream) ReadFrom(src io.Reader) (int64, error) {
 			return total, s.errOr(err)
 		}
 		limit := min(room, qhopMaxChunk)
-		w := qhopSliceWriter{buf: scratch[:limit]}
-		n, readErr := reader.ReadInto(&w)
+		var n int
+		var readErr error
+		if hasReadInto {
+			w := qhopSliceWriter{buf: buf.Data[:limit]}
+			n, readErr = reader.ReadInto(&w)
+		} else {
+			n, readErr = src.Read(buf.Data[:limit])
+		}
 		if n > 0 {
-			committed, writeErr := s.writeOneChunk(scratch[:n])
+			committed, writeErr := s.writeOneChunk(buf.Data[:n])
 			if committed {
 				total += int64(n)
-			} else {
+			} else if hasReadInto {
 				s.mu.Lock()
-				s.leftover = append(s.leftover, scratch[:n]...)
+				s.leftover = append(s.leftover, buf.Data[:n]...)
 				s.mu.Unlock()
 			}
 			if writeErr != nil {
@@ -733,7 +737,7 @@ func (s *qhopStream) ReadFrom(src io.Reader) (int64, error) {
 		if readErr != nil {
 			return total, readErr
 		}
-		if n == 0 {
+		if n == 0 && hasReadInto {
 			return total, io.ErrNoProgress
 		}
 	}
