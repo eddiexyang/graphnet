@@ -36,6 +36,7 @@ type Channel struct {
 	session        *secure.Session
 	sendMu         sync.Mutex
 	sendBuffer     []byte
+	sendMessages   [128][]byte
 	opened         [128][]byte // a received batch's messages while they open
 	unreliable     bool
 	repeatRequest  []byte
@@ -252,7 +253,7 @@ func (c *Channel) SendBatch(ctx context.Context, payloads [][]byte) error {
 		c.sendBuffer = make([]byte, needed)
 	}
 	c.sendBuffer = c.sendBuffer[:needed]
-	var messages [128][]byte
+	messages := c.sendMessages[:len(payloads)]
 	offset := 0
 	for i, payload := range payloads {
 		head := 1 + secure.Overhead + len(payload)
@@ -266,25 +267,28 @@ func (c *Channel) SendBatch(ctx context.Context, payloads [][]byte) error {
 		offset = end
 	}
 	c.sendBuffer = c.sendBuffer[:offset]
-	if err := c.session.SealBatchAppend(messages[:len(payloads)], payloads); err != nil {
+	if err := c.session.SealBatchAppend(messages, payloads); err != nil {
+		clear(messages)
 		return err
 	}
+	var err error
 	if headroom != 0 {
 		// Prefixes and independently authenticated records already occupy
 		// one contiguous allocation.
-		return framed.SendFramedBatch(ctx, c.sendBuffer)
-	}
-	if batch, ok := c.conn.(interface {
+		err = framed.SendFramedBatch(ctx, c.sendBuffer)
+	} else if batch, ok := c.conn.(interface {
 		SendBatch(context.Context, [][]byte) error
 	}); ok {
-		return batch.SendBatch(ctx, messages[:len(payloads)])
-	}
-	for _, message := range messages[:len(payloads)] {
-		if err := c.conn.Send(ctx, message); err != nil {
-			return err
+		err = batch.SendBatch(ctx, messages)
+	} else {
+		for _, message := range messages {
+			if err = c.conn.Send(ctx, message); err != nil {
+				break
+			}
 		}
 	}
-	return nil
+	clear(messages)
+	return err
 }
 func (c *Channel) Receive(ctx context.Context) ([]byte, error) {
 	for {

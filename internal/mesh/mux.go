@@ -495,26 +495,35 @@ func (m *mux) shareLocked() {
 	divisor := int64(max(1, len(consuming)))
 	totalStalled := localStalled
 	if m.g != nil && m.g.mesh != nil {
+		mesh := m.g.mesh
 		delta := int64(len(consuming)) - m.lastConsuming
 		m.lastConsuming = int64(len(consuming))
-		total := m.g.mesh.consumingStreams.Add(delta)
+		muxTotal := mesh.consumingStreams.Add(delta)
+		sdelta := int64(localStalled) - m.lastStalled
+		m.lastStalled = int64(localStalled)
+		muxStalled := mesh.stalledBytes.Add(sdelta)
+		var qConsuming int64
+		var qStalled uint64
+		if mesh.quicBudget != nil {
+			mesh.quicBudget.SetExternal(muxTotal, muxStalled)
+			qConsuming, qStalled, _ = mesh.quicBudget.Stats()
+		}
+		total := muxTotal + qConsuming
 		if defWin < uint64(muxWindow) && total > divisor {
 			divisor = total
 		}
-		sdelta := int64(localStalled) - m.lastStalled
-		m.lastStalled = int64(localStalled)
-		if st := m.g.mesh.stalledBytes.Add(sdelta); st > 0 {
-			totalStalled = uint64(st)
+		if muxStalled > 0 {
+			totalStalled = uint64(muxStalled) + qStalled
 		} else {
-			totalStalled = 0
+			totalStalled = qStalled
 		}
 	}
 	avail := eff
 	if defWin < uint64(muxWindow) {
-		if totalStalled >= eff {
+		if totalStalled >= avail {
 			avail = 0
 		} else {
-			avail = eff - totalStalled
+			avail -= totalStalled
 		}
 	}
 	share := max(muxMaxData, avail/uint64(divisor))
@@ -543,13 +552,17 @@ func (m *mux) close() {
 	m.mu.Lock()
 	m.closed = true
 	if m.g != nil && m.g.mesh != nil {
+		mesh := m.g.mesh
 		if m.lastConsuming != 0 {
-			m.g.mesh.consumingStreams.Add(-m.lastConsuming)
+			mesh.consumingStreams.Add(-m.lastConsuming)
 			m.lastConsuming = 0
 		}
 		if m.lastStalled != 0 {
-			m.g.mesh.stalledBytes.Add(-m.lastStalled)
+			mesh.stalledBytes.Add(-m.lastStalled)
 			m.lastStalled = 0
+		}
+		if mesh.quicBudget != nil {
+			mesh.quicBudget.SetExternal(mesh.consumingStreams.Load(), mesh.stalledBytes.Load())
 		}
 	}
 	for _, s := range m.streams {
@@ -1516,7 +1529,40 @@ func (s *muxStream) TakeChunk() ([]byte, *packetbuf.Buffer, error) {
 func (s *muxStream) RelayTo(hop streamproxy.Hop) (int64, error) {
 	to, ok := hop.(*muxStream)
 	if !ok {
-		return io.CopyBuffer(muxWriterOnly{hop}, s, make([]byte, 64*1024))
+		m := s.m
+		var total int64
+		for {
+			if _, err := s.ReadWindow(); err != nil {
+				if err == io.EOF {
+					return total, nil
+				}
+				return total, err
+			}
+			m.mu.Lock()
+			if len(s.recv) == 0 {
+				m.mu.Unlock()
+				continue
+			}
+			c := s.recv[0]
+			s.recv[0] = recvChunk{}
+			s.recv = s.recv[1:]
+			s.recvBytes -= len(c.data)
+			m.mu.Unlock()
+			if len(c.data) == 0 {
+				c.owner.Release()
+				continue
+			}
+			_, writeErr := hop.Write(c.data)
+			c.owner.Release()
+			if m.g != nil && m.g.mesh != nil {
+				m.g.mesh.relayCopied.Add(uint64(len(c.data)))
+			}
+			if writeErr != nil {
+				return total, writeErr
+			}
+			s.consume(len(c.data))
+			total += int64(len(c.data))
+		}
 	}
 	to.writeMu.Lock()
 	defer to.writeMu.Unlock()

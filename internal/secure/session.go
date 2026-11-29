@@ -370,8 +370,16 @@ func (c *SubstreamCipher) SealRecordInPlace(dst []byte, kind byte, body []byte) 
 // UndoSeal rolls back the last SealRecordInPlace sequence number when zero bytes
 // of that record were written to the underlying stream before a deadline expired.
 func (c *SubstreamCipher) UndoSeal() {
-	if c.sendSeq > 0 {
-		c.sendSeq--
+	c.UndoSealN(1)
+}
+
+// UndoSealN rolls back the last n SealRecordInPlace sequence numbers when zero
+// bytes of a sealed batch were written to the underlying stream.
+func (c *SubstreamCipher) UndoSealN(n uint64) {
+	if c.sendSeq >= n {
+		c.sendSeq -= n
+	} else {
+		c.sendSeq = 0
 	}
 }
 

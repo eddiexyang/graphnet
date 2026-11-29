@@ -23,6 +23,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/peer"
 	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/transport"
+	quic "github.com/eddiexyang/quic-go"
 )
 
 // Receive transfers a packet to the callback. The optional batch callback to
@@ -83,9 +84,10 @@ type Mesh struct {
 	closed         bool
 	linkOptions    link.Options
 	streamWindow       uint64
+	quicBudget         *quic.StreamReceiveBudget
 	preferredTransport model.Transport
-	consumingStreams atomic.Int64
-	stalledBytes     atomic.Int64
+	consumingStreams   atomic.Int64
+	stalledBytes       atomic.Int64
 }
 
 // Options configures transport and mux receive windows for a Mesh.
@@ -119,16 +121,21 @@ func NewWithOptions(parent context.Context, identity ed25519.PrivateKey, host st
 	if err != nil {
 		return nil, err
 	}
-	listener, udp, quic, err := listenTransports(parent, identity, host, port, transport.ListenTCP, opts.QUIC)
+	var quicBudget *quic.StreamReceiveBudget
+	if opts.StreamWindow > 0 && opts.StreamWindow < uint64(muxWindow) {
+		quicBudget = quic.NewStreamReceiveBudget(opts.StreamWindow)
+		opts.QUIC.StreamReceiveBudget = quicBudget
+	}
+	listener, udp, quicHub, err := listenTransports(parent, identity, host, port, transport.ListenTCP, opts.QUIC)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	m := &Mesh{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), ctx: ctx, cancel: cancel, listener: listener, udp: udp, receive: receive, headers: headers, groups: map[key]*group{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, preferredTransport: opts.PreferredTransport}
+	m := &Mesh{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), ctx: ctx, cancel: cancel, listener: listener, udp: udp, receive: receive, headers: headers, groups: map[key]*group{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, quicBudget: quicBudget, preferredTransport: opts.PreferredTransport}
 	m.extensionSlots = make(chan struct{}, 4)
 	m.dns = newEndpointDNS()
 	m.tcp = listener
-	m.quic = quic
+	m.quic = quicHub
 	m.punches = map[punchKey]*transport.PunchMux{}
 	m.punchDials = map[punchKey]*punchDial{}
 	m.tls = tlsConfig

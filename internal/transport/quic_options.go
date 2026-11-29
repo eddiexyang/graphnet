@@ -1,19 +1,20 @@
 package transport
 
+import quic "github.com/eddiexyang/quic-go"
+
 const (
-	DefaultQUICInitialStreamWindow     uint64 = 64 << 10
-	DefaultQUICInitialConnectionWindow uint64 = 512 << 10
-	DefaultQUICMaxStreamWindow         uint64 = 6 << 20
-	DefaultQUICMaxConnectionWindow     uint64 = 16 << 20
+	DefaultQUICInitialStreamWindow uint64 = 64 << 10
+	DefaultQUICMaxStreamWindow     uint64 = 6 << 20
+	DefaultQUICMaxConnectionWindow uint64 = 16 << 20
 )
 
 // QUICOptions configures flow-control windows for a QUICHub.
-// Zero fields use the defaults (6 MiB stream / 16 MiB connection max, 64 KiB / 512 KiB initial).
 type QUICOptions struct {
 	InitialStreamReceiveWindow     uint64
 	MaxStreamReceiveWindow         uint64
 	InitialConnectionReceiveWindow uint64
 	MaxConnectionReceiveWindow     uint64
+	StreamReceiveBudget            *quic.StreamReceiveBudget
 }
 
 func (o QUICOptions) normalize() QUICOptions {
@@ -33,7 +34,7 @@ func (o QUICOptions) normalize() QUICOptions {
 		o.InitialStreamReceiveWindow = o.MaxStreamReceiveWindow
 	}
 	if o.InitialConnectionReceiveWindow == 0 {
-		o.InitialConnectionReceiveWindow = DefaultQUICInitialConnectionWindow
+		o.InitialConnectionReceiveWindow = o.MaxConnectionReceiveWindow
 	}
 	if o.InitialConnectionReceiveWindow > o.MaxConnectionReceiveWindow {
 		o.InitialConnectionReceiveWindow = o.MaxConnectionReceiveWindow

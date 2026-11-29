@@ -399,6 +399,16 @@ type Counters struct {
 // Retained reports the bytes the Agent's ends keep now.
 func (c *Counters) Retained() uint64 { return c.retained.total() }
 
+// SetRetainedLimit bounds the total bytes retained across all session ends.
+func (c *Counters) SetRetainedLimit(limit uint64) {
+	if c == nil || limit == 0 {
+		return
+	}
+	c.retained.mu.Lock()
+	c.retained.limit = limit
+	c.retained.mu.Unlock()
+}
+
 // OpenChain opens a chain of generation gen whose downstream bytes start at
 // down and upstream bytes at up.
 // It returns the offset from which the chain carries the downstream bytes:
@@ -518,6 +528,12 @@ func newEnd(parent context.Context, counters *Counters) *End {
 	ctx, cancel := context.WithCancel(parent)
 	e := &End{ctx: ctx, cancel: cancel, keep: NewKeep(), counters: counters}
 	if counters != nil {
+		counters.retained.mu.Lock()
+		lim := counters.retained.limit
+		counters.retained.mu.Unlock()
+		if lim > 0 && lim < e.keep.limit {
+			e.keep.limit = lim
+		}
 		e.keep.budget = &counters.retained
 		e.keep.budget.join()
 	}
@@ -1414,10 +1430,11 @@ func (l *localSource) Read(p []byte) (int, error) {
 func (l *localSource) ReadInto(dst io.Writer) (int, error) {
 	reader, ok := l.conn.(interface{ ReadInto(io.Writer) (int, error) })
 	if !ok {
-		buf := make([]byte, RoomOf(dst, 64<<10))
-		n, err := l.Read(buf)
+		buf := packetbuf.Get(RoomOf(dst, 16<<10))
+		defer buf.Release()
+		n, err := l.Read(buf.Data)
 		if n > 0 {
-			dst.Write(buf[:n])
+			dst.Write(buf.Data[:n])
 		}
 		return n, err
 	}
@@ -1446,6 +1463,16 @@ func (r *onceReader) Read(p []byte) (int, error) {
 	n := copy(p, r.p)
 	r.p = r.p[n:]
 	return n, nil
+}
+
+func (r *onceReader) ReadInto(dst io.Writer) (int, error) {
+	if len(r.p) == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(r.p), RoomOf(dst, len(r.p)))
+	written, err := dst.Write(r.p[:n])
+	r.p = r.p[written:]
+	return written, err
 }
 
 // RelayHops passes a chain on between two hops at a relay, which keeps no

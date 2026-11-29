@@ -77,6 +77,61 @@ func (s *Substream) Close() error {
 	return err
 }
 
+var substreamBatchPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, (64<<10)+8*(4+1+secure.SubstreamTagSize))
+		return &b
+	},
+}
+
+// SendRecordChunks encrypts and writes a sequence of records in a single
+// underlying stream Write call using pooled storage, reporting whether any byte
+// was written before an error occurred.
+func (s *Substream) SendRecordChunks(kind byte, bodies [][]byte) (bool, error) {
+	if len(bodies) == 0 {
+		return false, nil
+	}
+	if len(bodies) == 1 {
+		return s.SendRecord(kind, bodies[0])
+	}
+	total := 0
+	for _, body := range bodies {
+		total += 4 + 1 + len(body) + secure.SubstreamTagSize
+	}
+	var raw []byte
+	var pooled *[]byte
+	if bp := substreamBatchPool.Get().(*[]byte); len(*bp) >= total {
+		pooled = bp
+		raw = (*bp)[:total]
+	} else {
+		substreamBatchPool.Put(bp)
+		raw = make([]byte, total)
+	}
+	if pooled != nil {
+		defer substreamBatchPool.Put(pooled)
+	}
+
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	used := 0
+	var sealed uint64
+	for _, body := range bodies {
+		recLen := 4 + 1 + len(body) + secure.SubstreamTagSize
+		if _, err := s.cipher.SealRecordInPlace(raw[used:used:used+recLen], kind, body); err != nil {
+			s.cipher.UndoSealN(sealed)
+			return false, err
+		}
+		used += recLen
+		sealed++
+	}
+	n, err := s.raw.Write(raw[:used])
+	if err != nil && n == 0 {
+		s.cipher.UndoSealN(sealed)
+		return false, err
+	}
+	return n > 0, err
+}
+
 // SendRecord encrypts and writes one record using pooled storage, reporting
 // whether any byte was written to the underlying stream before an error occurred.
 func (s *Substream) SendRecord(kind byte, body []byte) (bool, error) {

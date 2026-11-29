@@ -18,12 +18,20 @@ import (
 
 const (
 	qhopMaxChunk     = muxMaxData
+	qhopMaxBatch     = 64 << 10
 	qhopAckThreshold = 64 << 10
 	qhopFinEnd       = 1 << 0
 
 	qerrHopReset     uint64 = 1
 	qerrSessionAbort uint64 = 2
 )
+
+var qhopBatchPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, qhopMaxBatch)
+		return &b
+	},
+}
 
 // QUICStreamsReady registers a Link whose native QUIC substreams are ready.
 func (g *group) QUICStreamsReady(l *link.Link) {
@@ -578,7 +586,10 @@ func (s *qhopStream) waitKeep(need int) (int, error) {
 	}
 }
 
-func (s *qhopStream) writeOneChunk(chunk []byte) (bool, error) {
+func (s *qhopStream) writeChunks(data []byte) (bool, error) {
+	if len(data) == 0 {
+		return false, nil
+	}
 	s.mu.Lock()
 	if s.err != nil {
 		err := s.err
@@ -600,24 +611,43 @@ func (s *qhopStream) writeOneChunk(chunk []byte) (bool, error) {
 		}
 	}
 
+	var chunksBuf [8][]byte
+	chunks := chunksBuf[:0]
+	for rem := data; len(rem) > 0; {
+		n := min(len(rem), qhopMaxChunk)
+		chunks = append(chunks, rem[:n])
+		rem = rem[n:]
+	}
+
 	committed := false
 	if keep != nil {
 		// Commit to session retention before bytes can reach the wire so the
 		// far end can never observe bytes outside Keep's bounds.
-		buf := packetbuf.Get(muxDataHeader + len(chunk))
+		var bufsBuf [8]*packetbuf.Buffer
+		bufs := bufsBuf[:0]
+		for _, chunk := range chunks {
+			buf := packetbuf.Get(muxDataHeader + len(chunk))
+			copy(buf.Data[muxDataHeader:muxDataHeader+len(chunk)], chunk)
+			bufs = append(bufs, buf)
+		}
 		s.mu.Lock()
 		if s.err != nil {
 			err := s.err
 			s.mu.Unlock()
-			buf.Release()
+			for _, buf := range bufs {
+				buf.Release()
+			}
 			return false, err
 		}
-		payload := buf.Data[muxDataHeader : muxDataHeader+len(chunk)]
-		copy(payload, chunk)
-		keep.Add(payload, buf, muxDataHeader)
-		s.sendNext += uint64(len(chunk))
+		for i, chunk := range chunks {
+			buf := bufs[i]
+			keep.Add(buf.Data[muxDataHeader:muxDataHeader+len(chunk)], buf, muxDataHeader)
+		}
+		s.sendNext += uint64(len(data))
 		s.mu.Unlock()
-		buf.Release()
+		for _, buf := range bufs {
+			buf.Release()
+		}
 		committed = true
 	} else {
 		s.mu.Lock()
@@ -626,15 +656,34 @@ func (s *qhopStream) writeOneChunk(chunk []byte) (bool, error) {
 			s.mu.Unlock()
 			return false, err
 		}
-		s.sendNext += uint64(len(chunk))
+		s.sendNext += uint64(len(data))
 		s.mu.Unlock()
 	}
 
-	sentAny, err := s.sub.SendRecord(link.QHopRecordData, chunk)
+	var sentAny bool
+	var err error
+	if len(chunks) == 1 {
+		sentAny, err = s.sub.SendRecord(link.QHopRecordData, chunks[0])
+	} else if bs, ok := s.sub.(interface {
+		SendRecordChunks(kind byte, bodies [][]byte) (bool, error)
+	}); ok {
+		sentAny, err = bs.SendRecordChunks(link.QHopRecordData, chunks)
+	} else {
+		for _, chunk := range chunks {
+			sent, werr := s.sub.SendRecord(link.QHopRecordData, chunk)
+			if sent {
+				sentAny = true
+			}
+			if werr != nil {
+				err = werr
+				break
+			}
+		}
+	}
 	if err != nil {
 		if keep == nil && !sentAny && errors.Is(err, os.ErrDeadlineExceeded) {
 			s.mu.Lock()
-			s.sendNext -= uint64(len(chunk))
+			s.sendNext -= uint64(len(data))
 			s.mu.Unlock()
 			return false, os.ErrDeadlineExceeded
 		}
@@ -654,8 +703,8 @@ func (s *qhopStream) writeOneChunk(chunk []byte) (bool, error) {
 		}
 		return committed, retErr
 	}
-	s.l.AddTX(uint64(len(chunk)))
-	s.tx.Add(uint64(len(chunk)))
+	s.l.AddTX(uint64(len(data)))
+	s.tx.Add(uint64(len(data)))
 	return true, nil
 }
 
@@ -668,8 +717,8 @@ func (s *qhopStream) Write(p []byte) (int, error) {
 		if err != nil {
 			return written, s.errOr(err)
 		}
-		n := min(len(p), room, qhopMaxChunk)
-		committed, err := s.writeOneChunk(p[:n])
+		n := min(len(p), room, qhopMaxBatch)
+		committed, err := s.writeChunks(p[:n])
 		if committed {
 			written += n
 		}
@@ -701,30 +750,31 @@ func (s *qhopStream) ReadFrom(src io.Reader) (int64, error) {
 	reader, hasReadInto := src.(interface{ ReadInto(io.Writer) (int, error) })
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	buf := packetbuf.Get(qhopMaxChunk)
-	defer buf.Release()
+	bp := qhopBatchPool.Get().(*[]byte)
+	defer qhopBatchPool.Put(bp)
+	buf := *bp
 	var total int64
 	for {
 		room, err := s.waitKeep(1)
 		if err != nil {
 			return total, s.errOr(err)
 		}
-		limit := min(room, qhopMaxChunk)
+		limit := min(room, qhopMaxBatch)
 		var n int
 		var readErr error
 		if hasReadInto {
-			w := qhopSliceWriter{buf: buf.Data[:limit]}
+			w := qhopSliceWriter{buf: buf[:limit]}
 			n, readErr = reader.ReadInto(&w)
 		} else {
-			n, readErr = src.Read(buf.Data[:limit])
+			n, readErr = src.Read(buf[:limit])
 		}
 		if n > 0 {
-			committed, writeErr := s.writeOneChunk(buf.Data[:n])
+			committed, writeErr := s.writeChunks(buf[:n])
 			if committed {
 				total += int64(n)
 			} else if hasReadInto {
 				s.mu.Lock()
-				s.leftover = append(s.leftover, buf.Data[:n]...)
+				s.leftover = append(s.leftover, buf[:n]...)
 				s.mu.Unlock()
 			}
 			if writeErr != nil {

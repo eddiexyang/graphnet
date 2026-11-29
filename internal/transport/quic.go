@@ -10,6 +10,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"net"
 	"net/netip"
 	"net/url"
@@ -37,7 +38,7 @@ const (
 	quicIDSize   = 16
 	quicIDPrefix = 'Q'
 	// quicQueue bounds the datagrams waiting for QUIC's reader.
-	quicQueue = 4096
+	quicQueue = 1024
 	// A knock opens QUIC to its sender's address for quicKnockLife: 8-byte
 	// ChaCha20-masked Unix time, 12 random nonce bytes, then quicKnockMAC
 	// bytes of HMAC-SHA256 keyed by the receiver's identity. Without one, a
@@ -158,6 +159,8 @@ type QUICHub struct {
 	cancel    context.CancelFunc
 	opts      QUICOptions
 	ids       quicIDs
+	admitMAC  hash.Hash
+	admitSum  [sha256.Size]byte
 	// knockKey is the key of knocks toward this Agent; knocks holds when each
 	// knocking address may start a connection until. The hub's lock guards it.
 	knockKey [32]byte
@@ -171,6 +174,21 @@ func quicKey(secret []byte, label string) (key [32]byte) {
 	return key
 }
 
+// verifyID checks a QUIC connection ID using the hub's reusable HMAC state.
+// The hub's lock is held.
+func (q *QUICHub) verifyID(id []byte) bool {
+	if len(id) != quicIDSize || id[0] != quicIDPrefix {
+		return false
+	}
+	if q.admitMAC == nil {
+		q.admitMAC = hmac.New(sha256.New, q.ids.key[:])
+	}
+	q.admitMAC.Reset()
+	q.admitMAC.Write(id[:quicIDRandom])
+	q.admitMAC.Sum(q.admitSum[:0])
+	return subtle.ConstantTimeCompare(q.admitSum[:quicIDSize-quicIDRandom], id[quicIDRandom:]) == 1
+}
+
 // admit reports a datagram for QUIC: one toward a connection ID this Agent
 // made, or an Initial from an address that knocked. The hub's lock is held.
 func (q *QUICHub) admit(raw []byte, remote netip.AddrPort, now time.Time) bool {
@@ -178,12 +196,12 @@ func (q *QUICHub) admit(raw []byte, remote netip.AddrPort, now time.Time) bool {
 		return false
 	}
 	if raw[0]&0x80 == 0 {
-		return q.ids.verify(raw[1 : 1+quicIDSize])
+		return q.verifyID(raw[1 : 1+quicIDSize])
 	}
 	if len(raw) < 6 || binary.BigEndian.Uint32(raw[1:5]) != uint32(quic.Version1) {
 		return false
 	}
-	if size := int(raw[5]); size == quicIDSize && len(raw) >= 6+size && q.ids.verify(raw[6:6+size]) {
+	if size := int(raw[5]); size == quicIDSize && len(raw) >= 6+size && q.verifyID(raw[6:6+size]) {
 		return true
 	}
 	initial := raw[0]&0x30 == 0
@@ -263,7 +281,7 @@ func (h *UDP) EnableQUIC(identity ed25519.PrivateKey, options ...QUICOptions) (*
 	copy(resetKey[:], reset)
 	ctx, cancel := context.WithCancel(context.Background())
 	q := &QUICHub{udp: h, opts: opts, engines: map[*net.UDPConn]*quic.Transport{}, sockets: map[*net.UDPConn]*quicSocket{}, slots: make(chan struct{}, 512), accepted: make(chan *QUIC), cancel: cancel, knocks: map[netip.AddrPort]time.Time{}}
-	q.ids = quicIDs{key: quicKey(identity.Seed(), "GraphNet QUIC connection ID v1")}
+	q.ids = newQuicIDs(quicKey(identity.Seed(), "GraphNet QUIC connection ID v1"))
 	q.knockKey = quicKey(identity.Public().(ed25519.PublicKey), quicKnockLabel)
 	for _, socket := range h.sockets {
 		setUDPSocketBuffers(socket)
@@ -371,13 +389,23 @@ func installBBRv1(conn *quic.Conn) {
 
 func quicConfig(opts QUICOptions) *quic.Config {
 	opts = opts.normalize()
+	maxStreams := int64(4096)
+	if opts.StreamReceiveBudget != nil && opts.MaxConnectionReceiveWindow <= DefaultQUICMaxConnectionWindow {
+		maxStreams = 384
+	}
+	var reservedConn uint64
+	if opts.StreamReceiveBudget == nil && opts.MaxConnectionReceiveWindow >= 4<<20 {
+		reservedConn = opts.MaxConnectionReceiveWindow / 4
+	}
 	return &quic.Config{Versions: []quic.Version{quic.Version1},
 		HandshakeIdleTimeout: 5 * time.Second, MaxIdleTimeout: 15 * time.Second, KeepAlivePeriod: 5 * time.Second,
-		MaxIncomingStreams: 4096, MaxIncomingUniStreams: -1,
-		InitialStreamReceiveWindow:     opts.InitialStreamReceiveWindow,
-		MaxStreamReceiveWindow:         opts.MaxStreamReceiveWindow,
-		InitialConnectionReceiveWindow: opts.InitialConnectionReceiveWindow,
-		MaxConnectionReceiveWindow:     opts.MaxConnectionReceiveWindow,
+		MaxIncomingStreams: maxStreams, MaxIncomingUniStreams: -1,
+		InitialStreamReceiveWindow:      opts.InitialStreamReceiveWindow,
+		MaxStreamReceiveWindow:          opts.MaxStreamReceiveWindow,
+		InitialConnectionReceiveWindow:  opts.InitialConnectionReceiveWindow,
+		MaxConnectionReceiveWindow:      opts.MaxConnectionReceiveWindow,
+		StreamReceiveWindowBudget:       opts.StreamReceiveBudget,
+		ReservedConnectionReceiveWindow: reservedConn,
 	}
 }
 
@@ -554,7 +582,19 @@ type quicSocket struct {
 	expired  chan struct{}
 	// changed is closed and replaced when the read deadline changes, so a
 	// blocked read takes the new one.
-	changed chan struct{}
+	changed    chan struct{}
+	lastRemote netip.AddrPort
+	lastAddr   *net.UDPAddr
+}
+
+func (s *quicSocket) udpAddr(remote netip.AddrPort) *net.UDPAddr {
+	if s.lastAddr != nil && s.lastRemote == remote {
+		return s.lastAddr
+	}
+	addr := net.UDPAddrFromAddrPort(remote)
+	s.lastRemote = remote
+	s.lastAddr = addr
+	return addr
 }
 
 // pass hands a datagram to QUIC, dropping it when QUIC's queue is full.
@@ -580,7 +620,7 @@ func (s *quicSocket) ReadFrom(raw []byte) (int, net.Addr, error) {
 		case p := <-s.incoming:
 			n := copy(raw, p.buffer.Data)
 			p.buffer.Release()
-			return n, net.UDPAddrFromAddrPort(p.remote), nil
+			return n, s.udpAddr(p.remote), nil
 		case <-s.done:
 			return 0, nil, net.ErrClosed
 		case <-expired:
@@ -629,7 +669,7 @@ func (s *quicSocket) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
 			ms[0].N = copy(ms[0].Buffers[0], p.buffer.Data)
 			ms[0].NN = 0
 			ms[0].Flags = 0
-			ms[0].Addr = net.UDPAddrFromAddrPort(p.remote)
+			ms[0].Addr = s.udpAddr(p.remote)
 			p.buffer.Release()
 			count := 1
 			for count < len(ms) {
@@ -638,7 +678,7 @@ func (s *quicSocket) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
 					ms[count].N = copy(ms[count].Buffers[0], p.buffer.Data)
 					ms[count].NN = 0
 					ms[count].Flags = 0
-					ms[count].Addr = net.UDPAddrFromAddrPort(p.remote)
+					ms[count].Addr = s.udpAddr(p.remote)
 					p.buffer.Release()
 					count++
 				default:
@@ -696,7 +736,20 @@ func (s *quicSocket) SetReadDeadline(t time.Time) error {
 // Every local connection ID is quicIDPrefix, 7 random bytes and a MAC of
 // those 8 under a key of this Agent's identity, so the hub passes QUIC only
 // datagrams toward IDs it made and a stranger's guess gets no answer.
-type quicIDs struct{ key [32]byte }
+type quicIDs struct {
+	key  [32]byte
+	pool *sync.Pool
+}
+
+func newQuicIDs(key [32]byte) quicIDs {
+	k := key
+	return quicIDs{
+		key: k,
+		pool: &sync.Pool{
+			New: func() any { return hmac.New(sha256.New, k[:]) },
+		},
+	}
+}
 
 const quicIDRandom = 8
 
@@ -707,16 +760,30 @@ func (ids quicIDs) GenerateConnectionID() (quic.ConnectionID, error) {
 	if _, err := rand.Read(raw[1:quicIDRandom]); err != nil {
 		return quic.ConnectionID{}, err
 	}
-	copy(raw[quicIDRandom:], ids.mac(raw[:quicIDRandom]))
+	var sum [sha256.Size]byte
+	ids.macInto(sum[:0], raw[:quicIDRandom])
+	copy(raw[quicIDRandom:], sum[:quicIDSize-quicIDRandom])
 	return quic.ConnectionIDFromBytes(raw[:]), nil
 }
 
-func (ids quicIDs) mac(prefix []byte) []byte {
-	mac := hmac.New(sha256.New, ids.key[:])
+func (ids quicIDs) macInto(dst []byte, prefix []byte) []byte {
+	var mac hash.Hash
+	if ids.pool != nil {
+		mac = ids.pool.Get().(hash.Hash)
+		mac.Reset()
+		defer ids.pool.Put(mac)
+	} else {
+		mac = hmac.New(sha256.New, ids.key[:])
+	}
 	mac.Write(prefix)
-	return mac.Sum(nil)[:quicIDSize-quicIDRandom]
+	return mac.Sum(dst)
 }
 
 func (ids quicIDs) verify(id []byte) bool {
-	return len(id) == quicIDSize && id[0] == quicIDPrefix && subtle.ConstantTimeCompare(ids.mac(id[:quicIDRandom]), id[quicIDRandom:]) == 1
+	if len(id) != quicIDSize || id[0] != quicIDPrefix {
+		return false
+	}
+	var sum [sha256.Size]byte
+	ids.macInto(sum[:0], id[:quicIDRandom])
+	return subtle.ConstantTimeCompare(sum[:quicIDSize-quicIDRandom], id[quicIDRandom:]) == 1
 }

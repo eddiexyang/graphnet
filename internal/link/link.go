@@ -1243,6 +1243,9 @@ func (l *Link) recoverLocked(now time.Time) bool {
 	if !l.held || l.sizeFailed || !l.aliveLocked(now) {
 		return false
 	}
+	if l.options.Accepted && now.Sub(l.heardLocked()) >= l.timeoutLocked() {
+		return false
+	}
 	if !l.probeSince.IsZero() && now.Sub(l.movedLocked(l.probeSince)) >= l.timeoutLocked() {
 		return false
 	}

@@ -105,6 +105,9 @@ func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options D
 	runtime := &DataPlane{identity: append(ed25519.PrivateKey{}, identity...), options: options, ctx: ctx, cancel: cancel, discoveryWake: make(chan struct{}, 1), repairWake: make(chan struct{}, 1)}
 	runtime.linkState = runtime.newLinkState()
 	runtime.sessions.init()
+	if options.StreamReceiveWindow > 0 {
+		runtime.sessions.counters.SetRetainedLimit(options.StreamReceiveWindow)
+	}
 	runtime.wg.Add(3)
 	go runtime.rerouteLoop()
 	go runtime.repairLoop()
