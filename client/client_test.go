@@ -137,9 +137,19 @@ func (cn *clientNetwork) update(t *testing.T, ctx context.Context, change func(*
 	t.Helper()
 	change(&cn.state)
 	cn.state.Revision++
-	current, _ := cn.db.Read()
-	if _, err := cn.db.Update(current.Revision, func(s *model.State) error { change(s); return nil }); err != nil {
-		t.Fatal(err)
+	for {
+		current, err := cn.db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = cn.db.Update(current.Revision, func(s *model.State) error { change(s); return nil })
+		if errors.Is(err, store.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
 	}
 	for i, runtime := range cn.runtimes {
 		snapshot, err := routing.Compile(cn.state, cn.state.Agents[i].ID)
