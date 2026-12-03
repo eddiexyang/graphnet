@@ -105,17 +105,25 @@ func (m *memPacketConn) Receive(ctx context.Context) ([]byte, error) {
 }
 
 func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
-	for _, kind := range []model.Transport{model.UDP, model.TCP, model.QUIC, model.WS, model.WSS} {
-		t.Run(string(kind), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			seedA, seedB := make([]byte, ed25519.SeedSize), make([]byte, ed25519.SeedSize)
-			seedA[0], seedB[0] = 11, 22
-			keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
-			pubA, pubB := keyA.Public().(ed25519.PublicKey), keyB.Public().(ed25519.PublicKey)
-			a := secure.Config{Network: testutil.ID(10), Edge: testutil.ID(20), Local: testutil.ID(30), Peer: testutil.ID(40), Transport: kind, Cipher: model.ChaCha20Poly1305, Identity: keyA, PeerIdentity: pubB}
-			b := a
-			b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, pubA
+	kexModes := []model.KeyExchange{
+		model.KEXX25519,
+		model.KEXX25519MLKEM768,
+		model.KEXX25519MLKEM1024,
+		model.KEXMLKEM768,
+		model.KEXMLKEM1024,
+	}
+	for _, kex := range kexModes {
+		for _, kind := range []model.Transport{model.UDP, model.TCP, model.QUIC, model.WS, model.WSS} {
+			t.Run(string(kex)+"/"+string(kind), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				seedA, seedB := make([]byte, ed25519.SeedSize), make([]byte, ed25519.SeedSize)
+				seedA[0], seedB[0] = 11, 22
+				keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
+				pubA, pubB := keyA.Public().(ed25519.PublicKey), keyB.Public().(ed25519.PublicKey)
+				a := secure.Config{Network: testutil.ID(10), Edge: testutil.ID(20), Local: testutil.ID(30), Peer: testutil.ID(40), Transport: kind, KeyExchange: kex, Cipher: model.ChaCha20Poly1305, Identity: keyA, PeerIdentity: pubB}
+				b := a
+				b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, pubA
 
 			recA, recB := newMemPair(kind == model.UDP)
 			defer recA.Close()
@@ -175,12 +183,13 @@ func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
 					t.Fatalf("%s wire leaked ID %s", kind, id)
 				}
 			}
-			for _, k := range [][]byte{pubA, pubB, pubAX[:], pubBX[:], msg} {
-				if bytes.Contains(wire, k) {
-					t.Fatalf("%s wire leaked key or plaintext", kind)
+				for _, k := range [][]byte{pubA, pubB, pubAX[:], pubBX[:], msg} {
+					if bytes.Contains(wire, k) {
+						t.Fatalf("%s wire leaked key or plaintext", kind)
+					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
 

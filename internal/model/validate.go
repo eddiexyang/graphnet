@@ -228,6 +228,9 @@ func (s State) Validate() error {
 		if n.MTU < MinMTU || n.MTU > MaxMTU {
 			return fmt.Errorf("network %s: MTU must be %d–%d", n.ID, MinMTU, MaxMTU)
 		}
+		if !n.KeyExchange.Valid() {
+			return fmt.Errorf("network %s: unsupported key exchange", n.ID)
+		}
 		if !n.Cipher.Valid() {
 			return fmt.Errorf("network %s: unsupported cipher", n.ID)
 		}

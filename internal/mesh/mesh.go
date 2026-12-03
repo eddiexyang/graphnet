@@ -32,11 +32,12 @@ import (
 type Receive func(context.Context, model.ID, []*packetbuf.Buffer) error
 type key struct{ network, peer model.ID }
 type policy struct {
-	network   model.ID
-	self      model.ID
-	cipher    model.CipherSuite
-	peer      model.Peer
-	endpoints []model.Endpoint
+	network     model.ID
+	self        model.ID
+	keyExchange model.KeyExchange
+	cipher      model.CipherSuite
+	peer        model.Peer
+	endpoints   []model.Endpoint
 	// detection is the Network's Link health timeout.
 	detection time.Duration
 }
@@ -244,7 +245,7 @@ func (m *Mesh) Apply(snapshot model.Snapshot) error {
 	for _, network := range snapshot.Networks {
 		for _, p := range network.Peers {
 			k := key{network.ID, p.Node.ID}
-			cfg := &policy{network: network.ID, self: network.Self.ID, cipher: network.Cipher, peer: p, endpoints: snapshot.Endpoints, detection: model.FailureDetectionTime(network.FailureDetection)}
+			cfg := &policy{network: network.ID, self: network.Self.ID, keyExchange: network.KeyExchange.Effective(), cipher: network.Cipher, peer: p, endpoints: snapshot.Endpoints, detection: model.FailureDetectionTime(network.FailureDetection)}
 			if existing := old[k]; existing != nil && compatible(existing.policy.Load(), cfg) {
 				retiredLinks = append(retiredLinks, existing.updatePolicy(cfg)...)
 				next[k] = existing
@@ -291,7 +292,7 @@ func (m *Mesh) Apply(snapshot model.Snapshot) error {
 	return nil
 }
 func compatible(a, b *policy) bool {
-	return a.network == b.network && a.self == b.self && a.cipher == b.cipher && a.peer.Node.ID == b.peer.Node.ID && a.peer.Edge.ID == b.peer.Edge.ID && bytes.Equal(a.peer.PublicKey, b.peer.PublicKey)
+	return a.network == b.network && a.self == b.self && a.keyExchange == b.keyExchange && a.cipher == b.cipher && a.peer.Node.ID == b.peer.Node.ID && a.peer.Edge.ID == b.peer.Edge.ID && bytes.Equal(a.peer.PublicKey, b.peer.PublicKey)
 }
 
 func (m *Mesh) Send(ctx context.Context, network, remote model.ID, frame []byte) error {
@@ -351,7 +352,7 @@ func (m *Mesh) Counters() map[string]uint64 {
 }
 
 func (m *Mesh) secure(cfg *policy, kind model.Transport) secure.Config {
-	return secure.Config{Network: cfg.network, Edge: cfg.peer.Edge.ID, Local: cfg.self, Peer: cfg.peer.Node.ID, Transport: kind, Cipher: cfg.cipher, Identity: m.identity, PeerIdentity: cfg.peer.PublicKey}
+	return secure.Config{Network: cfg.network, Edge: cfg.peer.Edge.ID, Local: cfg.self, Peer: cfg.peer.Node.ID, Transport: kind, KeyExchange: cfg.keyExchange, Cipher: cfg.cipher, Identity: m.identity, PeerIdentity: cfg.peer.PublicKey}
 }
 func (m *Mesh) acceptTCP() {
 	defer m.wg.Done()

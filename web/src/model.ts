@@ -59,6 +59,7 @@ export type Network = {
   name: string
   cidr: string
   mtu: number
+  key_exchange?: string
   cipher: string
   nodes: Node[]
   edges: Edge[]

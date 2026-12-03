@@ -125,6 +125,32 @@ type Edge struct {
 	PreferredCandidate string `json:"preferred_candidate,omitempty"`
 }
 
+type KeyExchange string
+
+const (
+	KEXX25519          KeyExchange = "x25519"
+	KEXX25519MLKEM768  KeyExchange = "x25519-mlkem768"
+	KEXX25519MLKEM1024 KeyExchange = "x25519-mlkem1024"
+	KEXMLKEM768        KeyExchange = "mlkem768"
+	KEXMLKEM1024       KeyExchange = "mlkem1024"
+)
+
+func (k KeyExchange) Effective() KeyExchange {
+	if k == "" {
+		return KEXX25519
+	}
+	return k
+}
+
+func (k KeyExchange) Valid() bool {
+	switch k {
+	case "", KEXX25519, KEXX25519MLKEM768, KEXX25519MLKEM1024, KEXMLKEM768, KEXMLKEM1024:
+		return true
+	default:
+		return false
+	}
+}
+
 type CipherSuite string
 
 const (
@@ -184,9 +210,10 @@ type Network struct {
 	Groups     []FullMeshGroup `json:"groups,omitempty"`
 	ID         ID              `json:"id"`
 	Name       string          `json:"name"`
-	CIDR       netip.Prefix    `json:"cidr"`
-	MTU        int             `json:"mtu"`
-	Cipher     CipherSuite     `json:"cipher"`
+	CIDR        netip.Prefix    `json:"cidr"`
+	MTU         int             `json:"mtu"`
+	KeyExchange KeyExchange     `json:"key_exchange,omitempty"`
+	Cipher      CipherSuite     `json:"cipher"`
 	Nodes      []Node          `json:"nodes"`
 	Edges      []Edge          `json:"edges"`
 	// LastIndex is the Node index assigned last; indexes are not reused

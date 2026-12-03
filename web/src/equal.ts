@@ -32,6 +32,7 @@ export function normalizeConfig(value: unknown, parentKey = ''): unknown {
       if (v === undefined || v === null) continue
       if ((v === false || v === '' || v === 0) && optionalFalseOrZero.has(key)) continue
       if (key === 'equal_cost_paths' && v === 'lowest-id') continue
+      if (key === 'key_exchange' && (v === '' || v === 'x25519')) continue
       if (Array.isArray(v) && v.length === 0 && optionalEmptyLists.has(key)) continue
       out[key] = normalizeConfig(v, key)
     }

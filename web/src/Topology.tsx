@@ -1856,7 +1856,19 @@ export default function Topology({
                   onInvalid={(bad) => markInvalid('network:mtu', bad)}
                 />
               </Field>
-              <Field label="Encryption">
+              <Field label="Key derivation">
+                <select
+                  value={network.key_exchange || 'x25519'}
+                  onChange={(e) => change({ ...network, key_exchange: e.target.value })}
+                >
+                  <option value="x25519">X25519</option>
+                  <option value="x25519-mlkem768">X25519 + ML-KEM-768</option>
+                  <option value="x25519-mlkem1024">X25519 + ML-KEM-1024</option>
+                  <option value="mlkem768">ML-KEM-768</option>
+                  <option value="mlkem1024">ML-KEM-1024</option>
+                </select>
+              </Field>
+              <Field label="Session encryption">
                 <select
                   value={network.cipher}
                   onChange={(e) => change({ ...network, cipher: e.target.value })}

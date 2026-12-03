@@ -66,8 +66,8 @@ func (s Snapshot) Validate(agentID ID) error {
 			}
 		}
 		prefixes = append(prefixes, n.CIDR)
-		if n.MTU < MinMTU || n.MTU > MaxMTU || !n.Cipher.Valid() {
-			return fmt.Errorf("invalid MTU or cipher")
+		if n.MTU < MinMTU || n.MTU > MaxMTU || !n.KeyExchange.Valid() || !n.Cipher.Valid() {
+			return fmt.Errorf("invalid MTU, key exchange or cipher")
 		}
 		if !n.EqualCostPaths.Valid() || !validFailureDetection(n.FailureDetection) {
 			return fmt.Errorf("invalid equal-cost path or failure detection setting")

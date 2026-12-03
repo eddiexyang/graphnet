@@ -701,6 +701,8 @@ function CreateNetwork({
   const [cidr, setCIDR] = useState('10.42.0.0/24')
   const [mtu, setMTU] = useState(1422)
   const [mtuInvalid, setMtuInvalid] = useState(false)
+  const [keyExchange, setKeyExchange] = useState('x25519-mlkem768')
+  const [cipher, setCipher] = useState('aes-128-gcm')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   return (
@@ -717,7 +719,8 @@ function CreateNetwork({
               name,
               cidr,
               mtu,
-              cipher: 'aes-128-gcm',
+              key_exchange: keyExchange,
+              cipher,
               nodes: [],
               edges: [],
             })
@@ -753,6 +756,23 @@ function CreateNetwork({
             }}
             onInvalid={setMtuInvalid}
           />
+        </Field>
+        <Field label="Key derivation">
+          <select value={keyExchange} onChange={(e) => setKeyExchange(e.target.value)}>
+            <option value="x25519">X25519</option>
+            <option value="x25519-mlkem768">X25519 + ML-KEM-768</option>
+            <option value="x25519-mlkem1024">X25519 + ML-KEM-1024</option>
+            <option value="mlkem768">ML-KEM-768</option>
+            <option value="mlkem1024">ML-KEM-1024</option>
+          </select>
+        </Field>
+        <Field label="Session encryption">
+          <select value={cipher} onChange={(e) => setCipher(e.target.value)}>
+            <option value="aes-128-gcm">AES-128-GCM</option>
+            <option value="aes-256-gcm">AES-256-GCM</option>
+            <option value="chacha20-poly1305">ChaCha20-Poly1305</option>
+            <option value="xchacha20-poly1305">XChaCha20-Poly1305</option>
+          </select>
         </Field>
 
         <button className="primary wide" disabled={busy || mtuInvalid}>

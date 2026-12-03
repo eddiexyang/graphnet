@@ -277,6 +277,9 @@ func (s *Server) createNetwork(w http.ResponseWriter, r *http.Request) {
 	if n.MTU == 0 {
 		n.MTU = model.DefaultMTU
 	}
+	if n.KeyExchange == "" {
+		n.KeyExchange = model.KEXX25519MLKEM768
+	}
 	if n.Cipher == "" {
 		n.Cipher = model.AES128GCM
 	}

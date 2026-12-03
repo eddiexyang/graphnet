@@ -40,7 +40,7 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		fmt.Fprintf(fs.Output(), "Usage: graphnet %s [flags]\nAuthenticate with GRAPHNET_ADMIN_PASSWORD. Output is JSON.\n", command)
 		fs.PrintDefaults()
 	}
-	var name, cidr, cipher, network, a, b, transports, preferred string
+	var name, cidr, keyExchange, cipher, network, a, b, transports, preferred string
 	var mtu int
 	var weight uint64
 	var enabled, v4, v6, punch bool
@@ -48,6 +48,7 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		fs.StringVar(&name, "name", "", "network name (required)")
 		fs.StringVar(&cidr, "cidr", "", "canonical IPv4 or IPv6 subnet (required)")
 		fs.IntVar(&mtu, "mtu", model.DefaultMTU, "overlay MTU")
+		fs.StringVar(&keyExchange, "key-exchange", string(model.KEXX25519MLKEM768), "network key derivation: x25519, x25519-mlkem768, x25519-mlkem1024, mlkem768, mlkem1024")
 		fs.StringVar(&cipher, "cipher", string(model.AES128GCM), "network cipher suite: aes-128-gcm, aes-256-gcm, chacha20-poly1305, xchacha20-poly1305")
 	}
 	if command == "node list" || command == "edge add" {
@@ -80,7 +81,7 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("--cidr: %w", err)
 		}
-		created = model.Network{ID: model.NewID(), Name: name, CIDR: prefix, MTU: mtu, Cipher: model.CipherSuite(cipher), Nodes: []model.Node{}, Edges: []model.Edge{}}
+		created = model.Network{ID: model.NewID(), Name: name, CIDR: prefix, MTU: mtu, KeyExchange: model.KeyExchange(keyExchange), Cipher: model.CipherSuite(cipher), Nodes: []model.Node{}, Edges: []model.Edge{}}
 		s := model.EmptyState()
 		s.Networks = append(s.Networks, created)
 		if err := s.Validate(); err != nil {

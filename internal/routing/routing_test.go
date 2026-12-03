@@ -144,3 +144,20 @@ func TestEqualCostAlternates(t *testing.T) {
 		t.Fatalf("local routes %+v, compiled %+v", local, config.Routes)
 	}
 }
+
+func TestCompilePropagatesKeyExchange(t *testing.T) {
+	for _, kex := range []model.KeyExchange{model.KEXX25519, model.KEXX25519MLKEM768, model.KEXX25519MLKEM1024, model.KEXMLKEM768, model.KEXMLKEM1024} {
+		s := testutil.Topology()
+		s.Networks[0].KeyExchange = kex
+		snap, err := routing.Compile(s, s.Agents[0].ID)
+		if err != nil {
+			t.Fatalf("compile %s: %v", kex, err)
+		}
+		if err := snap.Validate(s.Agents[0].ID); err != nil {
+			t.Fatalf("validate %s: %v", kex, err)
+		}
+		if snap.Networks[0].KeyExchange != kex {
+			t.Fatalf("compiled KeyExchange = %q, want %q", snap.Networks[0].KeyExchange, kex)
+		}
+	}
+}

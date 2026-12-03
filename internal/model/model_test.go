@@ -47,9 +47,11 @@ func TestValidateTopology(t *testing.T) {
 		},
 		"self edge":      func(s *model.State) { s.Networks[0].Edges[0].B = s.Networks[0].Edges[0].A },
 		"dangling edge":  func(s *model.State) { s.Networks[0].Edges[0].B = testutil.ID(999) },
-		"zero weight":    func(s *model.State) { s.Networks[0].Edges[0].Weight = 0 },
-		"unknown cipher": func(s *model.State) { s.Networks[0].Cipher = "none" },
-		"invalid MTU":    func(s *model.State) { s.Networks[0].MTU = 65535 },
+		"zero weight":          func(s *model.State) { s.Networks[0].Edges[0].Weight = 0 },
+		"unknown cipher":       func(s *model.State) { s.Networks[0].Cipher = "none" },
+		"unknown key exchange": func(s *model.State) { s.Networks[0].KeyExchange = "none" },
+		"mlkem512 rejected":    func(s *model.State) { s.Networks[0].KeyExchange = "mlkem512" },
+		"invalid MTU":          func(s *model.State) { s.Networks[0].MTU = 65535 },
 		"removed transport": func(s *model.State) {
 			s.Agents[0].Endpoints[0].Transport = "wss"
 		},
@@ -89,5 +91,68 @@ func TestSharedAdvertisedSubnet(t *testing.T) {
 	}
 	if !model.SharedPrefixes(s.Networks[0].Nodes) {
 		t.Fatal("shared prefix not reported")
+	}
+}
+
+func TestKeyExchangeValidationAndDelta(t *testing.T) {
+	if model.KeyExchange("").Effective() != model.KEXX25519 {
+		t.Fatalf("empty KeyExchange effective = %q, want %q", model.KeyExchange("").Effective(), model.KEXX25519)
+	}
+	valid := []model.KeyExchange{
+		"",
+		model.KEXX25519,
+		model.KEXX25519MLKEM768,
+		model.KEXX25519MLKEM1024,
+		model.KEXMLKEM768,
+		model.KEXMLKEM1024,
+	}
+	for _, kex := range valid {
+		s := testutil.Topology()
+		s.Networks[0].KeyExchange = kex
+		if err := s.Validate(); err != nil {
+			t.Fatalf("KeyExchange %q rejected: %v", kex, err)
+		}
+		if kex != "" && kex.Effective() != kex {
+			t.Fatalf("Effective(%q) = %q", kex, kex.Effective())
+		}
+	}
+
+	agentID := testutil.ID(10)
+	nodeA, nodeB := testutil.ID(20), testutil.ID(21)
+	base := model.Snapshot{
+		Schema:     model.SchemaVersion,
+		Revision:   1,
+		AgentID:    agentID,
+		ListenPort: 51820,
+		Networks: []model.NetworkConfig{{
+			ID:          testutil.ID(1),
+			Name:        "net",
+			CIDR:        netip.MustParsePrefix("10.42.0.0/24"),
+			MTU:         model.DefaultMTU,
+			KeyExchange: model.KEXX25519,
+			Cipher:      model.AES128GCM,
+			Self:        model.Node{ID: nodeA, AgentID: agentID, Name: "a", Address: netip.MustParseAddr("10.42.0.1"), Index: 1},
+			Directory: []model.Destination{
+				{NodeID: nodeA, Address: netip.MustParseAddr("10.42.0.1"), Index: 1},
+				{NodeID: nodeB, Address: netip.MustParseAddr("10.42.0.2"), Index: 2},
+			},
+		}},
+	}
+	if err := base.Validate(agentID); err != nil {
+		t.Fatalf("base snapshot validate: %v", err)
+	}
+	bad := base.Clone()
+	bad.Networks[0].KeyExchange = "x25519-mlkem512"
+	if err := bad.Validate(agentID); err == nil {
+		t.Fatal("snapshot accepted unsupported key exchange")
+	}
+	next := base.Clone()
+	next.Revision = 2
+	next.Networks[0].KeyExchange = model.KEXX25519MLKEM768
+	if err := next.Validate(agentID); err != nil {
+		t.Fatalf("next snapshot validate: %v", err)
+	}
+	if delta := model.EndpointDeltaFrom(base, next); delta != nil {
+		t.Fatalf("EndpointDeltaFrom should decline key exchange change, got %+v", delta)
 	}
 }

@@ -12,8 +12,14 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/flynn/noise"
 	"golang.org/x/crypto/curve25519"
 )
+
+func noiseCipherStateForTest(t testing.TB, key [32]byte) *noise.CipherState {
+	t.Helper()
+	return noise.UnsafeNewCipherState(noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashBLAKE2s), key, 0)
+}
 
 func configs(t testing.TB) (Config, Config) {
 	t.Helper()
@@ -288,5 +294,251 @@ func TestReplayWindowAndForgery(t *testing.T) {
 	as.sequence = RenewMessages
 	if !as.RenewalDue(time.Hour) {
 		t.Fatal("session at RenewMessages did not report RenewalDue")
+	}
+}
+
+var supportedTestKeyExchanges = []model.KeyExchange{
+	model.KEXX25519,
+	model.KEXX25519MLKEM768,
+	model.KEXX25519MLKEM1024,
+	model.KEXMLKEM768,
+	model.KEXMLKEM1024,
+}
+
+func TestAllKeyExchangesStatefulAndStateless(t *testing.T) {
+	wantSizes := map[model.KeyExchange][2]int{
+		model.KEXX25519:           {171, 48},
+		model.KEXX25519MLKEM768:  {1356, 1136},
+		model.KEXX25519MLKEM1024: {1740, 1616},
+		model.KEXMLKEM768:         {1356, 1136},
+		model.KEXMLKEM1024:        {1740, 1616},
+	}
+	for _, kex := range supportedTestKeyExchanges {
+		for _, suite := range supportedTestCiphers {
+			t.Run(string(kex)+"/"+string(suite), func(t *testing.T) {
+				a, b := configs(t)
+				a.KeyExchange, b.KeyExchange = kex, kex
+				a.Cipher, b.Cipher = suite, suite
+
+				// Stateful responder path.
+				as, bs := establish(t, a, b)
+				msg, err := as.Seal([]byte("stateful packet"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := bs.Open(msg)
+				if err != nil || !bytes.Equal(got, []byte("stateful packet")) {
+					t.Fatalf("stateful open: %v %q", err, got)
+				}
+
+				// Substream cipher directional check.
+				subA, err := as.NewSubstreamCipher(7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				subB, err := bs.NewSubstreamCipher(7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recBuf := make([]byte, 0, 128)
+				sealedRec, err := subA.SealRecordInPlace(recBuf, 0x11, []byte("substream body"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				kind, body, err := subB.OpenInPlace(bytes.Clone(sealedRec[4:]))
+				if err != nil || kind != 0x11 || !bytes.Equal(body, []byte("substream body")) {
+					t.Fatalf("substream open: err=%v kind=%x body=%q", err, kind, body)
+				}
+
+				// Stateless RespondHandshake path + wire size & confidentiality check.
+				initH, err := NewHandshake(a)
+				if err != nil {
+					t.Fatal(err)
+				}
+				msg1, _, err := initH.Write()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var seenHello ClientHello
+				msg2, respSess, err := RespondHandshake(b.Identity, msg1, nil, func(hello ClientHello) (Config, error) {
+					seenHello = hello
+					return b, nil
+				})
+				if err != nil {
+					t.Fatalf("RespondHandshake: %v", err)
+				}
+				if seenHello.KeyExchange != kex {
+					t.Fatalf("decoded ClientHello.KeyExchange = %q, want %q", seenHello.KeyExchange, kex)
+				}
+				sizes := wantSizes[kex]
+				if len(msg1) != sizes[0] || len(msg2) != sizes[1] {
+					t.Fatalf("wire sizes = (%d, %d), want (%d, %d)", len(msg1), len(msg2), sizes[0], sizes[1])
+				}
+				if len(msg1) > MaxHandshake || len(msg2) > MaxHandshake {
+					t.Fatalf("handshake message exceeds MaxHandshake=%d", MaxHandshake)
+				}
+				initSess, err := initH.Read(msg2)
+				if err != nil {
+					t.Fatalf("initiator Read: %v", err)
+				}
+				if initSess.ID() != respSess.ID() {
+					t.Fatal("session ID mismatch")
+				}
+				replyPkt, err := respSess.Seal([]byte("stateless reply"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				opened, err := initSess.Open(replyPkt)
+				if err != nil || !bytes.Equal(opened, []byte("stateless reply")) {
+					t.Fatalf("stateless open: %v %q", err, opened)
+				}
+
+				wire := append(append([]byte{}, msg1...), msg2...)
+				aPubX, _ := Ed25519PublicToX25519(a.Identity.Public().(ed25519.PublicKey))
+				bPubX, _ := Ed25519PublicToX25519(b.Identity.Public().(ed25519.PublicKey))
+				for _, id := range []model.ID{a.Network, a.Edge, a.Local, a.Peer} {
+					rawID, _ := hex.DecodeString(string(id))
+					if bytes.Contains(wire, rawID) || bytes.Contains(wire, []byte(id)) {
+						t.Fatalf("wire leaked ID %s", id)
+					}
+				}
+				for _, kb := range [][]byte{a.Identity.Public().(ed25519.PublicKey), b.Identity.Public().(ed25519.PublicKey), aPubX[:], bPubX[:]} {
+					if bytes.Contains(wire, kb) {
+						t.Fatal("wire leaked static key")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestKeyExchangeDefaultInteroperability(t *testing.T) {
+	a, b := configs(t)
+	a.KeyExchange = ""
+	b.KeyExchange = model.KEXX25519
+	establish(t, a, b)
+
+	a.KeyExchange = model.KEXX25519
+	b.KeyExchange = ""
+	establish(t, a, b)
+}
+
+func TestKeyExchangeMismatchAndTampering(t *testing.T) {
+	for _, left := range supportedTestKeyExchanges {
+		for _, right := range supportedTestKeyExchanges {
+			if left == right {
+				continue
+			}
+			t.Run(string(left)+"->"+string(right), func(t *testing.T) {
+				a, b := configs(t)
+				a.KeyExchange, b.KeyExchange = left, right
+				initH, err := NewHandshake(a)
+				if err != nil {
+					t.Fatal(err)
+				}
+				msg1, _, err := initH.Write()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := RespondHandshake(b.Identity, msg1, nil, func(ClientHello) (Config, error) { return b, nil }); err == nil {
+					t.Fatalf("RespondHandshake accepted mismatched key exchange %s vs %s", left, right)
+				}
+				respH, err := NewHandshake(b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := respH.Read(msg1); err == nil {
+					t.Fatalf("responder.Read accepted mismatched key exchange %s vs %s", left, right)
+				}
+			})
+		}
+	}
+
+	// Tampering with msg1 or msg2 in PQ modes must fail authentication.
+	for _, kex := range []model.KeyExchange{model.KEXX25519MLKEM768, model.KEXX25519MLKEM1024, model.KEXMLKEM768, model.KEXMLKEM1024} {
+		t.Run("tamper/"+string(kex), func(t *testing.T) {
+			a, b := configs(t)
+			a.KeyExchange, b.KeyExchange = kex, kex
+			initH, err := NewHandshake(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg1, _, err := initH.Write()
+			if err != nil {
+				t.Fatal(err)
+			}
+			badMsg1 := bytes.Clone(msg1)
+			badMsg1[len(badMsg1)-20] ^= 0x80
+			if _, _, err := RespondHandshake(b.Identity, badMsg1, nil, func(ClientHello) (Config, error) { return b, nil }); err == nil {
+				t.Fatal("accepted tampered msg1")
+			}
+			msg2, _, err := RespondHandshake(b.Identity, msg1, nil, func(ClientHello) (Config, error) { return b, nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			badMsg2 := bytes.Clone(msg2)
+			badMsg2[len(badMsg2)-20] ^= 0x80
+			if _, err := initH.Read(badMsg2); err == nil {
+				t.Fatal("accepted tampered msg2")
+			}
+		})
+	}
+}
+
+func TestKeyExchangeDerivationSeparation(t *testing.T) {
+	k1A, k2A := [32]byte{1}, [32]byte{2}
+	k1B, k2B := [32]byte{9}, [32]byte{8}
+	pqA := bytes.Repeat([]byte{0xAA}, 32)
+	pqB := bytes.Repeat([]byte{0xBB}, 32)
+	bindA := bytes.Repeat([]byte{0x11}, 32)
+	bindB := bytes.Repeat([]byte{0x22}, 32)
+
+	sealSample := func(kex model.KeyExchange, k1, k2 [32]byte, pq, bind []byte) ([]byte, [32]byte) {
+		t.Helper()
+		cs1 := noiseCipherStateForTest(t, k1)
+		cs2 := noiseCipherStateForTest(t, k2)
+		s, err := deriveSession(kex, model.ChaCha20Poly1305, true, cs1, cs2, pq, bind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt, err := s.Seal([]byte("probe"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pkt, s.sendStreamRoot
+	}
+
+	// Hybrid modes MUST change keys when EITHER classical k1/k2 OR pqSecret changes.
+	for _, kex := range []model.KeyExchange{model.KEXX25519MLKEM768, model.KEXX25519MLKEM1024} {
+		basePkt, baseSub := sealSample(kex, k1A, k2A, pqA, bindA)
+		diffClassPkt, diffClassSub := sealSample(kex, k1B, k2B, pqA, bindA)
+		if bytes.Equal(basePkt, diffClassPkt) || baseSub == diffClassSub {
+			t.Fatalf("%s did not mix classical Noise split keys", kex)
+		}
+		diffPQPkt, diffPQSub := sealSample(kex, k1A, k2A, pqB, bindA)
+		if bytes.Equal(basePkt, diffPQPkt) || baseSub == diffPQSub {
+			t.Fatalf("%s did not mix ML-KEM shared secret", kex)
+		}
+		diffBindPkt, diffBindSub := sealSample(kex, k1A, k2A, pqA, bindB)
+		if bytes.Equal(basePkt, diffBindPkt) || baseSub == diffBindSub {
+			t.Fatalf("%s did not bind handshake transcript", kex)
+		}
+	}
+
+	// Pure ML-KEM modes MUST NOT depend on classical k1/k2, and MUST depend on pqSecret & binding.
+	for _, kex := range []model.KeyExchange{model.KEXMLKEM768, model.KEXMLKEM1024} {
+		basePkt, baseSub := sealSample(kex, k1A, k2A, pqA, bindA)
+		diffClassPkt, diffClassSub := sealSample(kex, k1B, k2B, pqA, bindA)
+		if !bytes.Equal(basePkt, diffClassPkt) || baseSub != diffClassSub {
+			t.Fatalf("%s unexpectedly mixed classical X25519 keys into pure ML-KEM session key", kex)
+		}
+		diffPQPkt, diffPQSub := sealSample(kex, k1A, k2A, pqB, bindA)
+		if bytes.Equal(basePkt, diffPQPkt) || baseSub == diffPQSub {
+			t.Fatalf("%s did not depend on ML-KEM shared secret", kex)
+		}
+		diffBindPkt, diffBindSub := sealSample(kex, k1A, k2A, pqA, bindB)
+		if bytes.Equal(basePkt, diffBindPkt) || baseSub == diffBindSub {
+			t.Fatalf("%s did not bind handshake transcript", kex)
+		}
 	}
 }

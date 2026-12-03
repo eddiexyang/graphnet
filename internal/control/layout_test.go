@@ -83,3 +83,51 @@ func TestPutNetworkAutoPlacesNewGroupNode(t *testing.T) {
 		t.Fatalf("auto-placed position = %+v, want {100 320}", got)
 	}
 }
+
+func TestCreateNetworkDefaultAndExplicitKeyExchange(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "controller.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	apiToken := "0123456789abcdef0123456789abcdef"
+	srv, err := control.New(db, control.Options{Password: "admin-password-1234", APIToken: apiToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	post := func(payload map[string]any, wantStatus int) model.State {
+		t.Helper()
+		cur, _ := db.Read()
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest("POST", "/api/v1/networks", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("If-Match", `"`+strconv.FormatUint(cur.Revision, 10)+`"`)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != wantStatus {
+			t.Fatalf("POST status=%d, want %d; body=%s", rec.Code, wantStatus, rec.Body.String())
+		}
+		var out model.State
+		if wantStatus == http.StatusCreated {
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return out
+	}
+
+	st := post(map[string]any{"name": "default-kex", "cidr": "10.42.0.0/24"}, http.StatusCreated)
+	if st.Networks[0].KeyExchange != model.KEXX25519MLKEM768 {
+		t.Fatalf("default KeyExchange = %q, want %q", st.Networks[0].KeyExchange, model.KEXX25519MLKEM768)
+	}
+
+	st = post(map[string]any{"name": "pure-pq", "cidr": "10.43.0.0/24", "key_exchange": "mlkem1024"}, http.StatusCreated)
+	if st.Networks[1].KeyExchange != model.KEXMLKEM1024 {
+		t.Fatalf("explicit KeyExchange = %q, want %q", st.Networks[1].KeyExchange, model.KEXMLKEM1024)
+	}
+
+	post(map[string]any{"name": "bad-kex", "cidr": "10.44.0.0/24", "key_exchange": "mlkem512"}, http.StatusUnprocessableEntity)
+}

@@ -19,9 +19,10 @@ type Snapshot struct {
 type NetworkConfig struct {
 	ID        ID            `json:"id"`
 	Name      string        `json:"name"`
-	CIDR      netip.Prefix  `json:"cidr"`
-	MTU       int           `json:"mtu"`
-	Cipher    CipherSuite   `json:"cipher"`
+	CIDR        netip.Prefix  `json:"cidr"`
+	MTU         int           `json:"mtu"`
+	KeyExchange KeyExchange   `json:"key_exchange,omitempty"`
+	Cipher      CipherSuite   `json:"cipher"`
 	Self      Node          `json:"self"`
 	Directory []Destination `json:"directory"`
 	Peers     []Peer        `json:"peers"`
