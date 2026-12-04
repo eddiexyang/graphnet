@@ -352,10 +352,8 @@ func (d *Datagram) Roamed(counterLow uint32) {
 		return
 	}
 	clear(d.roaming)
-	d.remote, d.replyControl = remote, nil
-	if d.batchSend != nil {
-		d.batchSend.remote = net.UDPAddrFromAddrPort(remote)
-	}
+	// The batch sender is rebuilt for the new address on the next send.
+	d.remote, d.replyControl, d.batchSend = remote, nil, nil
 }
 
 // Index is the index the peer addresses this Datagram's frames to.
