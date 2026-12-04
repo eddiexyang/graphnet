@@ -3,7 +3,6 @@ package streamproxy
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,9 +10,8 @@ import (
 	"sync"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
-
-const SetupLimit = 512
 
 // MaxHandshakes bounds connections in their handshake, as the kernel's
 // tcp_max_syn_backlog does; established connections are not limited.
@@ -36,9 +34,9 @@ type Request struct {
 	Gen  uint32    `json:"gen,omitempty"`
 	Down uint64    `json:"down,omitempty"`
 	Up   uint64    `json:"up,omitempty"`
-	// At asks the egress to answer StatusOKAt with what it has read, so the
+	// At asks the egress to answer wire.ProxyOKAt with what it has read, so the
 	// ingress resends only past it. A relay that predates it drops it, and the
-	// egress then answers StatusOK.
+	// egress then answers wire.ProxyOK.
 	At bool `json:"at,omitempty"`
 }
 
@@ -67,47 +65,19 @@ func WriteRequest(w io.Writer, r Request) error {
 	if err != nil {
 		return err
 	}
-	if len(raw) > SetupLimit {
-		return errors.New("stream request too large")
-	}
-	var prefix [2]byte
-	binary.BigEndian.PutUint16(prefix[:], uint16(len(raw)))
-	if err := writeAll(w, prefix[:]); err != nil {
-		return err
-	}
-	return writeAll(w, raw)
+	return wire.WriteProxyRequest(w, raw)
 }
+
 func ReadRequest(r io.Reader) (Request, error) {
 	var request Request
-	var prefix [2]byte
-	if _, err := io.ReadFull(r, prefix[:]); err != nil {
-		return request, err
-	}
-	size := int(binary.BigEndian.Uint16(prefix[:]))
-	if size == 0 || size > SetupLimit {
-		return request, errors.New("invalid stream request size")
-	}
-	raw := make([]byte, size)
-	if _, err := io.ReadFull(r, raw); err != nil {
+	raw, err := wire.ReadProxyRequest(r)
+	if err != nil {
 		return request, err
 	}
 	if err := json.Unmarshal(raw, &request); err != nil {
 		return request, err
 	}
 	return request, request.Validate()
-}
-func writeAll(w io.Writer, raw []byte) error {
-	for len(raw) > 0 {
-		n, err := w.Write(raw)
-		if err != nil {
-			return err
-		}
-		if n <= 0 || n > len(raw) {
-			return io.ErrShortWrite
-		}
-		raw = raw[n:]
-	}
-	return nil
 }
 
 type Conn interface {

@@ -8,7 +8,6 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -117,51 +116,51 @@ func (r *Router) AdmitsLocal(networkID model.ID, ip netip.Addr) bool {
 	return n.admits(n.byAddress[n.self.Address], ip)
 }
 
-// TCPRequest describes a connection entering a stream here. hops is what the
-// first relay may still spend, as the IP hop limit its SYN would carry there;
-// zero uses the default for a connection without a SYN (an embedded dial).
-func (r *Router) TCPRequest(networkID model.ID, from, to netip.AddrPort, hops uint8, seq uint32) (streamproxy.Request, error) {
+// TCPConn is a TCP connection crossing the overlay as a stream: the Nodes
+// owning its addresses, and the hops its SYN may still spend.
+type TCPConn struct {
+	Network, Source, Destination model.ID
+	From, To                     netip.AddrPort
+	Hops                         uint8
+}
+
+// TCPEnds returns the Nodes owning the addresses of a connection entering a
+// stream here.
+func (r *Router) TCPEnds(networkID model.ID, from, to netip.AddrPort) (source, destination model.ID, err error) {
 	n := r.state.Load().networks[networkID]
 	if n == nil {
-		return streamproxy.Request{}, ErrNetwork
+		return "", "", ErrNetwork
 	}
 	// Access packets were admitted by TCPIngress and transit packets by the
 	// peer path, so the source only needs an owner here: this Node when it
 	// may send for the address.
-	source := n.byAddress[n.self.Address]
-	if !n.admits(source, from.Addr()) {
-		source = n.sourceOwner(from.Addr())
+	owner := n.byAddress[n.self.Address]
+	if !n.admits(owner, from.Addr()) {
+		owner = n.sourceOwner(from.Addr())
 	}
-	if source == nil {
-		return streamproxy.Request{}, ErrSource
+	if owner == nil {
+		return "", "", ErrSource
 	}
-	dest, err := n.exit(to.Addr(), func() uint64 { return packet.TCPFlowHash(from, to) })
+	exit, err := n.exit(to.Addr(), func() uint64 { return packet.TCPFlowHash(from, to) })
 	if err != nil {
-		return streamproxy.Request{}, err
+		return "", "", err
 	}
-	if hops == 0 {
-		hops = wire.DefaultHopLimit
-	}
-	request := streamproxy.Request{Network: networkID, Source: source.id, Destination: dest.id, From: from, To: to, Hops: hops, Seq: seq}
-	return request, request.Validate()
+	return owner.id, exit.id, nil
 }
 
 // TCPTimeExceeded answers the source of a stream whose hop limit ended here
 // with ICMP Time Exceeded from this Node, quoting its SYN, as a router answers
 // a packet whose TTL ends.
-func (r *Router) TCPTimeExceeded(ctx context.Context, request streamproxy.Request) error {
-	n := r.state.Load().networks[request.Network]
+func (r *Router) TCPTimeExceeded(ctx context.Context, networkID model.ID, from, to netip.AddrPort, seq uint32) error {
+	n := r.state.Load().networks[networkID]
 	if n == nil {
 		return ErrNetwork
 	}
-	return r.timeExceeded(ctx, n, packet.SYNHeader(request.From, request.To, request.Seq, 1))
+	return r.timeExceeded(ctx, n, packet.SYNHeader(from, to, seq, 1))
 }
 
 // TCPRoute uses the same weighted/live table and address ownership as datagrams.
-func (r *Router) TCPRoute(request streamproxy.Request, ingress model.ID) (next model.ID, local bool, err error) {
-	if err := request.Validate(); err != nil {
-		return "", false, err
-	}
+func (r *Router) TCPRoute(request TCPConn, ingress model.ID) (next model.ID, local bool, err error) {
 	n := r.state.Load().networks[request.Network]
 	if n == nil {
 		return "", false, ErrNetwork

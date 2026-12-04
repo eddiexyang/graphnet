@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 func TestBoundedStreamSetup(t *testing.T) {
@@ -19,7 +20,7 @@ func TestBoundedStreamSetup(t *testing.T) {
 	if err != nil || decoded != r {
 		t.Fatal(decoded, err)
 	}
-	for _, size := range []uint16{0, SetupLimit + 1, 65535} {
+	for _, size := range []uint16{0, wire.ProxyRequestLimit + 1, 65535} {
 		var prefix [2]byte
 		binary.BigEndian.PutUint16(prefix[:], size)
 		if _, err := ReadRequest(bytes.NewReader(prefix[:])); err == nil {

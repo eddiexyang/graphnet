@@ -13,6 +13,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 const (
@@ -115,7 +116,7 @@ func (r *DataPlane) rerouteSessions() {
 			r.sessions.exits++
 			continue
 		}
-		next, local, err := state.router.TCPRoute(s.request, "")
+		next, local, err := state.router.TCPRoute(tcpConn(s.request), "")
 		if err != nil || local || next != s.next || !state.mesh.ResumeAvailable(s.request.Network, next) {
 			moved = append(moved, s)
 		}
@@ -130,7 +131,7 @@ func (r *DataPlane) rerouteSessions() {
 	}
 	var reset []*relayChain
 	for c := range r.sessions.relays {
-		next, local, err := state.router.TCPRoute(c.request, c.upstream)
+		next, local, err := state.router.TCPRoute(tcpConn(c.request), c.upstream)
 		if err != nil || local || next != c.next || !state.mesh.ResumeAvailable(c.request.Network, next) {
 			reset = append(reset, c)
 			delete(r.sessions.relays, c)
@@ -160,7 +161,7 @@ func (r *DataPlane) startSession(ctx context.Context, request streamproxy.Reques
 	if state == nil {
 		return nil, net.ErrClosed
 	}
-	next, local, err := state.router.TCPRoute(request, "")
+	next, local, err := state.router.TCPRoute(tcpConn(request), "")
 	if err != nil || local || !state.mesh.ResumeAvailable(request.Network, next) {
 		return nil, nil
 	}
@@ -195,7 +196,7 @@ func (r *DataPlane) startIngress(ctx context.Context, request streamproxy.Reques
 		// The attempt's first hop is the session's: a route away from it
 		// reroutes the session, which cancels the attempt.
 		if state := r.state.Load(); state != nil {
-			if next, _, err := state.router.TCPRoute(chain, ""); err == nil {
+			if next, _, err := state.router.TCPRoute(tcpConn(chain), ""); err == nil {
 				r.sessions.mu.Lock()
 				entry.next = next
 				r.sessions.mu.Unlock()
@@ -226,7 +227,7 @@ func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, 
 	if state == nil {
 		return nil, "", 0, net.ErrClosed
 	}
-	next, local, err := state.router.TCPRoute(request, upstream)
+	next, local, err := state.router.TCPRoute(tcpConn(request), upstream)
 	if err != nil {
 		return nil, "", 0, err
 	}
@@ -261,11 +262,11 @@ func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, 
 		if err := streamproxy.WriteRequest(hop, request); err != nil {
 			return err
 		}
-		var response [9]byte
+		var response [wire.ProxyOKAtSize]byte
 		if _, err := io.ReadFull(hop, response[:1]); err != nil {
 			return err
 		}
-		if response[0] == streamproxy.StatusOKAt && request.At {
+		if response[0] == wire.ProxyOKAt && request.At {
 			if _, err := io.ReadFull(hop, response[1:]); err != nil {
 				return err
 			}
@@ -291,10 +292,10 @@ func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, 
 // the request asked for it.
 func chainAnswer(request streamproxy.Request, from uint64) []byte {
 	if !request.At {
-		return []byte{streamproxy.StatusOK}
+		return []byte{wire.ProxyOK}
 	}
-	answer := make([]byte, 9)
-	answer[0] = streamproxy.StatusOKAt
+	answer := make([]byte, wire.ProxyOKAtSize)
+	answer[0] = wire.ProxyOKAt
 	binary.BigEndian.PutUint64(answer[1:], from)
 	return answer
 }
@@ -310,17 +311,17 @@ func noRoute(err error) bool {
 func chainStatus(err error) byte {
 	switch {
 	case noRoute(err):
-		return streamproxy.StatusNoRoute
+		return wire.ProxyNoRoute
 	case errors.Is(err, streamproxy.ErrLegacy):
-		return streamproxy.StatusLegacy
+		return wire.ProxyLegacy
 	case errors.Is(err, streamproxy.ErrUnknownSession):
-		return streamproxy.StatusUnknown
+		return wire.ProxyUnknown
 	case errors.Is(err, streamproxy.ErrSessionEnded):
-		return streamproxy.StatusEnded
+		return wire.ProxyEnded
 	case errors.Is(err, streamproxy.ErrHopLimit):
-		return streamproxy.StatusHopLimit
+		return wire.ProxyHopLimit
 	default:
-		return streamproxy.StatusRefused
+		return wire.ProxyRefused
 	}
 }
 
@@ -346,10 +347,10 @@ func (r *DataPlane) acceptChain(parent, ctx context.Context, network, remote mod
 	hop, ok := s.(streamproxy.Hop)
 	state := r.state.Load()
 	if !ok || state == nil {
-		refuse(ctx, s, streamproxy.StatusRefused)
+		refuse(ctx, s, wire.ProxyRefused)
 		return
 	}
-	_, local, err := state.router.TCPRoute(request, remote)
+	_, local, err := state.router.TCPRoute(tcpConn(request), remote)
 	if err != nil {
 		refuse(ctx, s, chainStatus(r.hopLimit(ctx, state, request, err)))
 		return
@@ -412,9 +413,9 @@ func (r *DataPlane) acceptEgress(parent, ctx context.Context, network, remote mo
 	r.sessions.mu.Unlock()
 	if entry == nil {
 		slog.Debug("TCP session unknown at egress", "session", key.conn, "reason", "no session", "gen", request.Gen, "tombstone", ended, "clean", tombstone.clean)
-		status := byte(streamproxy.StatusUnknown)
+		status := byte(wire.ProxyUnknown)
 		if tombstone.clean {
-			status = streamproxy.StatusEnded
+			status = wire.ProxyEnded
 		}
 		refuse(ctx, hop, status)
 		return
@@ -427,11 +428,11 @@ func (r *DataPlane) acceptEgress(parent, ctx context.Context, network, remote mo
 		}
 		if entry.end == nil {
 			slog.Debug("TCP session unknown at egress", "session", key.conn, "reason", "server unreachable", "gen", request.Gen)
-			refuse(ctx, hop, streamproxy.StatusUnknown)
+			refuse(ctx, hop, wire.ProxyUnknown)
 			return
 		}
 		if entry.end.Gen() >= request.Gen {
-			refuse(ctx, hop, streamproxy.StatusRefused)
+			refuse(ctx, hop, wire.ProxyRefused)
 			return
 		}
 		answer := func(from uint64) error {
@@ -451,10 +452,10 @@ func (r *DataPlane) acceptEgress(parent, ctx context.Context, network, remote mo
 	conn, err := r.openTCP(ctx, plain, remote)
 	if err != nil {
 		close(entry.ready)
-		refuse(ctx, hop, streamproxy.StatusRefused)
+		refuse(ctx, hop, wire.ProxyRefused)
 		return
 	}
-	if _, err := hop.Write([]byte{streamproxy.StatusOK}); err != nil {
+	if _, err := hop.Write([]byte{wire.ProxyOK}); err != nil {
 		close(entry.ready)
 		conn.Close()
 		return

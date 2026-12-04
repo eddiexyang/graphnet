@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // A resumable connection is a session between its ingress, which terminates
@@ -43,29 +44,6 @@ const (
 
 // An end without a working chain this long resets the connection.
 var orphanLifetime = 30 * time.Second
-
-// Response statuses for a chain's request.
-const (
-	StatusOK = 0
-	// StatusRefused: the target or next hop is unavailable.
-	StatusRefused = 1
-	// StatusLegacy: a hop toward the destination does not support sessions.
-	StatusLegacy = 2
-	// StatusUnknown: the egress has no such session.
-	StatusUnknown = 3
-	// StatusOKAt answers a request with At: 8 bytes follow, the offset of the
-	// first upstream byte the egress needs, which is what it has read.
-	StatusOKAt = 4
-	// StatusNoRoute: a hop has no route or no Link toward the destination
-	// for now, as while routes converge. An older hop answers StatusRefused.
-	StatusNoRoute = 5
-	// StatusEnded: the egress ended the session after each end delivered the
-	// other's end, so the asking end lacks only that news.
-	StatusEnded = 7
-	// StatusHopLimit: a hop exhausted the SYN's hop limit and sent ICMP Time
-	// Exceeded to the source; the SYN is dropped, as a router drops it.
-	StatusHopLimit = 8
-)
 
 var ErrLegacy = errors.New("a hop does not support resumable TCP")
 var ErrUnknownSession = errors.New("egress has no such TCP session")
@@ -105,17 +83,17 @@ func (id *SessionID) UnmarshalText(text []byte) error {
 // ResponseError maps a chain response status to an error.
 func ResponseError(status byte) error {
 	switch status {
-	case StatusOK, StatusOKAt:
+	case wire.ProxyOK, wire.ProxyOKAt:
 		return nil
-	case StatusLegacy:
+	case wire.ProxyLegacy:
 		return ErrLegacy
-	case StatusUnknown:
+	case wire.ProxyUnknown:
 		return ErrUnknownSession
-	case StatusNoRoute:
+	case wire.ProxyNoRoute:
 		return ErrNoRoute
-	case StatusEnded:
+	case wire.ProxyEnded:
 		return ErrSessionEnded
-	case StatusHopLimit:
+	case wire.ProxyHopLimit:
 		return ErrHopLimit
 	default:
 		return errors.New("TCP stream target refused")

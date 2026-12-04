@@ -224,7 +224,7 @@ func (r *DataPlane) newTCP(network model.ID, fingerprint string, mtu int, offloa
 			return nil, net.ErrClosed
 		}
 		hops, seq := state.tcp[network].flows.syn(from, to)
-		request, err := state.router.TCPRequest(network, from, to, hops, seq)
+		request, err := tcpRequest(state.router, network, from, to, hops, seq)
 		if err != nil {
 			if noRoute(err) {
 				err = fmt.Errorf("%w: %w", streamproxy.ErrNoRoute, err)
@@ -349,7 +349,7 @@ func (r *DataPlane) OpenEmbeddedTCP(ctx context.Context, network model.ID, from,
 	if err != nil || local || !state.mesh.StreamCarrier(network, next) {
 		return nil, nil
 	}
-	request, err := state.router.TCPRequest(network, from, to, 0, 0)
+	request, err := tcpRequest(state.router, network, from, to, 0, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -392,12 +392,32 @@ func (r *DataPlane) openAccessTCP(ctx context.Context, request streamproxy.Reque
 	return conn, err
 }
 
+// tcpRequest describes a connection entering a stream here. hops is what the
+// first relay may still spend, as the IP hop limit its SYN would carry there;
+// zero uses the default for a connection without a SYN (an embedded dial).
+func tcpRequest(router *forwarding.Router, network model.ID, from, to netip.AddrPort, hops uint8, seq uint32) (streamproxy.Request, error) {
+	source, destination, err := router.TCPEnds(network, from, to)
+	if err != nil {
+		return streamproxy.Request{}, err
+	}
+	if hops == 0 {
+		hops = wire.DefaultHopLimit
+	}
+	request := streamproxy.Request{Network: network, Source: source, Destination: destination, From: from, To: to, Hops: hops, Seq: seq}
+	return request, request.Validate()
+}
+
+// tcpConn is what forwarding routes of a stream request.
+func tcpConn(r streamproxy.Request) forwarding.TCPConn {
+	return forwarding.TCPConn{Network: r.Network, Source: r.Source, Destination: r.Destination, From: r.From, To: r.To, Hops: r.Hops}
+}
+
 func (r *DataPlane) openTCP(ctx context.Context, request streamproxy.Request, ingress model.ID) (streamproxy.Conn, error) {
 	state := r.state.Load()
 	if state == nil {
 		return nil, net.ErrClosed
 	}
-	next, local, err := state.router.TCPRoute(request, ingress)
+	next, local, err := state.router.TCPRoute(tcpConn(request), ingress)
 	if err != nil {
 		return nil, r.hopLimit(ctx, state, request, err)
 	}
@@ -578,9 +598,9 @@ func (r *DataPlane) acceptTCP(parent context.Context, network, remote model.ID, 
 		}
 		target, err = r.openTCP(ctx, request, remote)
 		if err != nil {
-			status := byte(streamproxy.StatusRefused)
+			status := byte(wire.ProxyRefused)
 			if errors.Is(err, streamproxy.ErrHopLimit) {
-				status = streamproxy.StatusHopLimit
+				status = wire.ProxyHopLimit
 			}
 			s.Write([]byte{status})
 			return err
@@ -607,6 +627,6 @@ func (r *DataPlane) hopLimit(ctx context.Context, state *runtimeState, request s
 	if !errors.Is(err, wire.ErrHopLimit) {
 		return err
 	}
-	_ = state.router.TCPTimeExceeded(ctx, request)
+	_ = state.router.TCPTimeExceeded(ctx, request.Network, request.From, request.To, request.Seq)
 	return streamproxy.ErrHopLimit
 }

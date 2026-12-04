@@ -9,7 +9,6 @@ import (
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/routing"
-	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -64,6 +63,6 @@ func TestClientNeighborCannotClaimAnotherSource(t *testing.T) {
 	}
 }
 
-func forwardingRequest(network, source, destination model.ID, from, to string) streamproxy.Request {
-	return streamproxy.Request{Network: network, Source: source, Destination: destination, From: netip.MustParseAddrPort(from), To: netip.MustParseAddrPort(to), Hops: wire.DefaultHopLimit}
+func forwardingRequest(network, source, destination model.ID, from, to string) forwarding.TCPConn {
+	return forwarding.TCPConn{Network: network, Source: source, Destination: destination, From: netip.MustParseAddrPort(from), To: netip.MustParseAddrPort(to), Hops: wire.DefaultHopLimit}
 }

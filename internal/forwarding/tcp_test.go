@@ -32,10 +32,12 @@ func TestTCPStreamAdmissionAndRoutes(t *testing.T) {
 		routers[node.ID] = r
 	}
 	a, b, c := n.Nodes[0].ID, n.Nodes[1].ID, n.Nodes[2].ID
-	request, err := routers[a].TCPRequest(n.ID, netip.MustParseAddrPort("10.42.0.1:34567"), netip.MustParseAddrPort("10.42.0.3:443"), 0, 0)
-	if err != nil {
-		t.Fatal(err)
+	from, to := netip.MustParseAddrPort("10.42.0.1:34567"), netip.MustParseAddrPort("10.42.0.3:443")
+	source, destination, err := routers[a].TCPEnds(n.ID, from, to)
+	if err != nil || source != a || destination != c {
+		t.Fatalf("ends: %s %s %v", source, destination, err)
 	}
+	request := forwarding.TCPConn{Network: n.ID, Source: source, Destination: destination, From: from, To: to, Hops: wire.DefaultHopLimit}
 	if next, local, err := routers[a].TCPRoute(request, ""); err != nil || local || next != b {
 		t.Fatalf("source route: %s %v %v", next, local, err)
 	}
@@ -49,7 +51,6 @@ func TestTCPStreamAdmissionAndRoutes(t *testing.T) {
 		"unknown network":   func() { request.Network = testutil.ID(99) },
 		"spoofed source":    func() { request.Source = c },
 		"wrong destination": func() { request.Destination = b },
-		"zero port":         func() { request.To = netip.MustParseAddrPort("10.42.0.3:0") },
 		"exhausted hops":    func() { request.Hops = 1 },
 	} {
 		original := request
