@@ -44,46 +44,46 @@ type policy struct {
 type Mesh struct {
 	// muxResent counts stream frames sent again after a Link change;
 	// stallResets, TCP session hops reset for a stall.
-	muxResent      atomic.Uint64
-	relayForwarded atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
-	relayCopied    atomic.Uint64 // bytes a relay copied instead
-	stallResets    atomic.Uint64
-	streamHandler  StreamHandler
-	noResume       bool
-	linkState      atomic.Pointer[LinkStateHandler]
-	headers        link.Headers
-	extensionMu    sync.Mutex
-	extensionNext  time.Time
-	extensionSlots chan struct{}
-	dns            *endpointDNS
-	identity       ed25519.PrivateKey
-	replay         secure.ReplayFilter
-	ctx            context.Context
-	cancel         context.CancelFunc
-	listener       net.Listener
-	tcp            *transport.TCP
-	punches        map[punchKey]*transport.PunchMux
-	punchDials     map[punchKey]*punchDial
-	punchNotify    chan struct{}
-	webListener    *connIngress
-	webServer      *http.Server
-	tls               *tls.Config
-	wssTLS            *tls.Config
-	requireOriginMTLS bool
-	wsRoots           *x509.CertPool
-	sniffSlots     chan struct{}
-	pending        map[net.Conn]bool
-	udp            *transport.UDP
-	quic           *transport.QUICHub
-	receive        Receive
-	mu             sync.Mutex
-	groups         map[key]*group
-	slots          chan struct{}
-	punchSlots     chan struct{}
-	acceptSlots    chan struct{}
-	wg             sync.WaitGroup
-	closed         bool
-	linkOptions    link.Options
+	muxResent          atomic.Uint64
+	relayForwarded     atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
+	relayCopied        atomic.Uint64 // bytes a relay copied instead
+	stallResets        atomic.Uint64
+	streamHandler      StreamHandler
+	noResume           bool
+	linkState          atomic.Pointer[LinkStateHandler]
+	headers            link.Headers
+	extensionMu        sync.Mutex
+	extensionNext      time.Time
+	extensionSlots     chan struct{}
+	dns                *endpointDNS
+	identity           ed25519.PrivateKey
+	replay             secure.ReplayFilter
+	ctx                context.Context
+	cancel             context.CancelFunc
+	listener           net.Listener
+	tcp                *transport.TCP
+	punches            map[punchKey]*transport.PunchMux
+	punchDials         map[punchKey]*punchDial
+	punchNotify        chan struct{}
+	webListener        *connIngress
+	webServer          *http.Server
+	tls                *tls.Config
+	wssTLS             *tls.Config
+	requireOriginMTLS  bool
+	wsRoots            *x509.CertPool
+	sniffSlots         chan struct{}
+	pending            map[net.Conn]bool
+	udp                *transport.UDP
+	quic               *transport.QUICHub
+	receive            Receive
+	mu                 sync.Mutex
+	groups             map[key]*group
+	slots              chan struct{}
+	punchSlots         chan struct{}
+	acceptSlots        chan struct{}
+	wg                 sync.WaitGroup
+	closed             bool
+	linkOptions        link.Options
 	streamWindow       uint64
 	quicBudget         *quic.StreamReceiveBudget
 	preferredTransport model.Transport
@@ -93,17 +93,17 @@ type Mesh struct {
 
 // Options configures transport and mux receive windows for a Mesh.
 type Options struct {
-	QUIC            transport.QUICOptions
-	StreamWindow    uint64
+	QUIC         transport.QUICOptions
+	StreamWindow uint64
 	// OriginClientCAs requires incoming WSS connections to authenticate with
 	// a client certificate signed by one of these CAs (CDN mTLS origin pull).
 	OriginClientCAs *x509.CertPool
 	// OriginTLS optionally overrides the server TLS config for incoming WSS
 	// connections (for example, a CA-signed origin certificate verified by a CDN).
-	OriginTLS       *tls.Config
+	OriginTLS *tls.Config
 	// WebSocketRoots overrides the CA roots trusted when dialing WSS endpoints
 	// behind a CDN or reverse proxy (nil uses system roots plus peer identity pin).
-	WebSocketRoots  *x509.CertPool
+	WebSocketRoots *x509.CertPool
 	// PreferredTransport, when set and allowed by an Edge, causes the dialer to
 	// use only this transport while healthy, falling back to other allowed
 	// transports when all preferred candidates fail and switching back on recovery.

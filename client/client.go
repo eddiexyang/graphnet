@@ -190,14 +190,14 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	c.ctx, c.cancel = context.WithCancel(sockets.With(context.WithoutCancel(ctx), sockets.Hooks{Control: cfg.Control, Lookup: cfg.Lookup}))
 	var control *agent.Client
 	c.runtime, err = agent.NewDataPlane(c.ctx, cfg.PrivateKey, agent.DataPlaneOptions{
-		TunnelFactory: c.newStack,
+		TunnelFactory:               c.newStack,
 		Embedded:                    true,
 		QUICStreamReceiveWindow:     cfg.QUICStreamReceiveWindow,
 		QUICConnectionReceiveWindow: cfg.QUICConnectionReceiveWindow,
 		StreamReceiveWindow:         cfg.StreamReceiveWindow,
 		WebSocketRoots:              cfg.WebSocketRoots,
 		PreferredTransport:          prefTransport,
-		Logger:        cfg.Logger,
+		Logger:                      cfg.Logger,
 		Endpoints: func(endpoints []model.Endpoint) error {
 			if control == nil {
 				return nil
@@ -369,4 +369,3 @@ func (c *Client) Close() error {
 	c.control.Close()
 	return err
 }
-

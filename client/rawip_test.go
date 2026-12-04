@@ -72,13 +72,21 @@ func TestClientRawIPTracerouteEchoAndGRE(t *testing.T) {
 		}
 		reply[10], reply[11] = 0, 0
 		binary.BigEndian.PutUint16(reply[10:12], rawInternetChecksum(reply[:20]))
-		go func() { if err := cn.runtimes[2].SendIP(ctx, netID, reply); err != nil { t.Logf("node2 SendIP err: %v", err) } else { t.Logf("node2 sent reply proto=%d len=%d", reply[9], len(reply)) } }()
+		go func() {
+			if err := cn.runtimes[2].SendIP(ctx, netID, reply); err != nil {
+				t.Logf("node2 SendIP err: %v", err)
+			} else {
+				t.Logf("node2 sent reply proto=%d len=%d", reply[9], len(reply))
+			}
+		}()
 		return true
 	})
 
 	c, err := Start(ctx, Config{
-		Server:     "https://controller.graphnet.test:" + cn.port,
-		Lookup: func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil },
+		Server: "https://controller.graphnet.test:" + cn.port,
+		Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		},
 		CA:         cn.ca.PEM,
 		PrivateKey: clientKey,
 	})

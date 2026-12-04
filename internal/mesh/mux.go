@@ -1774,8 +1774,14 @@ func (s *muxStream) failLocked(err error) {
 	s.m.endedLocked(s.id)
 	s.cancel()
 	s.dlMu.Lock()
-	if s.readTimer != nil { s.readTimer.Stop(); s.readTimer = nil }
-	if s.writeTmr != nil { s.writeTmr.Stop(); s.writeTmr = nil }
+	if s.readTimer != nil {
+		s.readTimer.Stop()
+		s.readTimer = nil
+	}
+	if s.writeTmr != nil {
+		s.writeTmr.Stop()
+		s.writeTmr = nil
+	}
 	s.dlMu.Unlock()
 }
 

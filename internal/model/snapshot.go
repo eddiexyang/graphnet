@@ -17,16 +17,16 @@ type Snapshot struct {
 }
 
 type NetworkConfig struct {
-	ID        ID            `json:"id"`
-	Name      string        `json:"name"`
+	ID          ID            `json:"id"`
+	Name        string        `json:"name"`
 	CIDR        netip.Prefix  `json:"cidr"`
 	MTU         int           `json:"mtu"`
 	KeyExchange KeyExchange   `json:"key_exchange,omitempty"`
 	Cipher      CipherSuite   `json:"cipher"`
-	Self      Node          `json:"self"`
-	Directory []Destination `json:"directory"`
-	Peers     []Peer        `json:"peers"`
-	Routes    []Route       `json:"routes"`
+	Self        Node          `json:"self"`
+	Directory   []Destination `json:"directory"`
+	Peers       []Peer        `json:"peers"`
+	Routes      []Route       `json:"routes"`
 	// EqualCostPaths is the Network's setting; Agents apply it per hop.
 	EqualCostPaths EqualCostPaths `json:"equal_cost_paths,omitempty"`
 	// FailureDetection is the Network's Link health timeout in milliseconds.

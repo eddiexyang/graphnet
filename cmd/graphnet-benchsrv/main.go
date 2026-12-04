@@ -102,7 +102,7 @@ func newBenchTun(cfg tunnel.Config) (*benchTun, error) {
 	return &benchTun{cfg: cfg, stack: s, link: ep, ctx: ctx, stop: cancel}, nil
 }
 
-func (b *benchTun) Name() string                  { return "bench0" }
+func (b *benchTun) Name() string                 { return "bench0" }
 func (b *benchTun) Configuration() tunnel.Config { return b.cfg }
 
 func copyPacketViews(dst []byte, pkt *stack.PacketBuffer) int {

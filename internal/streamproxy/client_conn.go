@@ -16,9 +16,9 @@ import (
 // half-close, and TCP RST semantics on close with unread data.
 func ClientConn(parent context.Context, stream Conn, from, to netip.AddrPort, release func()) net.Conn {
 	app := &clientConn{
-		stream:  stream,
-		local:   net.TCPAddrFromAddrPort(from),
-		remote:  net.TCPAddrFromAddrPort(to),
+		stream: stream,
+		local:  net.TCPAddrFromAddrPort(from),
+		remote: net.TCPAddrFromAddrPort(to),
 		release: sync.OnceFunc(func() {
 			if release != nil {
 				release()

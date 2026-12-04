@@ -107,7 +107,9 @@ func TestWSSDirectAndWSStreamTransfer(t *testing.T) {
 }
 
 // TestWSSThroughCDNMiddleboxWithMTLSOrigin simulates a full CDN middlebox:
-//   Client --(TLS 1.3 X25519 + WSS)--> CDN Edge --(mTLS TLS 1.3 X25519 + WSS)--> Origin Agent
+//
+//	Client --(TLS 1.3 X25519 + WSS)--> CDN Edge --(mTLS TLS 1.3 X25519 + WSS)--> Origin Agent
+//
 // Inside the WebSocket byte stream, GraphNet runs Noise XX + AES-128-GCM + mux streams.
 func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

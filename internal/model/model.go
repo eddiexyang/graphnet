@@ -206,16 +206,16 @@ func (c CipherSuite) Valid() bool {
 }
 
 type Network struct {
-	GroupLinks []GroupLink     `json:"group_links,omitempty"`
-	Groups     []FullMeshGroup `json:"groups,omitempty"`
-	ID         ID              `json:"id"`
-	Name       string          `json:"name"`
+	GroupLinks  []GroupLink     `json:"group_links,omitempty"`
+	Groups      []FullMeshGroup `json:"groups,omitempty"`
+	ID          ID              `json:"id"`
+	Name        string          `json:"name"`
 	CIDR        netip.Prefix    `json:"cidr"`
 	MTU         int             `json:"mtu"`
 	KeyExchange KeyExchange     `json:"key_exchange,omitempty"`
 	Cipher      CipherSuite     `json:"cipher"`
-	Nodes      []Node          `json:"nodes"`
-	Edges      []Edge          `json:"edges"`
+	Nodes       []Node          `json:"nodes"`
+	Edges       []Edge          `json:"edges"`
 	// LastIndex is the Node index assigned last; indexes are not reused
 	// until they wrap.
 	LastIndex uint16 `json:"last_index,omitempty"`

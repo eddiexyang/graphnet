@@ -57,4 +57,3 @@ func (r *Reconciler) restoreCachedRoutes(revision uint64) error {
 	}
 	return r.applyRoutes(update)
 }
-

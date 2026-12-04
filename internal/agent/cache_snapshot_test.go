@@ -3,7 +3,6 @@ package agent
 import (
 	"encoding/json"
 	"testing"
-
 )
 
 // A snapshot cached by a version this one cannot read is skipped, not fatal:

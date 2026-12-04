@@ -67,9 +67,13 @@ func newMemPair(unreliable bool) (*memPacketConn, *memPacketConn) {
 	return a, b
 }
 
-func (m *memPacketConn) Unreliable() bool     { return m.unreliable }
-func (m *memPacketConn) LocalAddr() net.Addr  { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
-func (m *memPacketConn) RemoteAddr() net.Addr { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2} }
+func (m *memPacketConn) Unreliable() bool { return m.unreliable }
+func (m *memPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+}
+func (m *memPacketConn) RemoteAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2}
+}
 func (m *memPacketConn) Close() error {
 	m.once.Do(func() { close(m.done) })
 	return nil
@@ -125,64 +129,64 @@ func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
 				b := a
 				b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, pubA
 
-			recA, recB := newMemPair(kind == model.UDP)
-			defer recA.Close()
-			defer recB.Close()
-			if kind == model.UDP {
-				// Drop the responder's first reply to exercise UDP 1-RTT retransmission.
-				recB.dropSend.Store(1)
-			}
-			replay := &secure.ReplayFilter{}
-			recvMsg := make(chan []byte, 1)
-			acceptErr := make(chan error, 1)
-			go func() {
-				ch, err := Accept(ctx, recB, kind, keyB, replay, func(secure.ClientHello) (secure.Config, error) { return b, nil })
+				recA, recB := newMemPair(kind == model.UDP)
+				defer recA.Close()
+				defer recB.Close()
+				if kind == model.UDP {
+					// Drop the responder's first reply to exercise UDP 1-RTT retransmission.
+					recB.dropSend.Store(1)
+				}
+				replay := &secure.ReplayFilter{}
+				recvMsg := make(chan []byte, 1)
+				acceptErr := make(chan error, 1)
+				go func() {
+					ch, err := Accept(ctx, recB, kind, keyB, replay, func(secure.ClientHello) (secure.Config, error) { return b, nil })
+					if err != nil {
+						acceptErr <- err
+						return
+					}
+					defer ch.Close()
+					got, err := ch.Receive(ctx)
+					if err != nil {
+						acceptErr <- err
+						return
+					}
+					recvMsg <- got
+				}()
+				sender, err := Dial(ctx, recA, a)
 				if err != nil {
-					acceptErr <- err
-					return
+					t.Fatalf("dial %s: %v", kind, err)
 				}
-				defer ch.Close()
-				got, err := ch.Receive(ctx)
-				if err != nil {
-					acceptErr <- err
-					return
-				}
-				recvMsg <- got
-			}()
-			sender, err := Dial(ctx, recA, a)
-			if err != nil {
-				t.Fatalf("dial %s: %v", kind, err)
-			}
-			defer sender.Close()
+				defer sender.Close()
 
-			msg := []byte("secret overlay data")
-			if err := sender.Send(ctx, msg); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case err := <-acceptErr:
-				t.Fatalf("accept/receive %s: %v", kind, err)
-			case got := <-recvMsg:
-				if !bytes.Equal(got, msg) {
-					t.Fatalf("receive %s: %q, want %q", kind, got, msg)
+				msg := []byte("secret overlay data")
+				if err := sender.Send(ctx, msg); err != nil {
+					t.Fatal(err)
 				}
-			}
-
-			recA.mu.Lock()
-			wire := append([]byte(nil), recA.recorded.Bytes()...)
-			recA.mu.Unlock()
-			recB.mu.Lock()
-			wire = append(wire, recB.recorded.Bytes()...)
-			recB.mu.Unlock()
-
-			pubAX, _ := secure.Ed25519PublicToX25519(pubA)
-			pubBX, _ := secure.Ed25519PublicToX25519(pubB)
-			for _, id := range []model.ID{a.Network, a.Edge, a.Local, a.Peer} {
-				rawID, _ := hex.DecodeString(string(id))
-				if bytes.Contains(wire, rawID) || bytes.Contains(wire, []byte(id)) {
-					t.Fatalf("%s wire leaked ID %s", kind, id)
+				select {
+				case err := <-acceptErr:
+					t.Fatalf("accept/receive %s: %v", kind, err)
+				case got := <-recvMsg:
+					if !bytes.Equal(got, msg) {
+						t.Fatalf("receive %s: %q, want %q", kind, got, msg)
+					}
 				}
-			}
+
+				recA.mu.Lock()
+				wire := append([]byte(nil), recA.recorded.Bytes()...)
+				recA.mu.Unlock()
+				recB.mu.Lock()
+				wire = append(wire, recB.recorded.Bytes()...)
+				recB.mu.Unlock()
+
+				pubAX, _ := secure.Ed25519PublicToX25519(pubA)
+				pubBX, _ := secure.Ed25519PublicToX25519(pubB)
+				for _, id := range []model.ID{a.Network, a.Edge, a.Local, a.Peer} {
+					rawID, _ := hex.DecodeString(string(id))
+					if bytes.Contains(wire, rawID) || bytes.Contains(wire, []byte(id)) {
+						t.Fatalf("%s wire leaked ID %s", kind, id)
+					}
+				}
 				for _, k := range [][]byte{pubA, pubB, pubAX[:], pubBX[:], msg} {
 					if bytes.Contains(wire, k) {
 						t.Fatalf("%s wire leaked key or plaintext", kind)

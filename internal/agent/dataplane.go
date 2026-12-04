@@ -215,9 +215,9 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 				MaxStreamReceiveWindow:     r.options.QUICStreamReceiveWindow,
 				MaxConnectionReceiveWindow: r.options.QUICConnectionReceiveWindow,
 			},
-			StreamWindow:    r.options.StreamReceiveWindow,
-			OriginClientCAs: r.options.OriginClientCAs,
-			OriginTLS:       r.options.OriginTLS,
+			StreamWindow:       r.options.StreamReceiveWindow,
+			OriginClientCAs:    r.options.OriginClientCAs,
+			OriginTLS:          r.options.OriginTLS,
 			WebSocketRoots:     r.options.WebSocketRoots,
 			PreferredTransport: r.options.PreferredTransport,
 		})

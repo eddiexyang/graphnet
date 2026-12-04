@@ -45,8 +45,8 @@ func TestValidateTopology(t *testing.T) {
 			e.A, e.B = e.B, e.A
 			s.Networks[0].Edges = append(s.Networks[0].Edges, e)
 		},
-		"self edge":      func(s *model.State) { s.Networks[0].Edges[0].B = s.Networks[0].Edges[0].A },
-		"dangling edge":  func(s *model.State) { s.Networks[0].Edges[0].B = testutil.ID(999) },
+		"self edge":            func(s *model.State) { s.Networks[0].Edges[0].B = s.Networks[0].Edges[0].A },
+		"dangling edge":        func(s *model.State) { s.Networks[0].Edges[0].B = testutil.ID(999) },
 		"zero weight":          func(s *model.State) { s.Networks[0].Edges[0].Weight = 0 },
 		"unknown cipher":       func(s *model.State) { s.Networks[0].Cipher = "none" },
 		"unknown key exchange": func(s *model.State) { s.Networks[0].KeyExchange = "none" },

@@ -483,8 +483,8 @@ type End struct {
 	// attempt cancels the chain being opened, so a route change does not
 	// wait for an attempt along the old route; rerouted asks the next
 	// attempt to start at once.
-	attempt  context.CancelFunc
-	rerouted bool
+	attempt     context.CancelFunc
+	rerouted    bool
 	orphan      time.Time
 	orphanTimer *time.Timer
 	readDL      time.Time
@@ -492,9 +492,9 @@ type End struct {
 	readDLTmr   *time.Timer
 	writeDLTmr  *time.Timer
 	onDone      []func()
-	done     bool
-	closed   bool
-	err      error
+	done        bool
+	closed      bool
+	err         error
 
 	// debug identifies the end in debug logs, as the session ID and role.
 	debug []any

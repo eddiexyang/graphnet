@@ -307,11 +307,11 @@ var supportedTestKeyExchanges = []model.KeyExchange{
 
 func TestAllKeyExchangesStatefulAndStateless(t *testing.T) {
 	wantSizes := map[model.KeyExchange][2]int{
-		model.KEXX25519:           {171, 48},
+		model.KEXX25519:          {171, 48},
 		model.KEXX25519MLKEM768:  {1356, 1136},
 		model.KEXX25519MLKEM1024: {1740, 1616},
-		model.KEXMLKEM768:         {1356, 1136},
-		model.KEXMLKEM1024:        {1740, 1616},
+		model.KEXMLKEM768:        {1356, 1136},
+		model.KEXMLKEM1024:       {1740, 1616},
 	}
 	for _, kex := range supportedTestKeyExchanges {
 		for _, suite := range supportedTestCiphers {
