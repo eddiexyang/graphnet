@@ -47,7 +47,7 @@ func (d *packetTestTUN) Write(b []byte) (int, error) {
 }
 func (d *packetTestTUN) Close() error { d.once.Do(func() { close(d.done) }); return nil }
 
-// Count physical connections independently of Mesh's logical Link reporting.
+// Count physical connections independently of the edge.Manager's logical Link reporting.
 func countingPacketProxy(t *testing.T, upstream string) (string, *atomic.Int32) {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")

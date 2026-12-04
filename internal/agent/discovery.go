@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"github.com/eddiexyang/graphnet/internal/discovery"
-	"github.com/eddiexyang/graphnet/internal/mesh"
+	"github.com/eddiexyang/graphnet/internal/edge"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"slices"
 	"time"
@@ -15,7 +15,7 @@ func (r *DataPlane) discover() {
 	defer r.wg.Done()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	var owner *mesh.Mesh
+	var owner *edge.Manager
 	var servers []string
 	var observed []model.Endpoint
 	var lastProbe time.Time
@@ -30,13 +30,13 @@ func (r *DataPlane) discover() {
 		if state == nil {
 			continue
 		}
-		endpoints, err := discovery.InterfacesWithOptions(r.identity.Public().(ed25519.PublicKey), state.mesh.Port(), discovery.InterfaceOptions{ExcludeContainerIPs: state.snapshot.ExcludeContainerIPs})
+		endpoints, err := discovery.InterfacesWithOptions(r.identity.Public().(ed25519.PublicKey), state.edges.Port(), discovery.InterfaceOptions{ExcludeContainerIPs: state.snapshot.ExcludeContainerIPs})
 		if err != nil {
 			r.options.Logger.Warn("interface discovery failed", "error", err)
 			continue
 		}
-		if owner != state.mesh || !slices.Equal(servers, state.snapshot.STUNServers) {
-			owner, servers = state.mesh, slices.Clone(state.snapshot.STUNServers)
+		if owner != state.edges || !slices.Equal(servers, state.snapshot.STUNServers) {
+			owner, servers = state.edges, slices.Clone(state.snapshot.STUNServers)
 			observed, lastProbe = nil, time.Time{}
 		}
 		probeInterval := 20 * time.Second
@@ -47,7 +47,7 @@ func (r *DataPlane) discover() {
 		if len(servers) != 0 && time.Since(lastProbe) >= probeInterval {
 			lastProbe = time.Now()
 			ctx, cancel := context.WithTimeout(r.ctx, 3500*time.Millisecond)
-			fresh, probeErr := discovery.Observe(ctx, r.identity.Public().(ed25519.PublicKey), servers, state.mesh.STUNBinding)
+			fresh, probeErr := discovery.Observe(ctx, r.identity.Public().(ed25519.PublicKey), servers, state.edges.STUNBinding)
 			cancel()
 			if probeErr != nil && r.ctx.Err() == nil {
 				r.options.Logger.Warn("STUN discovery incomplete", "error", probeErr)
@@ -81,7 +81,7 @@ func (r *DataPlane) discover() {
 		}
 		// Discard a probe completed for a replaced listener or STUN configuration.
 		current := r.state.Load()
-		if current == nil || current.mesh != state.mesh || current.snapshot.ExcludeContainerIPs != state.snapshot.ExcludeContainerIPs || !slices.Equal(current.snapshot.STUNServers, servers) {
+		if current == nil || current.edges != state.edges || current.snapshot.ExcludeContainerIPs != state.snapshot.ExcludeContainerIPs || !slices.Equal(current.snapshot.STUNServers, servers) {
 			continue
 		}
 		if r.ctx.Err() != nil {

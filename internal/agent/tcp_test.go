@@ -390,9 +390,9 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 						streams = streams || streamCarrier(transport)
 					}
 					if streams {
-						ready = ready && current.mesh.StreamsAvailable(network.ID, peer.Node.ID)
+						ready = ready && current.edges.StreamsAvailable(network.ID, peer.Node.ID)
 						if !options.legacy[i] && !legacyNode[peer.Node.ID] {
-							ready = ready && current.mesh.ResumeAvailable(network.ID, peer.Node.ID)
+							ready = ready && current.edges.ResumeAvailable(network.ID, peer.Node.ID)
 						}
 					}
 				}

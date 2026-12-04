@@ -48,7 +48,7 @@ func (r *DataPlane) Health() error {
 
 func (r *DataPlane) failTunnel(network model.ID, device *runtimeTunnel, err error) {
 	// Packet receivers must never wait for applyMu: Apply can hold it while
-	// retiring a Mesh and waiting for those same receivers to finish.
+	// retiring an edge.Manager and waiting for those same receivers to finish.
 	state := r.state.Load()
 	if r.ctx.Err() != nil || state == nil || state.devices[network] != device {
 		return

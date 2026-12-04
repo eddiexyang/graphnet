@@ -1,0 +1,222 @@
+package edge
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/eddiexyang/graphnet/internal/link"
+	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/packetbuf"
+)
+
+type Edge struct {
+	mux               *mux
+	qmu               sync.Mutex
+	qlinks            map[*link.Link]map[uint64]*qhopStream
+	qclosed           bool
+	extensionInflight int
+	extensionStart    time.Time
+	manager           *Manager
+	policy            atomic.Pointer[policy]
+	selector          *link.Selector
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wake              chan struct{}
+	mu                sync.Mutex
+	links             map[string]*link.Link
+	linkCandidates    map[string]link.Candidate
+	linkCaps          map[string]linkCaps
+	attempts          map[string]*attempt
+	retained          map[string]link.Candidate
+	suppressed        map[string]string
+	retiring          map[string]*retirement
+	draining          map[string]time.Time // disallowed Links kept until replaced
+	keepers           map[link.Path]string
+	wg                sync.WaitGroup
+}
+type attempt struct {
+	last      time.Time
+	candidate link.Candidate
+	cancel    context.CancelFunc
+	inflight  bool
+	next      time.Time
+	delay     time.Duration
+}
+
+func (m *Manager) newEdge(cfg *policy) *Edge {
+	ctx, cancel := context.WithCancel(m.ctx)
+	g := &Edge{manager: m, selector: link.NewSelector(cfg.self, cfg.peer.Node.ID, cfg.peer.Edge.PreferredCandidate), ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), links: map[string]*link.Link{}, linkCandidates: map[string]link.Candidate{}, linkCaps: map[string]linkCaps{}, attempts: map[string]*attempt{}, retained: map[string]link.Candidate{}}
+	g.policy.Store(cfg)
+	g.suppressed = map[string]string{}
+	g.retiring = map[string]*retirement{}
+	g.draining = map[string]time.Time{}
+	g.keepers = map[link.Path]string{}
+	// IDs differ in parity so both Agents can open streams without coordination.
+	g.mux = newMux(g, cfg.self < cfg.peer.Node.ID, func(s *muxStream) { m.acceptMuxStream(g, s) })
+	g.wg.Add(1)
+	go g.schedule()
+	return g
+}
+func (g *Edge) close() {
+	g.closeQUICStreams()
+	g.mux.close()
+	g.cancel()
+	g.mu.Lock()
+	links := make([]*link.Link, 0, len(g.links))
+	for _, l := range g.links {
+		links = append(links, l)
+	}
+	g.mu.Unlock()
+	for _, l := range links {
+		l.Close()
+	}
+	g.wg.Wait()
+}
+
+// linkCaps lists capabilities this side offered (dialer) or accepted from an
+// offer (acceptor, which announces each with a hello message).
+type linkCaps struct {
+	streams, streamHello, linkState, linkStateHello bool
+	quicStreams, quicStreamHello                    bool
+	resume, windows                                 bool
+	sizeProbe, sizeProbeHello                       bool
+	accepted                                        bool
+	// peerHeartbeat is the dialer's heartbeat, as its introduction stated.
+	peerHeartbeat time.Duration
+	// heartbeat is the dialer's heartbeat as the acceptor understood its
+	// introduction; the dialer never probes more slowly than that.
+	heartbeat time.Duration
+}
+
+// legacyHeartbeat is the heartbeat of dialers that do not state theirs.
+const legacyHeartbeat = 2 * time.Second
+
+// linkTiming derives a Link's heartbeat and timeout from the Network's
+// failover time: a silent Link fails within its timeout plus one heartbeat,
+// two thirds of it, which leaves the last third to reroute and rebuild
+// sessions. An acceptor also allows three of the dialer's heartbeats, so a
+// dialer with a slower setting is not taken for failed. A TCP-backed Link
+// stretches the timeout to its RTT; see Link.timeoutLocked.
+func linkTiming(detection time.Duration, caps linkCaps) (heartbeat, timeout time.Duration) {
+	timeout = detection / 2
+	if caps.accepted {
+		peer := caps.peerHeartbeat
+		if peer <= 0 {
+			peer = legacyHeartbeat
+		}
+		timeout = max(timeout, 3*min(peer, model.MaxFailureDetection*time.Millisecond/3))
+	}
+	heartbeat = timeout / 3
+	if !caps.accepted && caps.heartbeat > 0 && caps.heartbeat < heartbeat {
+		// The acceptor's timeout allows three of the heartbeats this side
+		// stated when the Link was set up; probing more slowly than that
+		// would have the acceptor take the Link for failed. The timeout still
+		// spans at most 64 heartbeats.
+		heartbeat = caps.heartbeat
+		timeout = min(timeout, 64*heartbeat)
+	}
+	return heartbeat, timeout
+}
+
+func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, pathExchange bool, caps linkCaps) {
+	g.mu.Lock()
+	if g.ctx.Err() != nil {
+		g.mu.Unlock()
+		channel.Close()
+		return
+	}
+	cfg := g.policy.Load()
+	if !g.allowsCandidateLocked(cfg, candidate) {
+		g.mu.Unlock()
+		channel.Close()
+		return
+	}
+	options := g.manager.linkOptions
+	if options.Heartbeat == 0 {
+		options.Heartbeat, options.Timeout = linkTiming(cfg.detection, caps)
+	}
+	options.PathExchange = pathExchange
+	options.Accepted = caps.accepted
+	if caps.streams {
+		options.Streams, options.StreamHello = g.mux, caps.streamHello
+	}
+	if caps.quicStreams && channel.SupportsSubstreams() {
+		options.QUICStreams = true
+		options.QUICStreamHello = caps.quicStreamHello
+		options.QUICStreamHandler = g
+		options.Substreams = &link.SubstreamProvider{
+			Open: func(ctx context.Context, urgency int8, incremental bool) (link.Substream, error) {
+				return channel.OpenSubstream(ctx, urgency, incremental)
+			},
+			Accept: func(ctx context.Context) (link.Substream, error) {
+				return channel.AcceptSubstream(ctx)
+			},
+			ErrorCode: link.SubstreamErrorCode,
+		}
+	}
+	if caps.linkState {
+		options.LinkState, options.LinkStateHello = g, caps.linkStateHello
+	}
+	options.SizeProbe, options.SizeProbeHello = caps.sizeProbe, caps.sizeProbeHello
+	options.Resume = caps.resume
+	options.Windows = caps.windows
+	if h := g.manager.linkStateHandler(); h != nil {
+		options.Failed = h.LinkFailed
+	}
+	l, err := link.New(g.ctx, channel, link.Info{NetworkID: cfg.network, EdgeID: cfg.peer.Edge.ID, PeerID: cfg.peer.Node.ID, CandidateID: candidate.ID, Transport: candidate.Endpoint.Transport}, g.manager.headers, options)
+	if err != nil {
+		g.mu.Unlock()
+		channel.Close()
+		return
+	}
+	g.links[l.ID()] = l
+	g.linkCandidates[l.ID()] = candidate
+	g.linkCaps[l.ID()] = caps
+	if candidate.Endpoint.Source == model.Observed || candidate.Target.IsValid() {
+		g.retained[candidate.ID] = candidate
+	}
+	g.selector.Add(l)
+	g.wg.Add(2)
+	g.mu.Unlock()
+	// A slow local TUN or downstream peer must not hold up path negotiation.
+	go func() {
+		defer g.wg.Done()
+		for {
+			select {
+			case message := <-l.Selections():
+				g.selector.HandleSelection(l, message)
+				g.wakeSchedule()
+			case message := <-l.Retirements():
+				g.handleRetirement(l, message)
+			case <-l.Done():
+				return
+			case <-g.ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		defer g.wg.Done()
+		defer func() {
+			l.Close()
+			g.selector.Remove(l.ID())
+			g.mu.Lock()
+			delete(g.links, l.ID())
+			delete(g.linkCandidates, l.ID())
+			g.mu.Unlock()
+		}()
+
+		var owners [packetbuf.BatchSize]*packetbuf.Buffer
+		for {
+			count, err := l.ReadOwnedBatch(g.ctx, owners[:])
+			if err != nil {
+				return
+			}
+			// The receiver forwards transit frames in these buffers.
+			g.manager.receive(g.ctx, cfg.peer.Node.ID, owners[:count])
+			clear(owners[:count])
+		}
+	}()
+}

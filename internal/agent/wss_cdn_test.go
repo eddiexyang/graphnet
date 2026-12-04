@@ -343,10 +343,10 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 	// Wait for WSS link through CDN + mTLS origin pull to come up with streams.
 	waitFor(t, 15*time.Second, "WSS CDN mTLS link ready", func() bool {
 		st := clientDP.state.Load()
-		if st == nil || st.mesh == nil {
+		if st == nil || st.edges == nil {
 			return false
 		}
-		return st.mesh.StreamsAvailable(netCfg.ID, netCfg.Nodes[1].ID)
+		return st.edges.StreamsAvailable(netCfg.ID, netCfg.Nodes[1].ID)
 	})
 	if !clientTLSOK.Load() {
 		t.Fatal("client -> CDN did not negotiate TLS 1.3 X25519")

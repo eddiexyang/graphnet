@@ -18,11 +18,11 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
+	"github.com/eddiexyang/graphnet/internal/edge"
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/gateway"
 	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/linkstate"
-	"github.com/eddiexyang/graphnet/internal/mesh"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
@@ -61,7 +61,7 @@ type DataPlaneOptions struct {
 type runtimeState struct {
 	snapshot model.Snapshot
 	router   *forwarding.Router
-	mesh     *mesh.Mesh
+	edges    *edge.Manager
 	devices  map[model.ID]*runtimeTunnel
 	tcp      map[model.ID]*runtimeTCP
 	// selfAddress is this Agent's overlay address per network, for replay
@@ -147,7 +147,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	var tunnelUpdates []tunnelUpdate
 	updatedTunnels := 0
 	committed := false
-	newMesh := false
+	newManager := false
 	gatewayChanged := false
 	defer func() {
 		if !committed {
@@ -168,8 +168,8 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 			for _, device := range prepared {
 				device.Close()
 			}
-			if newMesh && next.mesh != nil {
-				next.mesh.Close()
+			if newManager && next.edges != nil {
+				next.edges.Close()
 			}
 		}
 	}()
@@ -204,14 +204,14 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		next.devices[network.ID] = newRuntimeTunnel(device)
 	}
 	if previous != nil && (r.options.Embedded || previous.snapshot.ListenPort == snapshot.ListenPort) {
-		next.mesh = previous.mesh
+		next.edges = previous.edges
 	} else {
 		var err error
 		port := snapshot.ListenPort
 		if r.options.Embedded {
 			port = 0
 		}
-		next.mesh, err = mesh.NewWithOptions(r.ctx, r.identity, r.options.BindHost, port, r.receiveBatch, headers{r}, mesh.Options{
+		next.edges, err = edge.New(r.ctx, r.identity, r.options.BindHost, port, r.receiveBatch, headers{r}, edge.Options{
 			QUIC: carrier.QUICOptions{
 				MaxStreamReceiveWindow:     r.options.QUICStreamReceiveWindow,
 				MaxConnectionReceiveWindow: r.options.QUICConnectionReceiveWindow,
@@ -225,20 +225,20 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		if err != nil {
 			return fmt.Errorf("listen for peers: %w", err)
 		}
-		next.mesh.EnableStreams(r.acceptTCP)
+		next.edges.EnableStreams(r.acceptTCP)
 		if r.options.legacyStreams {
-			next.mesh.DisableResume()
+			next.edges.DisableResume()
 		}
-		next.mesh.EnableLinkState(r.linkStateHandler())
-		newMesh = true
+		next.edges.EnableLinkState(r.linkStateHandler())
+		newManager = true
 	}
 	forwardingSnapshot := carryLiveRoutes(snapshot, r.lastRoutes)
-	router, err := forwarding.New(forwardingSnapshot, next.mesh.Send, r.deliver, forwarding.BatchOptions{Deliver: r.deliverBatch, SendOwned: next.mesh.SendOwnedBatch})
+	router, err := forwarding.New(forwardingSnapshot, next.edges.Send, r.deliver, forwarding.BatchOptions{Deliver: r.deliverBatch, SendOwned: next.edges.SendOwnedBatch})
 	if err != nil {
 		return err
 	}
 	router.SetTCPIntercept(r.interceptTCP)
-	router.SetTCPCarrier(next.mesh.TCPCarrier)
+	router.SetTCPCarrier(next.edges.TCPCarrier)
 	router.SetSessionReplay(r.handleReplayRequest)
 	next.router = router
 	for _, network := range snapshot.Networks {
@@ -271,7 +271,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		return fmt.Errorf("configure gateway: %w", err)
 	}
 	gatewayChanged = true
-	if err := next.mesh.Apply(snapshot); err != nil {
+	if err := next.edges.Apply(snapshot); err != nil {
 		return err
 	}
 	r.state.Store(next)
@@ -305,8 +305,8 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		}
 	}
 	if previous != nil {
-		if previous.mesh != next.mesh {
-			previous.mesh.Close()
+		if previous.edges != next.edges {
+			previous.edges.Close()
 		}
 		for id, device := range previous.devices {
 			if next.devices[id] != device {
@@ -370,7 +370,7 @@ func (r *DataPlane) Report() []model.LinkStatus {
 	if state == nil {
 		return nil
 	}
-	return state.mesh.Report()
+	return state.edges.Report()
 }
 
 // Counters reports data-plane event totals.
@@ -379,7 +379,7 @@ func (r *DataPlane) Counters() map[string]uint64 {
 	if state == nil {
 		return nil
 	}
-	counters := state.mesh.Counters()
+	counters := state.edges.Counters()
 	for k, v := range r.sessionCounters() {
 		counters[k] = v
 	}
@@ -406,7 +406,7 @@ func (r *DataPlane) Close() error {
 		for _, device := range state.devices {
 			device.Close()
 		}
-		state.mesh.Close()
+		state.edges.Close()
 		for _, tcp := range state.tcp {
 			tcp.engine.Close()
 		}

@@ -3,8 +3,8 @@ package agent
 import (
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/edge"
 	"github.com/eddiexyang/graphnet/internal/linkstate"
-	"github.com/eddiexyang/graphnet/internal/mesh"
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
@@ -16,7 +16,7 @@ func (r *DataPlane) newLinkState() *linkstate.Engine {
 		Identity: r.identity,
 		Send: func(network, peer model.ID, raw []byte) bool {
 			state := r.state.Load()
-			return state != nil && state.mesh.SendLinkState(network, peer, raw)
+			return state != nil && state.edges.SendLinkState(network, peer, raw)
 		},
 		// An edge is usable here while it has a healthy Link, the condition
 		// the Agent also reports to the controller, unless damping holds it.
@@ -34,7 +34,7 @@ func (r *DataPlane) newLinkState() *linkstate.Engine {
 			}
 			grace := map[model.ID]time.Duration{}
 			if state := r.state.Load(); state != nil {
-				for _, s := range state.mesh.Report() {
+				for _, s := range state.edges.Report() {
 					switch {
 					case s.Healthy:
 						mark(up, s.NetworkID, s.EdgeID)
@@ -67,8 +67,8 @@ func (r *DataPlane) newLinkState() *linkstate.Engine {
 	})
 }
 
-func (r *DataPlane) linkStateHandler() mesh.LinkStateHandler {
-	return mesh.LinkStateHandler{
+func (r *DataPlane) linkStateHandler() edge.LinkStateHandler {
+	return edge.LinkStateHandler{
 		Ready: r.linkState.PeerReady,
 		Receive: func(network, peer model.ID, raw []byte) {
 			_ = r.linkState.Receive(network, peer, raw)

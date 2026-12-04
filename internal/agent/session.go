@@ -117,7 +117,7 @@ func (r *DataPlane) rerouteSessions() {
 			continue
 		}
 		next, local, err := state.router.TCPRoute(tcpConn(s.request), "")
-		if err != nil || local || next != s.next || !state.mesh.ResumeAvailable(s.request.Network, next) {
+		if err != nil || local || next != s.next || !state.edges.ResumeAvailable(s.request.Network, next) {
 			moved = append(moved, s)
 		}
 	}
@@ -132,7 +132,7 @@ func (r *DataPlane) rerouteSessions() {
 	var reset []*relayChain
 	for c := range r.sessions.relays {
 		next, local, err := state.router.TCPRoute(tcpConn(c.request), c.upstream)
-		if err != nil || local || next != c.next || !state.mesh.ResumeAvailable(c.request.Network, next) {
+		if err != nil || local || next != c.next || !state.edges.ResumeAvailable(c.request.Network, next) {
 			reset = append(reset, c)
 			delete(r.sessions.relays, c)
 			r.sessions.resets++
@@ -162,7 +162,7 @@ func (r *DataPlane) startSession(ctx context.Context, request streamproxy.Reques
 		return nil, net.ErrClosed
 	}
 	next, local, err := state.router.TCPRoute(tcpConn(request), "")
-	if err != nil || local || !state.mesh.ResumeAvailable(request.Network, next) {
+	if err != nil || local || !state.edges.ResumeAvailable(request.Network, next) {
 		return nil, nil
 	}
 	entry, key, end, err := r.startIngress(ctx, request)
@@ -235,13 +235,13 @@ func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, 
 		return nil, "", 0, errors.New("TCP session egress is this Agent")
 	}
 	waitStreams(ctx, state, request.Network, next)
-	if !state.mesh.ResumeAvailable(request.Network, next) {
-		if state.mesh.StreamsAvailable(request.Network, next) || state.mesh.PacketsOnly(request.Network, next) {
+	if !state.edges.ResumeAvailable(request.Network, next) {
+		if state.edges.StreamsAvailable(request.Network, next) || state.edges.PacketsOnly(request.Network, next) {
 			return nil, "", 0, streamproxy.ErrLegacy
 		}
 		return nil, "", 0, errNoCarriage
 	}
-	s, err := state.mesh.OpenStream(ctx, request.Network, next)
+	s, err := state.edges.OpenStream(ctx, request.Network, next)
 	if err != nil {
 		return nil, "", 0, err
 	}
