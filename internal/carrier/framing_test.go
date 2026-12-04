@@ -3,32 +3,21 @@ package carrier
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
-	"errors"
-	"io"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
-
-type gatherConn struct {
-	net.Conn
-	calls atomic.Int32
-	err   error
-}
-
-type countedWriteConn struct {
-	net.Conn
-	writes atomic.Int32
-}
 
 type framingSink struct{ net.Conn }
 
 func (framingSink) Write(b []byte) (int, error)      { return len(b), nil }
 func (framingSink) SetWriteDeadline(time.Time) error { return nil }
+func (framingSink) SetReadDeadline(time.Time) error  { return nil }
+func (framingSink) Read([]byte) (int, error)         { select {} }
+func (framingSink) Close() error                     { return nil }
 
 type gatherFramingSink struct{ framingSink }
 
@@ -40,32 +29,40 @@ func (gatherFramingSink) WriteBuffers(parts net.Buffers) (int64, error) {
 	return size, nil
 }
 
-// Measure transport framing CPU/copies only, excluding crypto and network I/O.
-func BenchmarkTransportFraming(b *testing.B) {
-	messages := make([][]byte, 32)
+func frame(index uint32, body []byte) []byte {
+	out := make([]byte, wire.StreamHeaderSize, wire.StreamHeaderSize+len(body))
+	wire.PutStreamHeader(out, index, len(body))
+	return append(out, body...)
+}
+
+// Measure framing CPU and copies only, without crypto or network I/O.
+func BenchmarkStreamFraming(b *testing.B) {
 	var framed []byte
-	for i := range messages {
-		messages[i] = bytes.Repeat([]byte{byte(i)}, 1280)
-		framed = binary.BigEndian.AppendUint32(framed, uint32(len(messages[i])))
-		framed = append(framed, messages[i]...)
+	parts := make([][]byte, 0, 64)
+	for i := range 32 {
+		body := bytes.Repeat([]byte{byte(i)}, 1280)
+		f := frame(1, body)
+		framed = append(framed, f...)
+		parts = append(parts, f[:wire.StreamHeaderSize], f[wire.StreamHeaderSize:])
 	}
-	for _, mode := range []string{"copy", "gather", "producer-framed"} {
+	for _, mode := range []string{"contiguous", "gather"} {
 		b.Run(mode, func(b *testing.B) {
 			var conn net.Conn = framingSink{}
 			if mode == "gather" {
 				conn = gatherFramingSink{}
 			}
-			sender := NewStream(conn)
+			l, err := NewStream(conn, false).Open(1)
+			if err != nil {
+				b.Fatal(err)
+			}
 			ctx := context.Background()
 			b.ReportAllocs()
 			b.SetBytes(32 * 1280)
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				var err error
-				if mode == "producer-framed" {
-					err = sender.SendFramedBatch(ctx, framed)
+			for b.Loop() {
+				if mode == "gather" {
+					err = l.SendParts(ctx, parts)
 				} else {
-					err = sender.SendBatch(ctx, messages)
+					err = l.SendFrames(ctx, framed)
 				}
 				if err != nil {
 					b.Fatal(err)
@@ -75,193 +72,188 @@ func BenchmarkTransportFraming(b *testing.B) {
 	}
 }
 
-func (c *countedWriteConn) Write(data []byte) (int, error) {
-	c.writes.Add(1)
-	return c.Conn.Write(data)
-}
-
-func TestStreamFramedBatchPreservesWireAndOwnership(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	conn := &countedWriteConn{Conn: a}
-	sender, receiver := NewStream(conn), NewStream(b)
-	messages := [][]byte{[]byte("first"), bytes.Repeat([]byte("payload"), 1200), []byte("last")}
-	var frames []byte
-	for _, data := range messages {
-		frames = binary.BigEndian.AppendUint32(frames, uint32(len(data)))
-		frames = append(frames, data...)
-	}
-	original := bytes.Clone(frames)
-	done := make(chan error, 1)
-	go func() { done <- sender.SendFramedBatch(ctx, frames) }()
-	for _, want := range messages {
-		got, err := receiver.Receive(ctx)
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatal("framed batch changed record bytes", len(got), err)
-		}
-	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if conn.writes.Load() != 1 || sender.writeBuffer != nil || !bytes.Equal(frames, original) {
-		t.Fatal("contiguous batch copied, split or mutated owned framing")
-	}
-}
-
-func TestStreamFramedBatchRejectsMalformedInputBeforeWrite(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	conn := &countedWriteConn{Conn: a}
-	sender := NewStream(conn)
-	for _, frames := range [][]byte{nil, {0}, {0, 0, 0, 0}, {0, 0, 0, 2, 1}, binary.BigEndian.AppendUint32(nil, wire.MaxMessage+1), bytes.Repeat([]byte{0, 0, 0, 1, 1}, 129)} {
-		if err := sender.SendFramedBatch(context.Background(), frames); err == nil {
-			t.Fatal("invalid framed input accepted")
-		}
-	}
-	if conn.writes.Load() != 0 {
-		t.Fatal("malformed framing reached the socket")
-	}
-}
-
-func TestStreamFramedBatchCancellation(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	s := NewStream(a)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- s.SendFramedBatch(ctx, []byte{0, 0, 0, 1, 1}) }()
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("framed write ignored cancellation")
-	}
-}
-
-func (c *gatherConn) WriteBuffers(parts net.Buffers) (int64, error) {
-	c.calls.Add(1)
-	if c.err != nil {
-		return 0, c.err
-	}
-	return parts.WriteTo(c.Conn)
-}
-
-func TestStreamWrappedGatherAndFallback(t *testing.T) {
-	for _, gather := range []bool{false, true} {
-		t.Run(map[bool]string{false: "fallback", true: "gather"}[gather], func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			a, b := net.Pipe()
-			defer a.Close()
-			defer b.Close()
-			wrapped := &gatherConn{Conn: a}
-			var conn net.Conn = a
-			if gather {
-				conn = wrapped
-			}
-			sender, receiver := NewStream(conn), NewStream(b)
-			messages := [][]byte{[]byte("first"), bytes.Repeat([]byte("payload"), 1200), []byte("last")}
-			done := make(chan error, 1)
-			go func() { done <- sender.SendBatch(ctx, messages) }()
-			for _, want := range messages {
-				got, err := receiver.Receive(ctx)
-				if err != nil || !bytes.Equal(got, want) {
-					t.Fatalf("got %d bytes, err=%v", len(got), err)
-				}
-			}
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-			if gather && (wrapped.calls.Load() != 1 || sender.writeBuffer != nil) {
-				t.Fatal("wrapped gather path flattened the batch")
-			}
-			if !gather && len(sender.writeBuffer) == 0 {
-				t.Fatal("fallback framing was not exercised")
-			}
-		})
-	}
-}
-
-func TestStreamGatherFailureClosesConnection(t *testing.T) {
-	a, b := net.Pipe()
-	defer b.Close()
-	want := io.ErrShortWrite
-	s := NewStream(&gatherConn{Conn: a, err: want})
-	if err := s.SendBatch(context.Background(), [][]byte{[]byte("data")}); !errors.Is(err, want) {
-		t.Fatal(err)
-	}
-	if _, err := b.Read(make([]byte, 1)); err != io.EOF {
-		t.Fatal("failed frame left the underlying connection open", err)
-	}
-}
-
-func TestStreamGatherCancellation(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	s := NewStream(&gatherConn{Conn: a})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- s.SendBatch(ctx, [][]byte{[]byte("blocked")}) }()
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("gather write ignored cancellation")
-	}
-}
-
-// Frames in parts, each prefix counting the parts up to the next frame, arrive
-// as whole messages; over TCP the parts leave in one gathered write.
-func TestStreamFramedPartsArriveWhole(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+func tcpPair(t testing.TB) (net.Conn, net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer ln.Close()
 	accepted := make(chan net.Conn, 1)
 	go func() {
-		conn, _ := listener.Accept()
-		accepted <- conn
+		c, _ := ln.Accept()
+		accepted <- c
 	}()
-	a, err := net.Dial("tcp", listener.Addr().String())
+	a, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
 	b := <-accepted
-	defer b.Close()
-	sender, receiver := NewStream(a), NewStream(b)
-	if sender.writeBuffers == nil {
-		t.Fatal("a TCP stream does not gather")
+	t.Cleanup(func() { a.Close(); b.Close() })
+	return a, b
+}
+
+func receiveBodies(t *testing.T, l *StreamLink, want int) [][]byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var bodies [][]byte
+	for len(bodies) < want {
+		frames, err := l.ReceiveOwnedBatch(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range frames {
+			bodies = append(bodies, bytes.Clone(f.Data[wire.StreamHeaderSize:]))
+		}
+		packetbuf.ReleaseAll(frames)
 	}
-	head1, tail1 := []byte("sealed head"), bytes.Repeat([]byte("tail"), 3000)
-	whole := []byte("one part")
-	var parts [][]byte
-	parts = append(parts, binary.BigEndian.AppendUint32(nil, uint32(len(head1)+len(tail1))), head1, tail1)
-	parts = append(parts, append(binary.BigEndian.AppendUint32(nil, uint32(len(whole))), whole...))
-	done := make(chan error, 1)
-	go func() { done <- sender.SendFramedParts(ctx, parts, 2) }()
-	for _, want := range [][]byte{append(bytes.Clone(head1), tail1...), whole} {
-		got, err := receiver.Receive(ctx)
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatal("a framed part arrived changed", len(got), err)
+	return bodies
+}
+
+func TestDirectStreamCarriesOneLink(t *testing.T) {
+	x, y := tcpPair(t)
+	a, b := NewStream(x, false), NewStream(y, false)
+	la, err := a.Open(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Open(6); err == nil {
+		t.Fatal("a direct stream opened a second Link")
+	}
+	ctx := context.Background()
+	var batch []byte
+	for i := range 3 {
+		batch = append(batch, frame(5, []byte{byte(i), 1, 2})...)
+	}
+	if err := la.SendFrames(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	lb, err := b.Accept(ctx)
+	if err != nil || lb.Index() != 5 {
+		t.Fatal("accept", err)
+	}
+	for i, body := range receiveBodies(t, lb, 3) {
+		if !bytes.Equal(body, []byte{byte(i), 1, 2}) {
+			t.Fatalf("frame %d: %x", i, body)
 		}
 	}
-	if err := <-done; err != nil || sender.writeBuffer != nil {
-		t.Fatal("the parts were copied", err)
+	// A frame for another index ends a direct connection.
+	if err := la.Send(ctx, frame(9, []byte{1})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lb.ReceiveOwnedBatch(ctx); err == nil {
+		t.Fatal("a direct stream delivered another Link's frame")
+	}
+}
+
+// Links on a shared connection are independent: one whose reader stalls
+// does not hold back another.
+func TestSharedStreamDispatchesLinks(t *testing.T) {
+	x, y := tcpPair(t)
+	a, b := NewStream(x, true), NewStream(y, true)
+	ctx := context.Background()
+	var links []*StreamLink
+	for _, index := range []uint32{1, 2, 3} {
+		l, err := a.Open(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		links = append(links, l)
+	}
+	for i, l := range links {
+		for j := range 10 {
+			if err := l.Send(ctx, frame(l.Index(), []byte{byte(i), byte(j)})); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	accepted := map[uint32]*StreamLink{}
+	for range links {
+		l, err := b.Accept(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted[l.Index()] = l
+	}
+	// Link 1 is never read; links 2 and 3 still deliver every frame in order.
+	for _, index := range []uint32{2, 3} {
+		for j, body := range receiveBodies(t, accepted[index], 10) {
+			if !bytes.Equal(body, []byte{byte(index - 1), byte(j)}) {
+				t.Fatalf("link %d frame %d: %x", index, j, body)
+			}
+		}
+	}
+	if b.Links() != 3 {
+		t.Fatalf("%d Links", b.Links())
+	}
+}
+
+// A peer that sends past its credit loses that Link, not the connection.
+func TestSharedStreamClosesLinkPastCredit(t *testing.T) {
+	x, y := tcpPair(t)
+	a, b := NewStream(x, true), NewStream(y, true)
+	ctx := context.Background()
+	flood, _ := a.Open(1)
+	other, _ := a.Open(2)
+	body := make([]byte, 8<<10)
+	for range sharedQueueBytes/len(body) + 2 {
+		if err := flood.Send(ctx, frame(1, body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := other.Send(ctx, frame(2, []byte("ok"))); err != nil {
+		t.Fatal(err)
+	}
+	var floodRx, otherRx *StreamLink
+	for floodRx == nil || otherRx == nil {
+		l, err := b.Accept(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Index() == 1 {
+			floodRx = l
+		} else {
+			otherRx = l
+		}
+	}
+	if got := receiveBodies(t, otherRx, 1); string(got[0]) != "ok" {
+		t.Fatalf("other Link got %q", got[0])
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		frames, err := floodRx.ReceiveOwnedBatch(readCtx)
+		packetbuf.ReleaseAll(frames)
+		if err != nil {
+			if readCtx.Err() != nil {
+				t.Fatal("the flooding Link stayed open")
+			}
+			break
+		}
+	}
+	select {
+	case <-b.Done():
+		t.Fatal("the connection closed with the Link")
+	default:
+	}
+}
+
+func TestStreamRejectsMalformedHeaders(t *testing.T) {
+	for name, header := range map[string][]byte{
+		"zero index":  {0, 0, 0, 0, 0, 1},
+		"zero length": {0, 0, 0, 1, 0, 0},
+		"too long":    {0, 0, 0, 1, 0xff, 0xff},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, y := tcpPair(t)
+			b := NewStream(y, false)
+			x.Write(append(header, 1))
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := b.Accept(ctx); err == nil {
+				t.Fatal("accepted a malformed frame")
+			}
+		})
 	}
 }

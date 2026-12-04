@@ -1,7 +1,6 @@
 package carrier
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -10,11 +9,10 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/noisev2"
+	"github.com/eddiexyang/graphnet/internal/wire"
 	quic "github.com/eddiexyang/quic-go"
 )
 
@@ -49,7 +47,7 @@ func TestUDPPortAnswersNoProbe(t *testing.T) {
 	}
 	defer prober.Close()
 	garbage := make([]byte, 1200)
-	for _, first := range []byte{0x00, 0x41, 0x45, 0x47, 0x51, 0x80, 0xc0, 0xff} {
+	for _, first := range []byte{0x00, 0x01, 0x02, 0x03, 0x45, 0x47, 0x51, 0x80, 0xc0, 0xff} {
 		rand.Read(garbage)
 		garbage[0] = first
 		prober.Write(garbage)
@@ -94,117 +92,34 @@ func TestUDPPortAnswersNoProbe(t *testing.T) {
 	}()
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer dialCancel()
-	link, err := client.DialAt(dialCtx, mustURL(t, "quic://"+target.String()), 4, identity.Public().(ed25519.PublicKey), netip.Addr{})
+	conn, err := client.DialAt(dialCtx, mustURL(t, "quic://"+target.String()), 4, identity.Public().(ed25519.PublicKey), netip.Addr{})
 	if err != nil {
 		t.Fatal("a knocked dial failed:", err)
 	}
-	defer link.Close()
-	if err := link.Send(dialCtx, []byte("hello")); err != nil {
+	defer conn.Close()
+	link, err := conn.Open(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := make([]byte, wire.StreamHeaderSize, wire.StreamHeaderSize+5)
+	wire.PutStreamHeader(frame, 7, 5)
+	if err := link.Send(dialCtx, append(frame, "hello"...)); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case peer := <-accepted:
-		if got, err := peer.Receive(dialCtx); err != nil || string(got) != "hello" {
+		defer peer.Close()
+		accepted, err := peer.Accept(dialCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames, err := accepted.ReceiveOwnedBatch(dialCtx)
+		if err != nil || accepted.Index() != 7 || string(frames[0].Data[wire.StreamHeaderSize:]) != "hello" {
 			t.Fatal("stream message lost", err)
 		}
-		peer.Close()
 	case <-dialCtx.Done():
 		t.Fatal("no accepted QUIC Link")
 	}
-}
-
-// A TCP punch session's accepting end says nothing to a stranger, and an
-// authorized handshake exposes no magic prefix or static public key in clear.
-func TestPassivePunchAnswersNoProbe(t *testing.T) {
-	pubA, keyA, _ := ed25519.GenerateKey(nil)
-	pubB, keyB, _ := ed25519.GenerateKey(nil)
-	certA, err := PeerServerTLS(keyA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certB, err := PeerServerTLS(keyB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	agent, probe := net.Pipe()
-	defer probe.Close()
-	done := make(chan error, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, err := NewPunchMux(ctx, agent, keyA, certA, func() []ed25519.PublicKey { return []ed25519.PublicKey{pubB} }, true)
-		done <- err
-	}()
-	hello := make([]byte, PunchPrefaceSize)
-	rand.Read(hello)
-	go probe.Write(hello)
-	silent(t, probe, "a punch probe")
-	if err := <-done; err == nil {
-		t.Fatal("a stranger's punch was accepted")
-	}
-
-	// Authorized active/passive punch hides both identities and emits no HGW magic.
-	left, right := net.Pipe()
-	defer left.Close()
-	defer right.Close()
-	var wire bytes.Buffer
-	var wireMu sync.Mutex
-	tap := func(c net.Conn) net.Conn {
-		return &recordingNetConn{Conn: c, record: func(b []byte) {
-			wireMu.Lock()
-			wire.Write(b)
-			wireMu.Unlock()
-		}}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	passiveCh := make(chan *PunchMux, 1)
-	passiveErr := make(chan error, 1)
-	go func() {
-		mux, err := NewPunchMux(ctx, tap(right), keyB, certB, func() []ed25519.PublicKey { return []ed25519.PublicKey{pubA} }, true)
-		if err != nil {
-			passiveErr <- err
-			return
-		}
-		passiveCh <- mux
-	}()
-	activeMux, err := NewPunchMux(ctx, tap(left), keyA, certA, func() []ed25519.PublicKey { return []ed25519.PublicKey{pubB} }, false)
-	if err != nil {
-		t.Fatalf("active punch: %v", err)
-	}
-	defer activeMux.Close()
-	select {
-	case err := <-passiveErr:
-		t.Fatalf("passive punch: %v", err)
-	case pm := <-passiveCh:
-		defer pm.Close()
-	}
-	wireMu.Lock()
-	recorded := bytes.Clone(wire.Bytes())
-	wireMu.Unlock()
-	pubAX, _ := noisev2.Ed25519PublicToX25519(pubA)
-	pubBX, _ := noisev2.Ed25519PublicToX25519(pubB)
-	for _, forbidden := range [][]byte{
-		{'H', 'G', 'W', 1},
-		pubA,
-		pubB,
-		pubAX[:],
-		pubBX[:],
-	} {
-		if bytes.Contains(recorded[:2*PunchPrefaceSize], forbidden) {
-			t.Fatal("punch preface leaked magic or public key")
-		}
-	}
-}
-
-type recordingNetConn struct {
-	net.Conn
-	record func([]byte)
-}
-
-func (r *recordingNetConn) Write(p []byte) (int, error) {
-	r.record(p)
-	return r.Conn.Write(p)
 }
 
 func mustURL(t testing.TB, raw string) *url.URL {

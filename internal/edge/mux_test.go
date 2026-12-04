@@ -143,7 +143,7 @@ func (p *muxPair) connect(t testing.TB, acceptorStreams bool) (*link.Link, *link
 	oa, ob := linkOptions, linkOptions
 	oa.Streams = p.a
 	if acceptorStreams {
-		ob.Streams, ob.StreamHello = p.b, true
+		ob.Streams = p.b
 	}
 	la, err := link.New(p.ctx, ca, info(3), testHeaders{}, oa)
 	if err != nil {
@@ -968,7 +968,7 @@ func TestMuxRejectsLinkWithFailingSizeProbe(t *testing.T) {
 	}
 	oa, ob := linkOptions, linkOptions
 	oa.Streams, oa.SizeProbe, oa.Resume = p.a, true, true
-	ob.Accepted, ob.Streams, ob.StreamHello, ob.SizeProbe, ob.SizeProbeHello, ob.Resume = true, p.b, true, true, true, true
+	ob.Accepted, ob.Streams, ob.SizeProbe, ob.Resume = true, p.b, true, true
 
 	la, err := link.New(p.ctx, &mtuDropChannel{memChannel: ca, maxSize: 1500}, info(3), testHeaders{}, oa)
 	if err != nil {
@@ -1008,7 +1008,7 @@ func TestMuxResumableImmediatelyOnStreamsAvailable(t *testing.T) {
 	}
 	oa, ob := linkOptions, linkOptions
 	oa.Streams, oa.SizeProbe, oa.Resume = p.a, true, true
-	ob.Accepted, ob.Streams, ob.StreamHello, ob.SizeProbe, ob.SizeProbeHello, ob.Resume = true, p.b, true, true, true, true
+	ob.Accepted, ob.Streams, ob.SizeProbe, ob.Resume = true, p.b, true, true
 
 	la, err := link.New(p.ctx, ca, info(3), testHeaders{}, oa)
 	if err != nil {
@@ -1076,7 +1076,7 @@ func TestTCPBackedIgnoresUnhealthyBackupWhenUDPActive(t *testing.T) {
 	tcpA, tcpB := memChannelPair()
 	tOptsA, tOptsB := linkOptions, linkOptions
 	tOptsA.Streams, tOptsA.SizeProbe = g.mux, true
-	tOptsB.Accepted, tOptsB.Streams, tOptsB.StreamHello, tOptsB.SizeProbe, tOptsB.SizeProbeHello = true, newMux(&Edge{ctx: ctx}, false, func(s *muxStream) { s.Abort() }), true, true, true
+	tOptsB.Accepted, tOptsB.Streams, tOptsB.SizeProbe = true, newMux(&Edge{ctx: ctx}, false, func(s *muxStream) { s.Abort() }), true
 	ltA, err := link.New(ctx, &mtuDropChannel{memChannel: tcpA, maxSize: 1500}, link.Info{NetworkID: testutil.ID(1), EdgeID: testutil.ID(2), PeerID: testutil.ID(4), CandidateID: "tcp", Transport: model.TCP}, testHeaders{}, tOptsA)
 	if err != nil {
 		t.Fatal(err)
@@ -1155,7 +1155,7 @@ func (h *coordinatedMuxHarness) addStreamLink(t *testing.T, candidate string, tr
 	cb := &controllableChannel{memChannel: cbRaw, dropped: dropped, renewDue: renewDue}
 	oa, ob := linkOptions, linkOptions
 	oa.Streams, oa.SizeProbe, oa.Resume = h.muxA, true, true
-	ob.Accepted, ob.Streams, ob.StreamHello, ob.SizeProbe, ob.SizeProbeHello, ob.Resume = true, h.muxB, true, true, true, true
+	ob.Accepted, ob.Streams, ob.SizeProbe, ob.Resume = true, h.muxB, true, true
 	la, err := link.New(h.ctx, ca, link.Info{NetworkID: testutil.ID(1), EdgeID: testutil.ID(2), PeerID: testutil.ID(4), CandidateID: candidate, Transport: transport}, testHeaders{}, oa)
 	if err != nil {
 		t.Fatal(err)

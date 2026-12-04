@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -42,28 +43,32 @@ func FuzzQUICGate(f *testing.F) {
 	})
 }
 
-// A stream peer chooses every salt, masked length prefix and byte.
+// A stream peer chooses every header and byte.
 func FuzzStreamReceive(f *testing.F) {
-	pub, _, _ := ed25519.GenerateKey(nil)
-	f.Add([]byte{0, 0, 0, 3, 'a', 'b', 'c'})
+	f.Add(frame(1, []byte("abc")))
 	f.Add(make([]byte, 32))
-	f.Add([]byte{0xff, 0xff, 0xff, 0xff})
+	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		for _, masked := range []bool{false, true} {
+		for _, shared := range []bool{false, true} {
 			a, b := net.Pipe()
 			go func() { a.Write(raw); a.Close() }()
-			s := NewStream(b)
-			if masked {
-				s.SetLocalPublicKey(pub)
-			}
+			s := NewStream(b, shared)
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			for {
-				message, err := s.Receive(ctx)
+				l, err := s.Accept(ctx)
 				if err != nil {
 					break
 				}
-				if len(message) == 0 || len(message) > wire.MaxMessage || !masked && !bytes.Contains(raw, message) {
-					t.Fatal("stream returned an invalid message")
+				frames, err := l.ReceiveOwnedBatch(ctx)
+				for _, f := range frames {
+					index, size, err := wire.ParseStreamHeader(f.Data)
+					if err != nil || index != l.Index() || len(f.Data) != wire.StreamHeaderSize+size || !bytes.Contains(raw, f.Data) {
+						t.Fatal("stream returned an invalid frame")
+					}
+				}
+				packetbuf.ReleaseAll(frames)
+				if err != nil || !shared {
+					break
 				}
 			}
 			cancel()
