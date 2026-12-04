@@ -4,56 +4,34 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
-	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/noisev2"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 )
 
-// Hot-path benchmarks compared before and after the refactor with benchstat:
-// allocs/op must not increase.
+// Hot-path benchmarks, compared across changes with benchstat: allocs/op
+// must not increase.
 
-func sessions(b *testing.B, suite model.CipherSuite) (*noisev2.Session, *noisev2.Session) {
-	hs, err := noisev2.NewHandshake(config(model.KEXX25519, suite, model.UDP, true))
-	if err != nil {
-		b.Fatal(err)
-	}
-	msg1, _, err := hs.Write()
-	if err != nil {
-		b.Fatal(err)
-	}
-	msg2, rs, err := noisev2.RespondHandshake(responderKey, msg1, nil, func(noisev2.ClientHello) (noisev2.Config, error) {
-		return config(model.KEXX25519, suite, model.UDP, false), nil
-	})
-	if err != nil {
-		b.Fatal(err)
-	}
-	is, err := hs.Read(msg2)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return is, rs
-}
-
-func BenchmarkSessionSealOpen(b *testing.B) {
-	for _, suite := range []model.CipherSuite{model.ChaCha20Poly1305, model.AES128GCM} {
-		b.Run(string(suite), func(b *testing.B) {
-			is, rs := sessions(b, suite)
+func BenchmarkStreamSealOpen(b *testing.B) {
+	for _, suite := range []noise.Suite{noise.ChaChaPoly, noise.AES128GCM} {
+		b.Run(map[noise.Suite]string{noise.ChaChaPoly: "chacha20-poly1305", noise.AES128GCM: "aes-128-gcm"}[suite], func(b *testing.B) {
+			_, _, ir, rr := handshake(b, suite, noise.X25519)
+			seal, _ := noise.NewStreamSealer(suite, ir.Send)
+			open, _ := noise.NewStreamOpener(suite, rr.Receive)
 			plain := bytes.Repeat([]byte{7}, 1400)
+			ad := []byte{0, 0, 0, 1, 5, 136}
 			dst := make([]byte, 0, 2048)
 			b.SetBytes(int64(len(plain)))
 			b.ReportAllocs()
 			for b.Loop() {
-				c, err := is.SealAppend(dst[:0], plain)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if _, err := rs.OpenInPlace(c); err != nil {
+				sealed := seal.Seal(dst[:0], ad, plain)
+				if _, err := open.Open(ad, sealed); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -61,46 +39,61 @@ func BenchmarkSessionSealOpen(b *testing.B) {
 	}
 }
 
-func BenchmarkSessionBatch(b *testing.B) {
-	is, rs := sessions(b, model.AES128GCM)
-	plains := make([][]byte, 64)
-	for i := range plains {
-		plains[i] = bytes.Repeat([]byte{byte(i)}, 1400)
-	}
-	storage := make([][]byte, 64)
-	for i := range storage {
-		storage[i] = make([]byte, 0, 2048)
-	}
-	dst := make([][]byte, 64)
-	b.SetBytes(64 * 1400)
+func BenchmarkDatagramSealOpen(b *testing.B) {
+	_, _, ir, rr := handshake(b, noise.AES128GCM, noise.X25519)
+	seal, _ := noise.NewDatagramSealer(ir.Suite, ir.Send)
+	open, _ := noise.NewDatagramOpener(rr.Suite, rr.Receive)
+	plain := bytes.Repeat([]byte{7}, 1400)
+	ad := make([]byte, 9)
+	dst := make([]byte, 0, 2048)
+	b.SetBytes(int64(len(plain)))
 	b.ReportAllocs()
 	for b.Loop() {
-		for i := range dst {
-			dst[i] = storage[i][:0]
-		}
-		if err := is.SealBatchAppend(dst, plains); err != nil {
+		n := seal.Next()
+		sealed := seal.Seal(dst[:0], n, ad, plain)
+		if _, _, err := open.Open(open.Counter(uint32(n)), ad, sealed); err != nil {
 			b.Fatal(err)
-		}
-		for _, err := range rs.OpenBatchInPlace(dst) {
-			if err != nil {
-				b.Fatal(err)
-			}
 		}
 	}
 }
 
-// channelPair returns an established dialer/acceptor Channel pair.
-func channelPair(b *testing.B, kind model.Transport) (*link.NoiseChannel, *link.NoiseChannel, func()) {
+func tcpConns(b *testing.B) (net.Conn, net.Conn) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		accepted <- c
+	}()
+	x, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		b.Fatal(err)
+	}
+	return x, <-accepted
+}
+
+// channelPair returns a dialer and acceptor after their handshake.
+func channelPair(b *testing.B, kind noise.Carrier) (*link.NoiseChannel, *link.NoiseChannel) {
 	ctx := context.Background()
+	pub := responderKey.Public().(ed25519.PublicKey)
+	ipub := initiatorKey.Public().(ed25519.PublicKey)
 	var dialConn carrier.Conn
 	acceptConn := make(chan carrier.Conn, 1)
-	var closers []func() error
 	switch kind {
-	case model.TCP:
-		x, y := tcpPair(b)
-		dialConn = carrier.NewStream(x)
-		acceptConn <- carrier.NewStream(y)
-	case model.UDP:
+	case noise.TCP:
+		x, y := tcpConns(b)
+		var err error
+		if dialConn, err = carrier.NewStream(x, false).Open(link.StreamIndex(ipub, pub)); err != nil {
+			b.Fatal(err)
+		}
+		go func() {
+			l, _ := carrier.NewStream(y, false).Accept(ctx)
+			acceptConn <- l
+		}()
+	case noise.UDP:
 		hubA, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
 		if err != nil {
 			b.Fatal(err)
@@ -109,59 +102,38 @@ func channelPair(b *testing.B, kind model.Transport) (*link.NoiseChannel, *link.
 		if err != nil {
 			b.Fatal(err)
 		}
-		closers = append(closers, hubA.Close, hubB.Close)
-		hubA.EnableHeaderProtection(initiatorKey.Public().(ed25519.PublicKey))
-		hubB.EnableHeaderProtection(responderKey.Public().(ed25519.PublicKey))
+		b.Cleanup(func() { hubA.Close(); hubB.Close() })
 		if dialConn, err = hubA.Dial(netip.MustParseAddrPort(hubB.LocalAddr().String())); err != nil {
 			b.Fatal(err)
 		}
 		go func() {
-			c, err := hubB.Accept(ctx)
-			if err != nil {
-				c = nil
-			}
-			acceptConn <- c
+			d, _ := hubB.Accept(ctx)
+			acceptConn <- d
 		}()
 	}
-	res := make(chan *link.NoiseChannel, 1)
+	accepted := make(chan *link.NoiseChannel, 1)
 	go func() {
-		c := <-acceptConn
-		if c == nil {
-			res <- nil
-			return
-		}
-		ch, err := link.AcceptChannel(ctx, c, noisev2.Carrier(kind), responderKey, nil, func(noisev2.ClientHello) (noisev2.Config, error) {
-			return config(model.KEXX25519, model.AES128GCM, kind, false), nil
-		})
-		if err != nil {
-			ch = nil
-		}
-		res <- ch
+		ch, _ := link.AcceptChannel(ctx, <-acceptConn, kind, responderKey, nil, func(noise.Initiation) (ed25519.PublicKey, error) { return ipub, nil })
+		accepted <- ch
 	}()
-	dialer, err := link.DialChannel(ctx, dialConn, config(model.KEXX25519, model.AES128GCM, kind, true))
+	dialer, err := link.DialChannel(ctx, dialConn, link.DialConfig{Identity: initiatorKey, Peer: pub, Suite: noise.AES128GCM, KEX: noise.X25519, Carrier: kind})
 	if err != nil {
 		b.Fatal(err)
 	}
-	acceptor := <-res
+	acceptor := <-accepted
 	if acceptor == nil {
 		b.Fatal("accept failed")
 	}
-	return dialer, acceptor, func() {
-		dialer.Close()
-		acceptor.Close()
-		for _, c := range closers {
-			c()
-		}
-	}
+	b.Cleanup(func() { dialer.Close(); acceptor.Close() })
+	return dialer, acceptor
 }
 
 // BenchmarkChannelBatch sends 32 x 1400-byte messages per iteration and
 // receives them as owned buffers, as a Link does.
 func BenchmarkChannelBatch(b *testing.B) {
-	for _, kind := range []model.Transport{model.TCP, model.UDP} {
-		b.Run(string(kind), func(b *testing.B) {
-			dialer, acceptor, done := channelPair(b, kind)
-			defer done()
+	for _, kind := range []noise.Carrier{noise.TCP, noise.UDP} {
+		b.Run(map[noise.Carrier]string{noise.TCP: "tcp", noise.UDP: "udp"}[kind], func(b *testing.B) {
+			dialer, acceptor := channelPair(b, kind)
 			msgs := make([][]byte, 32)
 			for i := range msgs {
 				msgs[i] = append([]byte{0x10, 0x20}, bytes.Repeat([]byte{byte(i)}, 1398)...)
@@ -180,7 +152,7 @@ func BenchmarkChannelBatch(b *testing.B) {
 					bufs, err := acceptor.ReceiveOwnedBatch(rctx)
 					rcancel()
 					if err != nil {
-						if kind == model.UDP {
+						if kind == noise.UDP {
 							break // datagram loss on a saturated socket is not a failure
 						}
 						b.Fatal(err)

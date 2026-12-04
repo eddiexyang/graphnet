@@ -90,41 +90,36 @@ func testLeafCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, d
 
 // TestWSSDirectAndWSStreamTransfer verifies both plain WS and direct WSS carry
 // GraphNet streams with AES-128-GCM end-to-end encryption.
-func TestWSSDirectAndWSStreamTransfer(t *testing.T) {
-	for _, carrier := range []model.Transport{model.WS, model.WSS} {
-		t.Run(string(carrier), func(t *testing.T) {
-			_, devices, state := graphAgents(t, carrier, streamOptions{}, 3, 2, func(s *model.State) {
-				s.Networks[0].Cipher = model.AES128GCM
-				for i := range s.Agents {
-					if len(s.Agents[i].Endpoints) > 0 {
-						s.Agents[i].Endpoints[0].URL += "/gn"
-					}
-				}
-			})
-			transferApplication(t, devices[0], devices[2], state.Networks[0].Nodes[2].Address)
-		})
-	}
+// The Agent's listener speaks plaintext WebSocket; wss:// reaches it only
+// through a proxy that ends TLS, as TestWSSThroughTLSProxy shows.
+func TestWSStreamTransfer(t *testing.T) {
+	_, devices, state := graphAgents(t, model.WS, streamOptions{}, 3, 2, func(s *model.State) {
+		s.Networks[0].Cipher = model.AES128GCM
+		for i := range s.Agents {
+			if len(s.Agents[i].Endpoints) > 0 {
+				s.Agents[i].Endpoints[0].URL += "/gn"
+			}
+		}
+	})
+	transferApplication(t, devices[0], devices[2], state.Networks[0].Nodes[2].Address)
 }
 
-// TestWSSThroughCDNMiddleboxWithMTLSOrigin simulates a full CDN middlebox:
+// TestWSSThroughTLSProxy simulates a CDN that ends the client's TLS and
+// forwards each WebSocket message to the origin Agent's plaintext listener:
 //
-//	Client --(TLS 1.3 X25519 + WSS)--> CDN Edge --(mTLS TLS 1.3 X25519 + WSS)--> Origin Agent
+//	Client --(TLS + WSS)--> CDN --(WS)--> Origin Agent
 //
-// Inside the WebSocket byte stream, GraphNet runs Noise XX + AES-128-GCM + mux streams.
-func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
+// The client does not check the CDN's certificate; the Link's Noise
+// handshake authenticates the origin.
+func TestWSSThroughTLSProxy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Separate PKIs: public CDN CA, origin server CA, and CDN-to-origin mTLS client CA.
-	cdnCA, cdnCAKey, cdnRoots := testCA(t, "Simulated CDN Public CA")
-	originCA, originCAKey, originRoots := testCA(t, "Simulated Origin CA")
-	mtlsCA, mtlsCAKey, mtlsClientCAs := testCA(t, "Simulated CDN Origin-Pull mTLS CA")
-
+	// A certificate no one trusts.
+	cdnCA, cdnCAKey, _ := testCA(t, "Simulated CDN CA")
 	cdnServerCert := testLeafCert(t, cdnCA, cdnCAKey, "cdn.graphnet.test", x509.ExtKeyUsageServerAuth)
-	originServerCert := testLeafCert(t, originCA, originCAKey, "origin.graphnet.test", x509.ExtKeyUsageServerAuth)
-	cdnClientCert := testLeafCert(t, mtlsCA, mtlsCAKey, "cdn-edge.graphnet.test", x509.ExtKeyUsageClientAuth)
 
-	// Start Origin Agent (node 1) requiring mTLS client certs on incoming WSS links.
+	// Start the origin Agent (node 1).
 	originPort := testutil.AgentPort(t)
 	var originDev *kernelTUN
 	originSeed := make([]byte, ed25519.SeedSize)
@@ -132,13 +127,7 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 	originKey := ed25519.NewKeyFromSeed(originSeed)
 
 	originDP, err := NewDataPlane(ctx, originKey, DataPlaneOptions{
-		BindHost:        "127.0.0.1",
-		OriginClientCAs: mtlsClientCAs,
-		OriginTLS: &tls.Config{
-			MinVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{tls.X25519},
-			Certificates:     []tls.Certificate{originServerCert},
-		},
+		BindHost: "127.0.0.1",
 		TunnelFactory: func(cfg tunnel.Config) (tunnel.Device, error) {
 			d, err := newKernelTUN(cfg, true)
 			originDev = d
@@ -150,49 +139,22 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 	}
 	t.Cleanup(func() { originDP.Close() })
 
-	// Start simulated CDN middlebox: terminates client TLS 1.3 (X25519),
-	// upgrades WebSocket, and dials Origin Agent via mTLS TLS 1.3 (X25519).
-	var clientTLSOK, originMTLSOK atomic.Bool
-	cdnTransport := &http.Transport{
-		ForceAttemptHTTP2: false,
-		TLSClientConfig: &tls.Config{
-			MinVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{tls.X25519},
-			ServerName:       "origin.graphnet.test",
-			RootCAs:          originRoots,
-			Certificates:     []tls.Certificate{cdnClientCert},
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				if cs.Version == tls.VersionTLS13 && cs.CurveID == tls.X25519 {
-					originMTLSOK.Store(true)
-				}
-				return nil
-			},
-		},
-	}
-	cdnHTTPClient := &http.Client{Transport: cdnTransport}
-	originWSURL := fmt.Sprintf("wss://127.0.0.1:%d/edge", originPort)
-
+	// The CDN ends TLS, upgrades the WebSocket and forwards whole messages
+	// to the origin's plaintext listener.
+	var clientTLSOK atomic.Bool
+	originWSURL := fmt.Sprintf("ws://127.0.0.1:%d/edge", originPort)
 	cdnMux := http.NewServeMux()
 	cdnMux.HandleFunc("/edge", func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS != nil && r.TLS.Version == tls.VersionTLS13 && r.TLS.CurveID == tls.X25519 {
+		if r.TLS != nil && r.TLS.Version == tls.VersionTLS13 {
 			clientTLSOK.Store(true)
 		}
-		if r.Header.Get("Sec-WebSocket-Protocol") != "" {
-			t.Errorf("peer WS sent unexpected subprotocol %q", r.Header.Get("Sec-WebSocket-Protocol"))
-		}
-		downstream, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-			CompressionMode: websocket.CompressionDisabled,
-		})
+		downstream, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
 		if err != nil {
 			return
 		}
 		downstream.SetReadLimit(4 << 20)
 		defer downstream.CloseNow()
-
-		upstream, resp, err := websocket.Dial(r.Context(), originWSURL, &websocket.DialOptions{
-			HTTPClient:      cdnHTTPClient,
-			CompressionMode: websocket.CompressionDisabled,
-		})
+		upstream, resp, err := websocket.Dial(r.Context(), originWSURL, &websocket.DialOptions{CompressionMode: websocket.CompressionDisabled})
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				resp.Body.Close()
@@ -201,23 +163,18 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 		}
 		upstream.SetReadLimit(4 << 20)
 		defer upstream.CloseNow()
-
-		dnc := websocket.NetConn(r.Context(), downstream, websocket.MessageBinary)
-		unc := websocket.NetConn(r.Context(), upstream, websocket.MessageBinary)
+		forward := func(dst, src *websocket.Conn, done chan<- struct{}) {
+			defer func() { done <- struct{}{} }()
+			for {
+				typ, msg, err := src.Read(r.Context())
+				if err != nil || dst.Write(r.Context(), typ, msg) != nil {
+					return
+				}
+			}
+		}
 		done := make(chan struct{}, 2)
-		go func() {
-			buf := make([]byte, 64<<10)
-			_, _ = io.CopyBuffer(unc, dnc, buf)
-			_ = unc.Close()
-			done <- struct{}{}
-		}()
-		go func() {
-			buf := make([]byte, 64<<10)
-			_, _ = io.CopyBuffer(dnc, unc, buf)
-			_ = dnc.Close()
-			done <- struct{}{}
-		}()
-		<-done
+		go forward(upstream, downstream, done)
+		go forward(downstream, upstream, done)
 		<-done
 	})
 
@@ -226,10 +183,9 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	cdnLN := tls.NewListener(rawLN, &tls.Config{
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519},
-		NextProtos:       []string{"http/1.1"},
-		Certificates:     []tls.Certificate{cdnServerCert},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"http/1.1"},
+		Certificates: []tls.Certificate{cdnServerCert},
 	})
 	cdnSrv := &http.Server{Handler: cdnMux}
 	go cdnSrv.Serve(cdnLN)
@@ -273,37 +229,8 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify direct TLS dial to Origin WITHOUT mTLS client cert is rejected.
-	unauthConn, dialErr := tls.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", originPort), &tls.Config{
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519},
-		ServerName:       "origin.graphnet.test",
-		RootCAs:          originRoots,
-	})
-	if dialErr == nil {
-		_, readErr := unauthConn.Read(make([]byte, 1))
-		unauthConn.Close()
-		if readErr == nil {
-			t.Fatal("origin accepted TLS connection without mTLS client certificate")
-		}
-	}
-
-	// Verify plaintext HTTP WebSocket upgrade with the allowed path is rejected while origin mTLS is configured.
-	plainWSConn, plainResp, plainErr := websocket.Dial(ctx, fmt.Sprintf("ws://127.0.0.1:%d/edge", originPort), &websocket.DialOptions{
-		CompressionMode: websocket.CompressionDisabled,
-	})
-	if plainErr == nil {
-		plainWSConn.CloseNow()
-		t.Fatal("origin accepted plaintext WebSocket upgrade while origin mTLS was configured")
-	}
-	if plainResp != nil {
-		plainResp.Body.Close()
-		if plainResp.StatusCode == http.StatusSwitchingProtocols {
-			t.Fatal("origin switched protocols on plaintext upgrade while origin mTLS was configured")
-		}
-	}
-
-	// Start Client Agent (node 0) resolving cdn.graphnet.test -> 127.0.0.1 and trusting cdnRoots.
+	// Start the client Agent (node 0), resolving cdn.graphnet.test to
+	// 127.0.0.1.
 	clientCtx := sockets.With(ctx, sockets.Hooks{
 		Lookup: func(_ context.Context, _, host string) ([]netip.Addr, error) {
 			if host == "cdn.graphnet.test" {
@@ -317,9 +244,8 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 	clientKey := ed25519.NewKeyFromSeed(clientSeed)
 	var clientDev *kernelTUN
 	clientDP, err := NewDataPlane(clientCtx, clientKey, DataPlaneOptions{
-		BindHost:       "127.0.0.1",
-		Embedded:       true,
-		WebSocketRoots: cdnRoots,
+		BindHost: "127.0.0.1",
+		Embedded: true,
 		TunnelFactory: func(cfg tunnel.Config) (tunnel.Device, error) {
 			d, err := newKernelTUN(cfg, true)
 			clientDev = d
@@ -340,8 +266,8 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 	}
 	clientDev.attachEmbeddedClient(clientCtx, clientDP)
 
-	// Wait for WSS link through CDN + mTLS origin pull to come up with streams.
-	waitFor(t, 15*time.Second, "WSS CDN mTLS link ready", func() bool {
+	// Wait for the WSS Link through the CDN to carry streams.
+	waitFor(t, 15*time.Second, "WSS link through the CDN", func() bool {
 		st := clientDP.state.Load()
 		if st == nil || st.edges == nil {
 			return false
@@ -349,13 +275,10 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 		return st.edges.StreamsAvailable(netCfg.ID, netCfg.Nodes[1].ID)
 	})
 	if !clientTLSOK.Load() {
-		t.Fatal("client -> CDN did not negotiate TLS 1.3 X25519")
-	}
-	if !originMTLSOK.Load() {
-		t.Fatal("CDN -> origin did not negotiate mTLS TLS 1.3 X25519")
+		t.Fatal("the client did not reach the CDN over TLS 1.3")
 	}
 
-	// Send 1 MiB bidirectional TCP stream through Embedded Client -> CDN WSS -> mTLS Origin.
+	// Send 1 MiB bidirectional TCP stream through the embedded client, the CDN and the origin.
 	target := netCfg.Nodes[1].Address
 	ln, err := gonet.ListenTCP(originDev.stack, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(target.As4()), Port: 9443}, ipv4.ProtocolNumber)
 	if err != nil {
@@ -378,7 +301,7 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 			err = errors.New("payload mismatch")
 		}
 		if err == nil {
-			_, err = c.Write([]byte("cdn-mtls-ok"))
+			_, err = c.Write([]byte("cdn-ok"))
 		}
 		if err == nil {
 			err = c.(*gonet.TCPConn).CloseWrite()
@@ -400,7 +323,7 @@ func TestWSSThroughCDNMiddleboxWithMTLSOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := io.ReadAll(conn)
-	if err != nil || string(got) != "cdn-mtls-ok" {
+	if err != nil || string(got) != "cdn-ok" {
 		t.Fatalf("reply = %q, err = %v", got, err)
 	}
 	if err := <-srvErr; err != nil {

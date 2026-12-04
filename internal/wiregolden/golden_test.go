@@ -1,17 +1,15 @@
-// Package wiregolden pins the exact bytes the current implementation puts on
-// the wire. A refactor must reproduce every sample byte for byte; regenerate
-// with -update only when the wire format is meant to change.
+// Package wiregolden pins the exact bytes GraphNet puts on the wire. A
+// change must reproduce every sample byte for byte; regenerate with -update
+// only when the wire format is meant to change.
 package wiregolden
 
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"flag"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"sort"
@@ -19,12 +17,9 @@ import (
 	"sync"
 	"testing"
 	"testing/cryptotest"
-	"time"
 
-	"github.com/eddiexyang/graphnet/internal/carrier"
-	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/noisev2"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -116,284 +111,86 @@ func (s *samples) check(t *testing.T, file string) {
 	}
 }
 
-func config(kex model.KeyExchange, suite model.CipherSuite, kind model.Transport, initiator bool) noisev2.Config {
-	c := noisev2.Config{Network: networkID.Wire(), Edge: edgeID.Wire(), Carrier: noisev2.Carrier(kind), KEX: noisev2.KEX(kex), Suite: noisev2.Suite(suite), Timestamp: timestamp}
-	if initiator {
-		c.Local, c.Peer, c.Identity, c.PeerIdentity, c.Initiator = initiatorID.Wire(), responderID.Wire(), initiatorKey, responderKey.Public().(ed25519.PublicKey), true
-	} else {
-		c.Local, c.Peer, c.Identity, c.PeerIdentity = responderID.Wire(), initiatorID.Wire(), responderKey, initiatorKey.Public().(ed25519.PublicKey)
+var suites = []noise.Suite{noise.ChaChaPoly, noise.AESGCM, noise.AES128GCM}
+
+func handshake(t testing.TB, suite noise.Suite, kex noise.KEX) ([]byte, []byte, noise.Result, noise.Result) {
+	t.Helper()
+	i, err := noise.NewInitiator(noise.InitiatorConfig{Identity: initiatorKey, Peer: responderKey.Public().(ed25519.PublicKey), Suite: suite, KEX: kex, Carrier: noise.UDP, Index: 0x01020304, Timestamp: timestamp})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return c
+	msg1, err := i.Message1()
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg2, rr, err := noise.Respond(responderKey, suite, noise.UDP, msg1, nil, func(noise.Initiation) (noise.Response, error) {
+		return noise.Response{Index: 0x05060708}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ir, err := i.ReadMessage2(msg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg1, msg2, ir, rr
 }
 
-var (
-	kexes  = []model.KeyExchange{model.KEXX25519, model.KEXX25519MLKEM768, model.KEXX25519MLKEM1024, model.KEXMLKEM768, model.KEXMLKEM1024}
-	suites = []model.CipherSuite{model.ChaCha20Poly1305, model.AES256GCM, model.AES128GCM}
-)
-
-// TestHandshakeAndSession pins Noise messages and every encryption form for
-// each key exchange and cipher suite.
-func TestHandshakeAndSession(t *testing.T) {
+// TestHandshake pins messages 1 and 2 and the keys of every suite and key
+// exchange, with randomness fixed.
+func TestHandshake(t *testing.T) {
+	cryptotest.SetGlobalRandom(t, 1)
 	var s samples
-	for _, kex := range kexes {
-		for _, suite := range suites {
-			name := string(kex) + "/" + string(suite)
-			cryptotest.SetGlobalRandom(t, 1)
-			hs, err := noisev2.NewHandshake(config(kex, suite, model.UDP, true))
-			if err != nil {
-				t.Fatal(name, err)
-			}
-			msg1, _, err := hs.Write()
-			if err != nil {
-				t.Fatal(name, err)
-			}
-			msg2, rs, err := noisev2.RespondHandshake(responderKey, msg1, nil, func(noisev2.ClientHello) (noisev2.Config, error) {
-				return config(kex, suite, model.UDP, false), nil
-			})
-			if err != nil {
-				t.Fatal(name, err)
-			}
-			is, err := hs.Read(msg2)
-			if err != nil {
-				t.Fatal(name, err)
-			}
-			s.add(name+"/msg1", msg1)
-			s.add(name+"/msg2", msg2)
-			s.add(name+"/session_id", []byte(is.ID()))
-			for i, p := range []string{"first i2r", "second i2r"} {
-				c, err := is.Seal([]byte(p))
-				if err != nil {
-					t.Fatal(err)
-				}
-				s.add(fmt.Sprintf("%s/seal_i2r_%d", name, i), c)
-				if got, err := rs.Open(c); err != nil || string(got) != p {
-					t.Fatalf("%s open: %v", name, err)
-				}
-			}
-			c, err := rs.Seal([]byte("reply r2i"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.add(name+"/seal_r2i", c)
-			dst := make([][]byte, 3)
-			if err := is.SealBatchAppend(dst, [][]byte{[]byte("b0"), []byte("b1"), bytes.Repeat([]byte("x"), 1000)}); err != nil {
-				t.Fatal(err)
-			}
-			for i, d := range dst {
-				s.add(fmt.Sprintf("%s/batch_%d", name, i), d)
-			}
-			sub, err := is.NewSubstreamCipher(4)
-			if err != nil {
-				t.Fatal(err)
-			}
-			rec, err := sub.SealRecordInPlace(make([]byte, 0, 64), 10, []byte("abc"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.add(name+"/substream_record", rec)
+	for _, suite := range suites {
+		for kex := noise.X25519; kex <= noise.MLKEM1024; kex++ {
+			name := fmt.Sprintf("%d/%s/", suite, kex.Name())
+			msg1, msg2, ir, rr := handshake(t, suite, kex)
+			s.add(name+"msg1", msg1)
+			s.add(name+"msg2", msg2)
+			s.add(name+"i2r", ir.Send[:])
+			s.add(name+"r2i", rr.Send[:])
+			s.add(name+"link_id", ir.LinkID[:])
+			s.add(name+"0rtt", ir.ZeroRTT[:])
 		}
 	}
 	s.check(t, "handshake.txt")
 }
 
-// capture records everything written to a connection.
-type capture struct {
-	net.Conn
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (c *capture) Write(b []byte) (int, error) {
-	c.mu.Lock()
-	c.buf.Write(b)
-	c.mu.Unlock()
-	return c.Conn.Write(b)
-}
-
-func (c *capture) bytes() []byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return bytes.Clone(c.buf.Bytes())
-}
-
-// tcpPair returns both ends of a loopback TCP connection.
-func tcpPair(t testing.TB) (net.Conn, net.Conn) {
-	t.Helper()
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	type res struct {
-		c   net.Conn
-		err error
-	}
-	ch := make(chan res, 1)
-	go func() { c, err := l.Accept(); ch <- res{c, err} }()
-	a, err := net.Dial("tcp4", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := <-ch
-	if r.err != nil {
-		t.Fatal(r.err)
-	}
-	return a, r.c
-}
-
-// TestStreamCarrier pins a full TCP-style exchange: header-protected framing,
-// handshake and data messages, in both directions.
-func TestStreamCarrier(t *testing.T) {
+// TestFrames pins each carrier's frames around fixed keys.
+func TestFrames(t *testing.T) {
+	cryptotest.SetGlobalRandom(t, 2)
 	var s samples
-	for _, suite := range suites {
-		cryptotest.SetGlobalRandom(t, 2)
-		a, b := tcpPair(t)
-		ca, cb := &capture{Conn: a}, &capture{Conn: b}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		accepted := make(chan *link.NoiseChannel, 1)
-		go func() {
-			ch, err := link.AcceptChannel(ctx, carrier.NewStream(cb), noisev2.TCP, responderKey, nil, func(noisev2.ClientHello) (noisev2.Config, error) {
-				return config(model.KEXX25519, suite, model.TCP, false), nil
-			})
-			if err != nil {
-				t.Error(err)
-			}
-			accepted <- ch
-		}()
-		dialer, err := link.DialChannel(ctx, carrier.NewStream(ca), config(model.KEXX25519, suite, model.TCP, true))
-		if err != nil {
-			t.Fatal(err)
-		}
-		acceptor := <-accepted
-		if acceptor == nil {
-			t.FailNow()
-		}
-		for _, m := range []string{"\x00{\"intro\":1}", "\x02ping-payload-17b"} {
-			if err := dialer.Send(ctx, []byte(m)); err != nil {
-				t.Fatal(err)
-			}
-			if got, err := acceptor.Receive(ctx); err != nil || string(got) != m {
-				t.Fatalf("receive: %q %v", got, err)
-			}
-		}
-		if err := acceptor.SendBatch(ctx, [][]byte{[]byte("\x03pong"), []byte("\x10\x20ip")}); err != nil {
-			t.Fatal(err)
-		}
-		for range 2 {
-			if _, err := dialer.Receive(ctx); err != nil {
-				t.Fatal(err)
-			}
-		}
-		s.add("tcp/"+string(suite)+"/dialer_to_acceptor", ca.bytes())
-		s.add("tcp/"+string(suite)+"/acceptor_to_dialer", cb.bytes())
-		dialer.Close()
-		acceptor.Close()
-		cancel()
+	msg1, msg2, ir, _ := handshake(t, noise.AES128GCM, noise.X25519)
+	message := []byte{wire.MsgIP, 64, 0x45, 0, 0, 20}
+	s.add("udp/init", wire.AppendUDPInit(nil, byte(noise.AES128GCM), msg1))
+	s.add("udp/resp", wire.AppendUDPResp(nil, 0x01020304, msg2))
+	dgram, _ := noise.NewDatagramSealer(ir.Suite, ir.Send)
+	for range 2 {
+		n := dgram.Next()
+		header := make([]byte, wire.UDPDataHeaderSize)
+		wire.PutUDPDataHeader(header, 0x05060708, uint32(n))
+		s.add(fmt.Sprintf("udp/data/%d", n), dgram.Seal(header, n, header, message))
 	}
-	s.check(t, "stream.txt")
+	stream, _ := noise.NewStreamSealer(ir.Suite, ir.Send)
+	for i := range 2 {
+		header := make([]byte, wire.StreamHeaderSize)
+		wire.PutStreamHeader(header, 0x80000001, len(message)+noise.TagSize)
+		s.add(fmt.Sprintf("tcp/data/%d", i), stream.Seal(header, header, message))
+	}
+	ws, _ := noise.NewStreamSealer(ir.Suite, ir.Send)
+	header := []byte{0x80, 0, 0, 1}
+	s.add("ws/data/0", ws.Seal(header, header, message))
+	s.check(t, "frames.txt")
 }
 
-// TestUDPCarrier pins every datagram of a UDP exchange through a recording relay.
-func TestUDPCarrier(t *testing.T) {
+// TestLinkMessages pins the bootstrap and connection-sharing messages.
+func TestLinkMessages(t *testing.T) {
 	var s samples
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cryptotest.SetGlobalRandom(t, 3)
-	hubA, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hubA.Close()
-	hubB, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hubB.Close()
-	hubA.EnableHeaderProtection(initiatorKey.Public().(ed25519.PublicKey))
-	hubB.EnableHeaderProtection(responderKey.Public().(ed25519.PublicKey))
-	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer relay.Close()
-	addrA := netip.MustParseAddrPort(hubA.LocalAddr().String())
-	addrB := netip.MustParseAddrPort(hubB.LocalAddr().String())
-	var mu sync.Mutex
-	var toB, toA [][]byte
-	seen := map[string]bool{}
-	go func() {
-		buf := make([]byte, 65536)
-		for {
-			n, from, err := relay.ReadFromUDPAddrPort(buf)
-			if err != nil {
-				return
-			}
-			pkt := bytes.Clone(buf[:n])
-			mu.Lock()
-			fresh := !seen[string(pkt)]
-			seen[string(pkt)] = true
-			to := addrB
-			if from == addrB {
-				to = addrA
-				if fresh {
-					toA = append(toA, pkt)
-				}
-			} else if fresh {
-				toB = append(toB, pkt)
-			}
-			mu.Unlock()
-			relay.WriteToUDPAddrPort(pkt, to)
-		}
-	}()
-	accepted := make(chan *link.NoiseChannel, 1)
-	go func() {
-		d, err := hubB.Accept(ctx)
-		if err != nil {
-			t.Error(err)
-			accepted <- nil
-			return
-		}
-		ch, err := link.AcceptChannel(ctx, d, noisev2.UDP, responderKey, nil, func(noisev2.ClientHello) (noisev2.Config, error) {
-			return config(model.KEXX25519, model.ChaCha20Poly1305, model.UDP, false), nil
-		})
-		if err != nil {
-			t.Error(err)
-		}
-		accepted <- ch
-	}()
-	d, err := hubA.Dial(netip.MustParseAddrPort(relay.LocalAddr().String()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	dialer, err := link.DialChannel(ctx, d, config(model.KEXX25519, model.ChaCha20Poly1305, model.UDP, true))
-	if err != nil {
-		t.Fatal(err)
-	}
-	acceptor := <-accepted
-	if acceptor == nil {
-		t.FailNow()
-	}
-	if err := dialer.Send(ctx, []byte("\x00{\"intro\":1}")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := acceptor.Receive(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := acceptor.Send(ctx, []byte("\x03pong")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := dialer.Receive(ctx); err != nil {
-		t.Fatal(err)
-	}
-	mu.Lock()
-	for i, p := range toB {
-		s.add(fmt.Sprintf("udp/to_acceptor_%d", i), p)
-	}
-	for i, p := range toA {
-		s.add(fmt.Sprintf("udp/to_dialer_%d", i), p)
-	}
-	mu.Unlock()
-	s.check(t, "udp.txt")
+	hello := wire.Hello{Network: networkID.Wire(), Edge: edgeID.Wire(), Candidate: initiatorID.Wire(), Endpoint: responderID.Wire(), Caps: wire.CapStreams | wire.CapResume, HeartbeatMS: 1000, Target: []byte{192, 0, 2, 1}}
+	s.add("hello", wire.AppendHello(nil, hello))
+	s.add("hello_ack", wire.AppendHelloAck(nil, wire.CapStreams))
+	s.add("credit", wire.AppendCredit(nil, 512<<10))
+	s.check(t, "link.txt")
 }
 
 // TestEncoders pins pure encoders above the Link.
