@@ -161,31 +161,34 @@ func (i *Initiator) Message1() ([]byte, error) {
 	return msg, nil
 }
 
-// ReadMessage2 finishes the handshake with msg2, e ‖ P2.
+// ReadMessage2 finishes the handshake with msg2, e ‖ P2. A failed attempt
+// leaves the handshake as it was, so a message that arrives in parts can be
+// read again once whole.
 func (i *Initiator) ReadMessage2(msg2 []byte) (Result, error) {
 	if !i.sent || i.e == nil || len(msg2) < 32+p2Header+TagSize || len(msg2) > MaxMessage2 {
 		return Result{}, errMalformed
 	}
+	s := i.s
 	re, err := ecdh.X25519().NewPublicKey(msg2[:32])
 	if err != nil {
 		return Result{}, err
 	}
-	i.s.mixHash(msg2[:32])
+	s.mixHash(msg2[:32])
 	ee, err := i.e.ECDH(re)
 	if err != nil {
 		return Result{}, err
 	}
-	if err := i.s.mixKey(ee); err != nil {
+	if err := s.mixKey(ee); err != nil {
 		return Result{}, err
 	}
 	se, err := i.local.ECDH(re)
 	if err != nil {
 		return Result{}, err
 	}
-	if err := i.s.mixKey(se); err != nil {
+	if err := s.mixKey(se); err != nil {
 		return Result{}, err
 	}
-	payload, err := i.s.decryptAndHash(msg2[32:])
+	payload, err := s.decryptAndHash(msg2[32:])
 	if err != nil {
 		return Result{}, err
 	}
@@ -200,10 +203,11 @@ func (i *Initiator) ReadMessage2(msg2 []byte) (Result, error) {
 		}
 		defer clear(pq)
 	}
-	r, err := i.s.result(i.cfg.KEX, true, pq)
+	r, err := s.result(i.cfg.KEX, true, pq)
 	if err != nil {
 		return Result{}, err
 	}
+	i.s = s
 	r.Peer, r.PeerIndex, r.PeerParameters, r.ZeroRTT = i.peerX, index, parameters, i.zeroRTT
 	return r, nil
 }
