@@ -255,7 +255,7 @@ func TestOnlySelectedLinkForwardsWhenHeartbeatsTimeOut(t *testing.T) {
 		}
 	}()
 	l := newTestLink(t, a, Options{Heartbeat: 50 * time.Millisecond, Timeout: 250 * time.Millisecond})
-	e := newEdge("")
+	e := newSelector("")
 	e.Add(l)
 	waitFor := func(condition func() bool, what string) {
 		t.Helper()

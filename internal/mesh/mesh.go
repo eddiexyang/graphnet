@@ -507,7 +507,7 @@ type group struct {
 	extensionStart    time.Time
 	mesh              *Mesh
 	policy            atomic.Pointer[policy]
-	edge              *link.Edge
+	edge              *link.Selector
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wake              chan struct{}
@@ -534,7 +534,7 @@ type attempt struct {
 
 func (m *Mesh) newGroup(cfg *policy) *group {
 	ctx, cancel := context.WithCancel(m.ctx)
-	g := &group{mesh: m, edge: link.NewCoordinatedEdge(cfg.self, cfg.peer.Node.ID, cfg.peer.Edge.PreferredCandidate), ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), links: map[string]*link.Link{}, linkCandidates: map[string]link.Candidate{}, linkCaps: map[string]linkCaps{}, attempts: map[string]*attempt{}, retained: map[string]link.Candidate{}}
+	g := &group{mesh: m, edge: link.NewSelector(cfg.self, cfg.peer.Node.ID, cfg.peer.Edge.PreferredCandidate), ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), links: map[string]*link.Link{}, linkCandidates: map[string]link.Candidate{}, linkCaps: map[string]linkCaps{}, attempts: map[string]*attempt{}, retained: map[string]link.Candidate{}}
 	g.policy.Store(cfg)
 	g.suppressed = map[string]string{}
 	g.retiring = map[string]*retirement{}

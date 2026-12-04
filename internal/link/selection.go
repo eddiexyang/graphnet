@@ -29,10 +29,11 @@ type selectionState struct {
 	terms map[string][16]byte
 }
 
-// NewCoordinatedEdge elects the lexicographically smaller Node ID as selector.
-// Both endpoints must have distinct validated Node IDs from the same Edge.
-func NewCoordinatedEdge(local, remote model.ID, preferred string) *Edge {
-	e := newEdge(preferred)
+// NewSelector returns a Selector whose two ends agree on the active Link: the
+// end with the lexicographically smaller Node ID decides. Both ends must have
+// distinct validated Node IDs from the same Edge.
+func NewSelector(local, remote model.ID, preferred string) *Selector {
+	e := newSelector(preferred)
 	e.selection = &selectionState{leader: local < remote, terms: map[string][16]byte{}}
 	if e.selection.leader {
 		rand.Read(e.selection.term[:])
@@ -41,7 +42,7 @@ func NewCoordinatedEdge(local, remote model.ID, preferred string) *Edge {
 }
 
 // Tick maintains selection even when no user packets or reports are requested.
-func (e *Edge) Tick() {
+func (e *Selector) Tick() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.selection != nil {
@@ -60,7 +61,7 @@ func (l *Link) sendSelection(kind byte, term [16]byte, sequence uint64) {
 	}
 }
 
-func (e *Edge) advanceLocked(now time.Time) {
+func (e *Selector) advanceLocked(now time.Time) {
 	s := e.selection
 	// A held Link stays selected until a healthy one replaces it.
 	if active := e.links[e.active]; active != nil && !active.usable() {
@@ -98,7 +99,7 @@ func (e *Edge) advanceLocked(now time.Time) {
 
 // HandleSelection never trusts an announcement from another Edge, an unhealthy
 // Link, a stale generation or the endpoint which is not the elected selector.
-func (e *Edge) HandleSelection(l *Link, message Selection) {
+func (e *Selector) HandleSelection(l *Link, message Selection) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := e.selection
@@ -174,9 +175,9 @@ func (e *Edge) HandleSelection(l *Link, message Selection) {
 	}
 }
 
-// CanRetire keeps the old session until both senders have completed a switch.
-// Unselected standby sessions may then be removed after their replacement heals.
-func (e *Edge) CanRetire(id string) bool {
+// CanRetire keeps the old Link until both senders have completed a switch.
+// Unselected standby Links may then be removed after their replacement heals.
+func (e *Selector) CanRetire(id string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.active != id && (e.selection == nil || e.selection.confirmed && e.selection.target != id)

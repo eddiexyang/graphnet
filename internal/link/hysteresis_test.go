@@ -56,7 +56,7 @@ func TestBusyPathSelection(t *testing.T) {
 			if tc.failed {
 				current.lastPong = time.Time{}
 			}
-			e := NewCoordinatedEdge(model.ID("a"), model.ID("b"), "")
+			e := NewSelector(model.ID("a"), model.ID("b"), "")
 			e.Add(current)
 			e.Add(candidate)
 			e.activateLocked(current, now.Add(-tc.sinceSwitch))

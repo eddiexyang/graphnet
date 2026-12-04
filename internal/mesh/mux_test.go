@@ -1031,8 +1031,8 @@ func TestMuxResumableImmediatelyOnStreamsAvailable(t *testing.T) {
 func TestTCPBackedIgnoresUnhealthyBackupWhenUDPActive(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	edgeA := link.NewCoordinatedEdge(testutil.ID(3), testutil.ID(4), "")
-	edgeB := link.NewCoordinatedEdge(testutil.ID(4), testutil.ID(3), "")
+	edgeA := link.NewSelector(testutil.ID(3), testutil.ID(4), "")
+	edgeB := link.NewSelector(testutil.ID(4), testutil.ID(3), "")
 	g := &group{ctx: ctx, edge: edgeA, links: map[string]*link.Link{}}
 	g.mux = newMux(g, true, func(s *muxStream) { s.Abort() })
 
@@ -1117,8 +1117,8 @@ func (c *controllableChannel) RenewalDue(time.Duration) bool {
 
 type coordinatedMuxHarness struct {
 	ctx       context.Context
-	edgeA     *link.Edge
-	edgeB     *link.Edge
+	edgeA     *link.Selector
+	edgeB     *link.Selector
 	muxA      *mux
 	muxB      *mux
 	acceptedB chan *muxStream
@@ -1128,8 +1128,8 @@ func newCoordinatedMuxHarness(t *testing.T) *coordinatedMuxHarness {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	edgeA := link.NewCoordinatedEdge(testutil.ID(3), testutil.ID(4), "")
-	edgeB := link.NewCoordinatedEdge(testutil.ID(4), testutil.ID(3), "")
+	edgeA := link.NewSelector(testutil.ID(3), testutil.ID(4), "")
+	edgeB := link.NewSelector(testutil.ID(4), testutil.ID(3), "")
 	gA := &group{ctx: ctx, edge: edgeA, links: map[string]*link.Link{}}
 	gB := &group{ctx: ctx, edge: edgeB, links: map[string]*link.Link{}}
 	acceptedB := make(chan *muxStream, 16)

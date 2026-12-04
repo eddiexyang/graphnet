@@ -17,7 +17,7 @@ func TestReportDoesNotAdvanceSelection(t *testing.T) {
 		return &Link{channel: selectionTestChannel{id: id, created: now}, ctx: context.Background(), options: (Options{}).defaults(), info: Info{CandidateID: id}, lastPong: now, rtt: rtt, control: make(chan []byte, 8)}
 	}
 	current, faster := makeLink("current", 100*time.Millisecond), makeLink("faster", 10*time.Millisecond)
-	e := NewCoordinatedEdge(model.ID("a"), model.ID("b"), "")
+	e := NewSelector(model.ID("a"), model.ID("b"), "")
 	e.Add(current)
 	e.Add(faster)
 	e.activateLocked(current, now)
@@ -52,7 +52,7 @@ func TestPrepareWhenLinkBecomesHealthy(t *testing.T) {
 	}
 
 	later := makeLink("later")
-	e := NewCoordinatedEdge(model.ID("a"), model.ID("b"), "")
+	e := NewSelector(model.ID("a"), model.ID("b"), "")
 	e.Add(later)
 	if prepared(later) {
 		t.Fatal("prepare on an unhealthy Link")
@@ -64,7 +64,7 @@ func TestPrepareWhenLinkBecomesHealthy(t *testing.T) {
 
 	earlier := makeLink("earlier")
 	earlier.recordPong(1, time.Now())
-	e = NewCoordinatedEdge(model.ID("a"), model.ID("b"), "")
+	e = NewSelector(model.ID("a"), model.ID("b"), "")
 	e.Add(earlier)
 	if !prepared(earlier) {
 		t.Fatal("no prepare for a Link healthy before it was added")
@@ -82,7 +82,7 @@ func TestSelectedLinkResumesAfterRecovering(t *testing.T) {
 			local, remote = remote, local
 		}
 		l := &Link{channel: selectionTestChannel{id: "only", created: now}, ctx: context.Background(), options: (Options{}).defaults(), info: Info{CandidateID: "only"}, lastPong: now, control: make(chan []byte, 8)}
-		e := NewCoordinatedEdge(local, remote, "")
+		e := NewSelector(local, remote, "")
 		e.Add(l)
 		e.activateLocked(l, now)
 		e.selection.target, e.selection.accepted, e.selection.confirmed = "only", true, true
@@ -112,7 +112,7 @@ func TestSelectedLinkStaysUsableThroughFailureAndReplacement(t *testing.T) {
 			control: make(chan []byte, 8), pending: map[uint64]time.Time{},
 		}
 	}
-	e := NewCoordinatedEdge("a", "b", "")
+	e := NewSelector("a", "b", "")
 	current := makeLink("current")
 	e.Add(current)
 	e.activateLocked(current, now)

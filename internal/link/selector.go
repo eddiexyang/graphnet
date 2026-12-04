@@ -12,7 +12,8 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 )
 
-type Edge struct {
+// Selector holds an Edge's Links and chooses the one that carries its traffic.
+type Selector struct {
 	mu           sync.Mutex
 	links        map[string]*Link
 	preferred    string
@@ -26,13 +27,13 @@ type Edge struct {
 	activeTCP atomic.Bool
 }
 
-func newEdge(preferred string) *Edge {
-	return &Edge{links: map[string]*Link{}, preferred: preferred, replacements: map[string]string{}, aliases: map[string]string{}}
+func newSelector(preferred string) *Selector {
+	return &Selector{links: map[string]*Link{}, preferred: preferred, replacements: map[string]string{}, aliases: map[string]string{}}
 }
 
-// Replace excludes a redundant session from selection before closing it. A saved
-// preference for its candidate follows the retained session on the same IP path.
-func (e *Edge) Replace(old, replacement string) {
+// Replace excludes a redundant Link from selection before closing it. A saved
+// preference for its candidate follows the retained Link on the same IP path.
+func (e *Selector) Replace(old, replacement string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.links[old] == nil || e.links[replacement] == nil || old == replacement {
@@ -52,7 +53,7 @@ func (e *Edge) Replace(old, replacement string) {
 	e.replacements[old] = replacement
 }
 
-func (e *Edge) ForgetReplacement(old string) {
+func (e *Selector) ForgetReplacement(old string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if l := e.links[old]; l != nil && e.aliases[l.Info().CandidateID] == e.replacements[old] {
@@ -60,12 +61,12 @@ func (e *Edge) ForgetReplacement(old string) {
 	}
 	delete(e.replacements, old)
 }
-func (e *Edge) SetPreferred(candidate string) {
+func (e *Selector) SetPreferred(candidate string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.preferred = candidate
 }
-func (e *Edge) Add(link *Link) {
+func (e *Selector) Add(link *Link) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.selection != nil {
@@ -87,7 +88,7 @@ func (e *Edge) Add(link *Link) {
 // keepOnFailure keeps the selected Link until another Link has taken over.
 // During coordinated selection, either endpoint may still need the old
 // channel until the switch has been confirmed.
-func (e *Edge) keepOnFailure(l *Link) bool {
+func (e *Selector) keepOnFailure(l *Link) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.links[l.ID()] != l {
@@ -96,7 +97,7 @@ func (e *Edge) keepOnFailure(l *Link) bool {
 	return e.active == l.ID() || e.selection != nil && !e.selection.confirmed && l.Held()
 }
 
-func (e *Edge) Remove(id string) {
+func (e *Selector) Remove(id string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.selection != nil {
@@ -119,10 +120,10 @@ func (e *Edge) Remove(id string) {
 		e.activeTCP.Store(false)
 	}
 }
-func (e *Edge) Send(ctx context.Context, frame []byte) error {
+func (e *Selector) Send(ctx context.Context, frame []byte) error {
 	return e.SendBatch(ctx, [][]byte{frame})
 }
-func (e *Edge) SendBatch(ctx context.Context, frames [][]byte) error {
+func (e *Selector) SendBatch(ctx context.Context, frames [][]byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	selected := e.sendLinkLocked()
@@ -131,7 +132,7 @@ func (e *Edge) SendBatch(ctx context.Context, frames [][]byte) error {
 	}
 	return selected.SendBatch(ctx, frames)
 }
-func (e *Edge) SendOwnedBatch(ctx context.Context, frames []*packetbuf.Buffer) error {
+func (e *Selector) SendOwnedBatch(ctx context.Context, frames []*packetbuf.Buffer) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	selected := e.sendLinkLocked()
@@ -141,7 +142,7 @@ func (e *Edge) SendOwnedBatch(ctx context.Context, frames []*packetbuf.Buffer) e
 	}
 	return selected.SendOwnedBatch(ctx, frames)
 }
-func (e *Edge) sendLinkLocked() *Link {
+func (e *Selector) sendLinkLocked() *Link {
 	// Coordinated selection is maintained by Tick and authenticated control
 	// messages. A data packet must not scan or format every standby Link.
 	selected := e.links[e.active]
@@ -155,11 +156,11 @@ func (e *Edge) sendLinkLocked() *Link {
 
 // ActiveTCPBacked reports whether the selected Link is TCP-backed, healthy or
 // not, without taking the Edge lock.
-func (e *Edge) ActiveTCPBacked() bool { return e.activeTCP.Load() }
+func (e *Selector) ActiveTCPBacked() bool { return e.activeTCP.Load() }
 
 // Active returns the selected Link while it is healthy or held as the Edge's
 // last path, or nil. Both ends of a coordinated Edge select the same Link.
-func (e *Edge) Active() *Link {
+func (e *Selector) Active() *Link {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	l := e.links[e.active]
@@ -169,7 +170,7 @@ func (e *Edge) Active() *Link {
 	return l
 }
 
-func (e *Edge) Report() []model.LinkStatus {
+func (e *Selector) Report() []model.LinkStatus {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var active *Link
@@ -189,7 +190,7 @@ func (e *Edge) Report() []model.LinkStatus {
 	slices.SortFunc(result, func(a, b model.LinkStatus) int { return cmp.Compare(a.LinkID, b.LinkID) })
 	return result
 }
-func (e *Edge) selectLocked(now time.Time) *Link {
+func (e *Selector) selectLocked(now time.Time) *Link {
 	if e.selection != nil {
 		e.advanceLocked(now)
 		active := e.links[e.active]
@@ -208,7 +209,7 @@ func (e *Edge) selectLocked(now time.Time) *Link {
 	e.activateLocked(selected, now)
 	return selected
 }
-func (e *Edge) activateLocked(selected *Link, now time.Time) {
+func (e *Selector) activateLocked(selected *Link, now time.Time) {
 	id := ""
 	if selected != nil {
 		id = selected.ID()
@@ -224,9 +225,9 @@ func (e *Edge) activateLocked(selected *Link, now time.Time) {
 		}
 	}
 }
-func (e *Edge) bestLocked(now time.Time) *Link {
-	// An old session remains usable until a healthy replacement for the same
-	// candidate exists. Prefer that replacement before retiring the old session.
+func (e *Selector) bestLocked(now time.Time) *Link {
+	// An old Link remains usable until a healthy replacement for the same
+	// candidate exists. Prefer that replacement before retiring the old Link.
 	newest := map[string]time.Time{}
 	for _, l := range e.links {
 		if l.healthy() && l.Created().After(newest[l.Info().CandidateID]) {
@@ -254,7 +255,7 @@ func (e *Edge) bestLocked(now time.Time) *Link {
 			preferred = link
 		}
 	}
-	// Explicit preferences and mandatory session replacement take precedence.
+	// Explicit preferences and mandatory Link replacement take precedence.
 	// Otherwise a healthy current path is kept, whatever the RTT of the
 	// others: lower latency on an equal-cost path is not better quality, and
 	// a switch pauses the far end's sender until it commits. RTT only picks

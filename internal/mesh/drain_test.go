@@ -67,7 +67,7 @@ func TestTransportChangeDrains(t *testing.T) {
 				peer := model.Peer{Node: model.Node{ID: id(2)}, Edge: model.Edge{ID: id(4), Enabled: true, Transports: []model.Transport{model.TCP}}}
 				g := &group{ctx: ctx, links: map[string]*link.Link{}, linkCandidates: map[string]link.Candidate{}, attempts: map[string]*attempt{}, suppressed: map[string]string{}, retiring: map[string]*retirement{}, keepers: map[link.Path]string{}, draining: map[string]time.Time{}}
 				g.policy.Store(&policy{self: id(1), peer: peer})
-				g.edge = link.NewCoordinatedEdge(id(1), id(2), "")
+				g.edge = link.NewSelector(id(1), id(2), "")
 				old := pair(1, model.TCP)
 				g.links[old.ID()] = old
 				g.linkCandidates[old.ID()] = link.Candidate{ID: string(id(101)), Endpoint: model.Endpoint{Transport: model.TCP}}

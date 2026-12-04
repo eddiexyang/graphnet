@@ -86,7 +86,7 @@ func TestDuplicatePathLifecycle(t *testing.T) {
 		for i := range groups {
 			g := &group{ctx: ctx, links: map[string]*link.Link{}, suppressed: map[string]string{}, retiring: map[string]*retirement{}, keepers: map[link.Path]string{}}
 			g.policy.Store(&policy{self: id(i + 1), peer: model.Peer{Node: model.Node{ID: id(2 - i)}}})
-			g.edge = link.NewCoordinatedEdge(id(i+1), id(2-i), "")
+			g.edge = link.NewSelector(id(i+1), id(2-i), "")
 			groups[i] = g
 		}
 		var dropped atomic.Bool
