@@ -76,7 +76,8 @@ type NoiseChannel struct {
 	streamOpen *noise.StreamOpener
 	dgramOpen  *noise.DatagramOpener
 	// leftover holds messages received with the HELLO exchange.
-	leftover []*packetbuf.Buffer
+	leftoverMu sync.Mutex
+	leftover   []*packetbuf.Buffer
 	// resend answers a repeated UDP Init: the Resp the responder sent.
 	resend []byte
 	credit *credit
@@ -130,8 +131,10 @@ func (c *NoiseChannel) Close() error {
 			c.sendExempt(ctx, []byte{wire.MsgClose, wire.CloseNormal})
 			cancel()
 		}
+		c.leftoverMu.Lock()
 		packetbuf.ReleaseAll(c.leftover)
 		c.leftover = nil
+		c.leftoverMu.Unlock()
 	})
 	return c.conn.Close()
 }
@@ -466,16 +469,20 @@ func (c *NoiseChannel) Receive(ctx context.Context) ([]byte, error) {
 	}
 	first := bytes.Clone(buffers[0].Data)
 	buffers[0].Release()
+	c.leftoverMu.Lock()
 	c.leftover = append(buffers[1:len(buffers):len(buffers)], c.leftover...)
+	c.leftoverMu.Unlock()
 	return first, nil
 }
 
 // ReceiveOwnedBatch returns at least one opened message; each buffer's Data
 // is the plaintext, and the caller owns the buffers.
 func (c *NoiseChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer, error) {
-	if len(c.leftover) > 0 {
-		out := c.leftover
-		c.leftover = nil
+	c.leftoverMu.Lock()
+	out := c.leftover
+	c.leftover = nil
+	c.leftoverMu.Unlock()
+	if len(out) > 0 {
 		return out, nil
 	}
 	for {

@@ -132,8 +132,8 @@ func newMuxPair(t testing.TB) *muxPair {
 
 var linkOptions = link.Options{Heartbeat: 20 * time.Millisecond, Timeout: 400 * time.Millisecond}
 
-// connect creates one Link on each side. The acceptor (b) announces streams
-// unless it does not support them.
+// connect creates one Link on each side, with streams when the acceptor (b)
+// confirmed them.
 func (p *muxPair) connect(t testing.TB, acceptorStreams bool) (*link.Link, *link.Link, *memChannel) {
 	t.Helper()
 	ca, cb := memChannelPair()
@@ -141,9 +141,8 @@ func (p *muxPair) connect(t testing.TB, acceptorStreams bool) (*link.Link, *link
 		return link.Info{NetworkID: testutil.ID(1), EdgeID: testutil.ID(2), PeerID: testutil.ID(peer), CandidateID: ca.id, Transport: model.TCP}
 	}
 	oa, ob := linkOptions, linkOptions
-	oa.Streams = p.a
 	if acceptorStreams {
-		ob.Streams = p.b
+		oa.Streams, ob.Streams = p.a, p.b
 	}
 	la, err := link.New(p.ctx, ca, info(3), testHeaders{}, oa)
 	if err != nil {

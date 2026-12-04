@@ -438,20 +438,10 @@ func TestWaitForInstalledPunchWakesImmediately(t *testing.T) {
 	var peerIdentity [32]byte
 	copy(peerIdentity[:], keyB.Public().(ed25519.PublicKey))
 
-	errCh := make(chan error, 2)
-	go func() {
-		_, err := carrier.NewPunchMux(ctx, c2, keyB, mB.tls, func() []ed25519.PublicKey { return []ed25519.PublicKey{keyA.Public().(ed25519.PublicKey)} }, false)
-		errCh <- err
-	}()
-
 	time.AfterFunc(100*time.Millisecond, func() {
-		session, err := carrier.NewPunchMux(ctx, c1, keyA, mA.tls, func() []ed25519.PublicKey { return []ed25519.PublicKey{keyB.Public().(ed25519.PublicKey)} }, false)
-		errCh <- err
-		if err != nil {
-			return
-		}
+		entry := &punched{stream: carrier.NewStream(c1, true), identity: keyB.Public().(ed25519.PublicKey)}
 		mA.mu.Lock()
-		mA.punches[punchKey{remote: remote, identity: peerIdentity, local: netip.MustParseAddrPort("127.0.0.1:10001")}] = session
+		mA.punches[punchKey{remote: remote, identity: peerIdentity, local: netip.MustParseAddrPort("127.0.0.1:10001")}] = entry
 		if mA.punchNotify != nil {
 			close(mA.punchNotify)
 			mA.punchNotify = make(chan struct{})
@@ -461,11 +451,6 @@ func TestWaitForInstalledPunchWakesImmediately(t *testing.T) {
 
 	start := time.Now()
 	session := mA.waitForInstalledPunch(ctx, remote, peerIdentity, 2*time.Second)
-	for range 2 {
-		if err := <-errCh; err != nil {
-			t.Fatalf("NewPunchMux: %v", err)
-		}
-	}
 	if session == nil {
 		t.Fatal("waitForInstalledPunch returned nil")
 	}
