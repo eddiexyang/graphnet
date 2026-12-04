@@ -31,7 +31,7 @@ type NetworkConfig struct {
 	EqualCostPaths EqualCostPaths `json:"equal_cost_paths,omitempty"`
 	// FailoverTime is the Network's failover time in milliseconds; see
 	// Network.FailoverTime.
-	FailoverTime uint32 `json:"failure_detection_ms,omitempty"`
+	FailoverTime uint32 `json:"failover_time_ms,omitempty"`
 	// Topology lists the network's usable edges so Agents can compute routes
 	// from link-state advertisements without the controller.
 	Topology []TopologyEdge `json:"topology,omitempty"`

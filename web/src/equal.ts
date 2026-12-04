@@ -4,7 +4,7 @@ const optionalFalseOrZero = new Set([
   'exclude_container_ips',
   'hole_punch_extension',
   'metric',
-  'failure_detection_ms',
+  'failover_time_ms',
   'preferred_candidate',
   'expires_at',
 ])

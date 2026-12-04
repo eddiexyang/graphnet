@@ -1,21 +1,63 @@
 package store
 
 import (
+	"encoding/json"
 	"slices"
 
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
-// oldDefaultMTU is the default before packets were masked; networks on it
-// move to the current one.
-const oldDefaultMTU = 1280
+// Former default MTUs; networks on one move to the current default.
+const (
+	schema1DefaultMTU = 1280
+	schema2DefaultMTU = 1422
+)
 
-// migrate brings a stored state to the current schema.
-func migrate(state *model.State) {
+// migrate brings a stored state, decoded from raw, to the current schema.
+func migrate(state *model.State, raw []byte) error {
 	if state.Schema == 1 {
 		dropRemoved(state)
-		state.Schema = model.SchemaVersion
+		state.Schema = 2
 	}
+	if state.Schema == 2 {
+		if err := migrateSchema2(state, raw); err != nil {
+			return err
+		}
+		state.Schema = 3
+	}
+	return nil
+}
+
+// migrateSchema2 renames failure_detection_ms to failover_time_ms, moves
+// XChaCha20-Poly1305 networks to ChaCha20-Poly1305 and networks on the old
+// default MTU to the new one.
+func migrateSchema2(state *model.State, raw []byte) error {
+	var old struct {
+		Networks []struct {
+			ID               model.ID `json:"id"`
+			FailureDetection uint32   `json:"failure_detection_ms"`
+			Cipher           string   `json:"cipher"`
+		} `json:"networks"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil {
+		return err
+	}
+	for i := range state.Networks {
+		n := &state.Networks[i]
+		for _, o := range old.Networks {
+			if o.ID != n.ID {
+				continue
+			}
+			n.FailoverTime = o.FailureDetection
+			if o.Cipher == "xchacha20-poly1305" {
+				n.Cipher = model.ChaCha20Poly1305
+			}
+		}
+		if n.MTU == schema2DefaultMTU {
+			n.MTU = model.DefaultMTU
+		}
+	}
+	return nil
 }
 
 // dropRemoved removes what GraphNet no longer carries from a stored state:
@@ -45,7 +87,7 @@ func dropRemoved(state *model.State) {
 	}
 	for i := range state.Networks {
 		n := &state.Networks[i]
-		if n.MTU == oldDefaultMTU {
+		if n.MTU == schema1DefaultMTU {
 			n.MTU = model.DefaultMTU
 		}
 		leaves := map[model.ID]bool{}

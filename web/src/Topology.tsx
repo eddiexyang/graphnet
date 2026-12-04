@@ -1876,7 +1876,6 @@ export default function Topology({
                   <option value="aes-128-gcm">AES-128-GCM</option>
                   <option value="aes-256-gcm">AES-256-GCM</option>
                   <option value="chacha20-poly1305">ChaCha20-Poly1305</option>
-                  <option value="xchacha20-poly1305">XChaCha20-Poly1305</option>
                 </select>
               </Field>
               <Field label="Equal-cost paths">
@@ -1895,13 +1894,13 @@ export default function Topology({
               </Field>
               <Field label="Failover time (ms)">
                 <NumberInput
-                  key={`${network.id}:failure:${editing}`}
+                  key={`${network.id}:failover:${editing}`}
                   min={1000}
                   max={120000}
                   placeholder="6000"
-                  value={network.failure_detection_ms}
-                  onChange={(failure_detection_ms) => change({ ...network, failure_detection_ms })}
-                  onInvalid={(bad) => markInvalid('network:failure', bad)}
+                  value={network.failover_time_ms}
+                  onChange={(failover_time_ms) => change({ ...network, failover_time_ms })}
+                  onInvalid={(bad) => markInvalid('network:failover', bad)}
                 />
               </Field>
             </fieldset>

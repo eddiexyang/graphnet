@@ -9,12 +9,14 @@ import (
 )
 
 const (
-	// SchemaVersion 2 names Nodes by index; it carries only UDP and TCP.
-	SchemaVersion = 2
+	// SchemaVersion 3 names a Network's failover time failover_time_ms and
+	// has no XChaCha20-Poly1305 networks.
+	SchemaVersion = 3
 	DefaultPort   = 24752
-	// DefaultMTU fills a 1500-byte underlay: an IPv6 and UDP header, 48
-	// bytes, and up to 30 more for a Link's per-packet framing and seal.
-	DefaultMTU = 1500 - 48 - 30
+	// DefaultMTU fills a 1500-byte IPv4 underlay: an IPv4 and UDP header,
+	// 28 bytes, and 32 more for the largest per-packet carrier overhead,
+	// QUIC's.
+	DefaultMTU = 1500 - 28 - 32
 	// MinMTU is IPv6's minimum.
 	MinMTU       = 1280
 	MaxMTU       = wire.MaxIPPacket
@@ -156,10 +158,9 @@ func (k KeyExchange) Valid() bool {
 type CipherSuite string
 
 const (
-	AES128GCM         CipherSuite = "aes-128-gcm"
-	AES256GCM         CipherSuite = "aes-256-gcm"
-	ChaCha20Poly1305  CipherSuite = "chacha20-poly1305"
-	XChaCha20Poly1305 CipherSuite = "xchacha20-poly1305"
+	AES128GCM        CipherSuite = "aes-128-gcm"
+	AES256GCM        CipherSuite = "aes-256-gcm"
+	ChaCha20Poly1305 CipherSuite = "chacha20-poly1305"
 )
 
 // FailoverTime bounds, in milliseconds. A Network's FailoverTime is
@@ -200,7 +201,7 @@ func (e EqualCostPaths) Valid() bool {
 
 func (c CipherSuite) Valid() bool {
 	switch c {
-	case AES128GCM, AES256GCM, ChaCha20Poly1305, XChaCha20Poly1305:
+	case AES128GCM, AES256GCM, ChaCha20Poly1305:
 		return true
 	default:
 		return false
@@ -226,7 +227,7 @@ type Network struct {
 	// FailoverTime bounds, in milliseconds (0 for the default), the time in
 	// which traffic leaves a failed Link: a Link times out after half of it,
 	// heartbeats every third of that, and the rest is left to reroute.
-	FailoverTime uint32 `json:"failure_detection_ms,omitempty"`
+	FailoverTime uint32 `json:"failover_time_ms,omitempty"`
 }
 
 type State struct {

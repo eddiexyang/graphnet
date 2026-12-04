@@ -77,7 +77,9 @@ func read(tx *bolt.Tx) (model.State, error) {
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return state, err
 	}
-	migrate(&state)
+	if err := migrate(&state, raw); err != nil {
+		return state, err
+	}
 	// A state stored before indexes indexes its Nodes the same way on every
 	// read until an update stores them.
 	if err := assignIndexes(&state); err != nil {

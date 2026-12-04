@@ -49,7 +49,7 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		fs.StringVar(&cidr, "cidr", "", "canonical IPv4 or IPv6 subnet (required)")
 		fs.IntVar(&mtu, "mtu", model.DefaultMTU, "overlay MTU")
 		fs.StringVar(&keyExchange, "key-exchange", string(model.KEXX25519MLKEM768), "network key derivation: x25519, x25519-mlkem768, x25519-mlkem1024, mlkem768, mlkem1024")
-		fs.StringVar(&cipher, "cipher", string(model.AES128GCM), "network cipher suite: aes-128-gcm, aes-256-gcm, chacha20-poly1305, xchacha20-poly1305")
+		fs.StringVar(&cipher, "cipher", string(model.AES128GCM), "network cipher suite: aes-128-gcm, aes-256-gcm, chacha20-poly1305")
 	}
 	if command == "node list" || command == "edge add" {
 		fs.StringVar(&network, "network", "", "network ID (required for edge add; optional for node list)")

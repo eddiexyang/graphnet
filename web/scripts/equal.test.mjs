@@ -10,7 +10,7 @@ test('equal matches draft and server-returned network after adding a node or cle
     mtu: 1400,
     cipher: 'aes-128-gcm',
     equal_cost_paths: 'lowest-id',
-    failure_detection_ms: 0,
+    failover_time_ms: 0,
     groups: [],
     group_links: [],
     nodes: [

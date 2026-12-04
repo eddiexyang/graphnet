@@ -699,7 +699,7 @@ function CreateNetwork({
 }) {
   const [name, setName] = useState('')
   const [cidr, setCIDR] = useState('10.42.0.0/24')
-  const [mtu, setMTU] = useState(1422)
+  const [mtu, setMTU] = useState(1440)
   const [mtuInvalid, setMtuInvalid] = useState(false)
   const [keyExchange, setKeyExchange] = useState('x25519-mlkem768')
   const [cipher, setCipher] = useState('aes-128-gcm')
@@ -771,7 +771,6 @@ function CreateNetwork({
             <option value="aes-128-gcm">AES-128-GCM</option>
             <option value="aes-256-gcm">AES-256-GCM</option>
             <option value="chacha20-poly1305">ChaCha20-Poly1305</option>
-            <option value="xchacha20-poly1305">XChaCha20-Poly1305</option>
           </select>
         </Field>
 

@@ -198,7 +198,7 @@ func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
 }
 
 func TestPacketChannelBatchWithLegacyReceiver(t *testing.T) {
-	for _, cipher := range []model.CipherSuite{model.AES128GCM, model.AES256GCM, model.ChaCha20Poly1305, model.XChaCha20Poly1305} {
+	for _, cipher := range []model.CipherSuite{model.AES128GCM, model.AES256GCM, model.ChaCha20Poly1305} {
 		for _, contiguous := range []bool{false, true} {
 			name := string(cipher) + "/legacy"
 			if contiguous {

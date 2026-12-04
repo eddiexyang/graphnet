@@ -128,7 +128,7 @@ func config(kex model.KeyExchange, suite model.CipherSuite, kind model.Transport
 
 var (
 	kexes  = []model.KeyExchange{model.KEXX25519, model.KEXX25519MLKEM768, model.KEXX25519MLKEM1024, model.KEXMLKEM768, model.KEXMLKEM1024}
-	suites = []model.CipherSuite{model.ChaCha20Poly1305, model.AES256GCM, model.AES128GCM, model.XChaCha20Poly1305}
+	suites = []model.CipherSuite{model.ChaCha20Poly1305, model.AES256GCM, model.AES128GCM}
 )
 
 // TestHandshakeAndSession pins Noise messages and every encryption form for
