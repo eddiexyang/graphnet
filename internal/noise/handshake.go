@@ -331,7 +331,9 @@ func Respond(identity ed25519.PrivateKey, suite Suite, carrier Carrier, msg1 []b
 	return msg2, r, nil
 }
 
-// result derives the Link keys once message 2 is mixed in (§3.4).
+// result derives the Link keys once message 2 is mixed in. With x25519 they
+// are the split keys; a hybrid exchange mixes the ML-KEM secret into each, and
+// an ML-KEM-only exchange derives them from the secret alone.
 func (s *symmetricState) result(kex KEX, initiator bool, pq []byte) (Result, error) {
 	i2r, r2i := s.split()
 	if kex != X25519 {

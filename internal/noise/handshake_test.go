@@ -59,7 +59,7 @@ func TestHandshakeAllSuitesAndKEX(t *testing.T) {
 	for _, suite := range []Suite{ChaChaPoly, AESGCM, AES128GCM} {
 		for kex, size := range sizes {
 			ir, rr, msg1, msg2 := handshake(t, suite, kex)
-			// Without carrier parameters the sizes are those of §3.
+			// Without carrier parameters: e, s and P1, then e and P2.
 			if len(msg1)-len("cp-i") != size[0] || len(msg2)-len("cp-r") != size[1] {
 				t.Fatalf("suite %d %s: msg1 %d msg2 %d", suite, kex.Name(), len(msg1), len(msg2))
 			}

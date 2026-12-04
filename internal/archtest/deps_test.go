@@ -1,4 +1,4 @@
-// Package archtest checks the package layering of design §12.3 and bans
+// Package archtest checks the package layering and bans
 // anonymous interface assertions in production code.
 package archtest
 

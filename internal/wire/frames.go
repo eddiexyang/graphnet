@@ -5,7 +5,7 @@ import (
 	"errors"
 )
 
-// UDP frames (§4.1). A datagram's first byte is its type:
+// UDP frames. A datagram's first byte is its type:
 //
 //	Init  [0x01][suite][Noise message 1]
 //	Resp  [0x02][receiver index 4][Noise message 2]
@@ -57,10 +57,10 @@ func UDPReceiver(frame []byte) (uint32, bool) {
 // UDPCounterLow returns the low 32 bits of a Data frame's counter.
 func UDPCounterLow(frame []byte) uint32 { return binary.BigEndian.Uint32(frame[5:9]) }
 
-// Stream frames on TCP (§4.2): [index 4][body length 2][body]. On an index,
+// Stream frames on TCP: [index 4][body length 2][body]. On an index,
 // the opener's first body is suite ‖ message 1, the second, the other way, is
 // message 2, and later bodies are sealed Link messages whose additional data
-// is the 6-byte header. On WebSocket (§4.3) a message is [index 4][body] and
+// is the 6-byte header. On WebSocket a message is [index 4][body] and
 // the additional data is the index.
 const (
 	StreamHeaderSize = 6
@@ -84,7 +84,7 @@ func ParseStreamHeader(header []byte) (uint32, int, error) {
 	return index, size, nil
 }
 
-// Index rules on TCP and WS (§4.2, §4.3): the opener picks a non-zero index
+// Index rules on TCP and WS: the opener picks a non-zero index
 // whose high bit is set exactly when its Ed25519 key sorts below the peer's,
 // and never "GET ", which the listener reads as a WebSocket upgrade.
 const (

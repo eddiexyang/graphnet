@@ -75,7 +75,9 @@ const (
 	RecordHopFin      = 11
 )
 
-// v3 Link bootstrap and stream-sharing messages (§6.1, §6.3, §6.4).
+// Link bootstrap: the initiator's first message is HELLO and the
+// responder's HELLO_ACK. CREDIT and CLOSE exist only on a TCP connection
+// shared by several Links.
 const (
 	MsgHello    = 0x00
 	MsgHelloAck = 0x0B
