@@ -64,7 +64,6 @@ func runAgentContext(parent context.Context, args []string) error {
 	name := fs.String("name", strings.TrimSpace(os.Getenv("GRAPHNET_NAME")), "agent display name for first enrollment")
 	ca := fs.String("ca", strings.TrimSpace(os.Getenv("GRAPHNET_CA")), "PEM CA certificate to trust for controller HTTPS")
 	gatewayCA := fs.String("gateway-ca", strings.TrimSpace(os.Getenv("GRAPHNET_GATEWAY_CA")), "optional PEM CA certificate to trust for an HTTPS or WSS gateway")
-	originMTLSCA := fs.String("origin-mtls-ca", "", "optional PEM CA certificate requiring mTLS client certs on incoming WSS links")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -131,18 +130,7 @@ func runAgentContext(parent context.Context, args []string) error {
 			return errors.New("gateway-ca contains no certificates")
 		}
 	}
-	var originClientCAs *x509.CertPool
-	if *originMTLSCA != "" {
-		raw, err := os.ReadFile(*originMTLSCA)
-		if err != nil {
-			return err
-		}
-		originClientCAs = x509.NewCertPool()
-		if !originClientCAs.AppendCertsFromPEM(raw) {
-			return errors.New("origin-mtls-ca contains no certificates")
-		}
-	}
-	dpOpts := agent.DataPlaneOptions{OriginClientCAs: originClientCAs, Endpoints: func(endpoints []model.Endpoint) error {
+	dpOpts := agent.DataPlaneOptions{Endpoints: func(endpoints []model.Endpoint) error {
 		if client == nil {
 			return nil
 		}

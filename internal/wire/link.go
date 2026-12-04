@@ -2,50 +2,48 @@ package wire
 
 import "encoding/binary"
 
-// Link message kinds: the first plaintext byte of every Link message.
-//
-// Capability hellos are [kind][1]. A Link closes on a kind it does not
-// expect, so stream, link-state, resume, window, size-probe and QUIC
-// substream messages are sent only after the peer's hello.
+// Link message kinds: the first plaintext byte of every Link message. A
+// Link closes on a kind it does not expect.
 const (
+	// MsgHello is the initiator's first message; see Hello.
+	MsgHello = 0x00
 	// MsgData is [kind][overlay frame].
-	MsgData = 1
+	MsgData = 0x01
 	// MsgPing is [kind][nonce 8][last pong nonce received 8].
-	MsgPing = 2
+	MsgPing = 0x02
 	// MsgPong is [kind][nonce 8].
-	MsgPong = 3
+	MsgPong = 0x03
 	// Selection messages are [kind][term 16][sequence 8].
-	MsgPrepare = 4
-	MsgAccept  = 5
-	MsgCommit  = 6
-	MsgConfirm = 7
+	MsgPrepare = 0x04
+	MsgAccept  = 0x05
+	MsgCommit  = 0x06
+	MsgConfirm = 0x07
 	// MsgPath is [kind][ack 0|1][observed remote address, text].
-	MsgPath = 8
+	MsgPath = 0x08
 	// Retirement messages are [kind][Link ID 32].
-	MsgRetire  = 9
-	MsgRetired = 10
-
-	MsgStreamHello = 11
+	MsgRetire  = 0x09
+	MsgRetired = 0x0A
+	// MsgHelloAck is the responder's first message:
+	// [kind][version][confirmed capabilities 2].
+	MsgHelloAck = 0x0B
 	// MsgStream is [kind][mux frame]; see mux.go.
-	MsgStream         = 12
-	MsgLinkStateHello = 13
+	MsgStream = 0x0C
 	// MsgLinkState is [kind][advertisement].
-	MsgLinkState = 14
+	MsgLinkState = 0x0E
 	// MsgIP is [kind][hop limit][IP packet]. The receiver rebuilds the
 	// overlay header from its forwarding table.
-	MsgIP = 16
-
-	MsgSizeProbeHello = 17
+	MsgIP = 0x10
 	// MsgSizeProbe is [kind][nonce 8][padding]; MsgSizeProbeReply answers it
-	// with [kind][nonce 8].
-	MsgSizeProbe       = 18
-	MsgSizeProbeReply  = 19
-	MsgResumeHello     = 20
-	MsgWindowHello     = 24
-	MsgQUICStreamHello = 25
+	// with the same bytes.
+	MsgSizeProbe      = 0x12
+	MsgSizeProbeReply = 0x13
 	// MsgHopDelivered is [kind][flags][stream ID 8][consumed 8][delivered 8],
 	// sent on QUIC stream 0 for a hop stream.
-	MsgHopDelivered = 26
+	MsgHopDelivered = 0x1A
+	// MsgCredit is [kind][limit 8]: the peer may send sealed bytes up to limit.
+	MsgCredit = 0x1B
+	// MsgClose is [kind][reason].
+	MsgClose = 0x1C
 )
 
 // Fixed Link message sizes, kind byte included.
@@ -54,8 +52,10 @@ const (
 	PongSize         = 9
 	SelectionSize    = 25
 	RetireSize       = 33
-	HelloSize        = 2
 	HopDeliveredSize = 26
+	HelloAckSize     = 4
+	CreditSize       = 9
+	CloseSize        = 2
 	// MaxPathSize bounds a path message's observed address.
 	MaxPathSize = 130
 )
@@ -75,18 +75,9 @@ const (
 	RecordHopFin      = 11
 )
 
-// Link bootstrap: the initiator's first message is HELLO and the
-// responder's HELLO_ACK. CREDIT and CLOSE exist only on a TCP connection
-// shared by several Links.
+// Before HELLO_ACK, neither side sends another message. CREDIT and CLOSE
+// exist only on a TCP connection that several Links share.
 const (
-	MsgHello    = 0x00
-	MsgHelloAck = 0x0B
-	MsgCredit   = 0x1B
-	MsgClose    = 0x1C
-
-	HelloAckSize = 4
-	CreditSize   = 9
-	CloseSize    = 2
 	helloVersion = 0x03
 	helloFixed   = 89
 )

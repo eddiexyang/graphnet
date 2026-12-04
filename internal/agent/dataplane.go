@@ -3,8 +3,6 @@ package agent
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -45,13 +43,7 @@ type DataPlaneOptions struct {
 	QUICConnectionReceiveWindow uint64
 	// StreamReceiveWindow caps a mux stream fallback receive window (0 = 32 MiB).
 	StreamReceiveWindow uint64
-	// OriginClientCAs enforces mTLS client certificates on incoming WSS links.
-	OriginClientCAs *x509.CertPool
-	// OriginTLS optionally overrides the origin server TLS config for incoming WSS links.
-	OriginTLS *tls.Config
-	// WebSocketRoots overrides CA roots trusted when dialing WSS links.
-	WebSocketRoots     *x509.CertPool
-	PreferredTransport model.Transport
+	PreferredTransport  model.Transport
 	// legacyStreams makes this Agent carry streams without TCP sessions, as
 	// older versions do. Tests use it for mixed versions.
 	legacyStreams bool
@@ -217,9 +209,6 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 				MaxConnectionReceiveWindow: r.options.QUICConnectionReceiveWindow,
 			},
 			StreamWindow:       r.options.StreamReceiveWindow,
-			OriginClientCAs:    r.options.OriginClientCAs,
-			OriginTLS:          r.options.OriginTLS,
-			WebSocketRoots:     r.options.WebSocketRoots,
 			PreferredTransport: r.options.PreferredTransport,
 		})
 		if err != nil {

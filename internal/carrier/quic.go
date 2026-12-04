@@ -51,11 +51,11 @@ const (
 	quicKnockLabel = "GraphNet QUIC knock v2"
 )
 
-// QUIC carries a Link's control channel on Stream 0 at highest scheduling
-// priority and multiplexes packet and per-hop byte streams onto dedicated
-// QUIC streams once authenticated.
+// QUIC carries a Link's messages on stream 0, framed as on TCP, at highest
+// scheduling priority, and packet and per-hop byte streams on other QUIC
+// streams once the Link authenticated.
 type QUIC struct {
-	*Stream
+	stream           *Stream
 	conn             *quic.Conn
 	releaseAdmission func()
 	authed           chan struct{}
@@ -65,11 +65,47 @@ type QUIC struct {
 func newQUIC(stream *quic.Stream, conn *quic.Conn, receiveWindow int, release func()) *QUIC {
 	stream.SetPriority(0, false)
 	return &QUIC{
-		Stream:           NewStream(&quicConn{Stream: stream, conn: conn, receiveWindow: receiveWindow}),
+		stream:           NewStream(&quicConn{Stream: stream, conn: conn, receiveWindow: receiveWindow}, false),
 		conn:             conn,
 		releaseAdmission: release,
 		authed:           make(chan struct{}),
 	}
+}
+
+// QUICLink is the Link on a QUIC connection.
+type QUICLink struct {
+	*StreamLink
+	quic *QUIC
+}
+
+// Open starts the Link with the dialer's index.
+func (q *QUIC) Open(index uint32) (*QUICLink, error) {
+	l, err := q.stream.Open(index)
+	if err != nil {
+		return nil, err
+	}
+	return &QUICLink{StreamLink: l, quic: q}, nil
+}
+
+// Accept returns the Link the dialer opened.
+func (q *QUIC) Accept(ctx context.Context) (*QUICLink, error) {
+	l, err := q.stream.Accept(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &QUICLink{StreamLink: l, quic: q}, nil
+}
+
+func (q *QUIC) Close() error { return q.stream.Close() }
+
+func (l *QUICLink) Authenticated() { l.quic.Authenticated() }
+
+func (l *QUICLink) OpenSubstream(ctx context.Context, urgency int8, incremental bool) (*QUICSubstream, error) {
+	return l.quic.OpenSubstream(ctx, urgency, incremental)
+}
+
+func (l *QUICLink) AcceptSubstream(ctx context.Context) (*QUICSubstream, error) {
+	return l.quic.AcceptSubstream(ctx)
 }
 
 // Authenticated is invoked by the configured Noise handshake, never by QUIC's

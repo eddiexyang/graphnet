@@ -21,7 +21,7 @@ const module = "github.com/eddiexyang/graphnet/"
 // its own layer when sameLayer allows it.
 var layer = map[string]int{
 	"internal/packetbuf": 0, "internal/sockets": 0, "internal/ippkt": 0, "internal/wire": 0,
-	"internal/noise": 1, "internal/noisev2": 1,
+	"internal/noise":   1,
 	"internal/carrier": 2,
 	"internal/link":    3, "internal/hop": 3,
 	"internal/edge": 4, "internal/streamproxy": 4,
@@ -134,7 +134,7 @@ func TestLayers(t *testing.T) {
 func TestNoiseUsesOnlyWireLimits(t *testing.T) {
 	use := regexp.MustCompile(`\bwire\.(\w+)`)
 	for _, p := range load(t) {
-		if p.path != "internal/noise" && p.path != "internal/noisev2" {
+		if p.path != "internal/noise" {
 			continue
 		}
 		for path := range p.files {

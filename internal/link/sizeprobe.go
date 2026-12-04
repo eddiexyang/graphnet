@@ -13,9 +13,7 @@ import (
 // drops every full segment, which then stalls the byte stream behind them.
 //
 // Each side probes on its own and counts a Link as verified only when its own
-// probe is answered. The dialer offers the capability in its introduction; the
-// acceptor announces it with a hello sent before any other message, so a
-// dialer that hears anything else first knows the acceptor predates probes.
+// probe is answered.
 const (
 	// sizeProbeBytes spans more than one full TCP segment on common paths.
 	sizeProbeBytes = 2048
@@ -23,55 +21,16 @@ const (
 	sizeProbeInterval = time.Minute
 )
 
-type sizeProbeMode uint8
-
-const (
-	sizeProbeOff      sizeProbeMode = iota // not offered, or the peer lacks it
-	sizeProbeAwaiting                      // dialer: waiting for the acceptor's first message
-	sizeProbeOn
-)
-
-// initSizeProbe runs in New before any other hello is queued.
+// initSizeProbe holds the Link back until its first probe is answered.
 func (l *Link) initSizeProbe() {
-	if !l.options.SizeProbe {
-		return
+	if l.options.SizeProbe {
+		l.unverified = true
 	}
-	l.unverified = true
-	if l.options.SizeProbeHello {
-		l.control <- []byte{wire.MsgSizeProbeHello, 1}
-		l.sizeMode = sizeProbeOn
-		return
-	}
-	l.sizeMode = sizeProbeAwaiting
-}
-
-// sizeProbeUnsupported settles the dialer's offer when the acceptor's first
-// message is not the size-probe hello: that peer predates size probes.
-func (l *Link) sizeProbeUnsupported() {
-	l.mu.Lock()
-	if l.sizeMode == sizeProbeAwaiting {
-		l.sizeMode, l.unverified = sizeProbeOff, false
-	}
-	l.mu.Unlock()
-}
-
-func (l *Link) receiveSizeProbeHello(raw []byte) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(raw) != wire.HelloSize || l.sizeMode != sizeProbeAwaiting {
-		return false
-	}
-	l.sizeMode = sizeProbeOn
-	// Probe now rather than on the next heartbeat. The acceptor probed when
-	// the Link was created, so until this probe is answered the Link would be
-	// healthy at the acceptor but not here, and selection proposed on it by
-	// the acceptor would be ignored for up to a heartbeat.
-	return l.sizeProbeLocked(time.Now())
 }
 
 func (l *Link) answerSizeProbe(raw []byte) bool {
 	l.mu.Lock()
-	on := l.sizeMode == sizeProbeOn
+	on := l.options.SizeProbe
 	l.mu.Unlock()
 	if !on || len(raw) != sizeProbeBytes {
 		return false
@@ -92,7 +51,7 @@ func (l *Link) receiveSizeProbeReply(raw []byte, now time.Time) bool {
 	}
 	nonce := binary.BigEndian.Uint64(raw[1:9])
 	l.mu.Lock()
-	if l.sizeMode != sizeProbeOn {
+	if !l.options.SizeProbe {
 		l.mu.Unlock()
 		return false
 	}
@@ -125,7 +84,7 @@ func (l *Link) receiveSizeProbeReply(raw []byte, now time.Time) bool {
 // unverified or due for re-verification, and fails the Link once a probe has
 // gone unanswered for a timeout.
 func (l *Link) sizeProbeLocked(now time.Time) bool {
-	if l.sizeMode != sizeProbeOn {
+	if !l.options.SizeProbe {
 		return true
 	}
 	if !l.sizeSent.IsZero() {

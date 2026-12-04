@@ -77,21 +77,20 @@ func (g *Edge) close() {
 
 // linkCaps lists capabilities this side offered (dialer) or accepted from an
 // offer (acceptor, which announces each with a hello message).
+// linkCaps are a Link's capabilities: offered in HELLO, then confirmed in
+// HELLO_ACK.
 type linkCaps struct {
-	streams, streamHello, linkState, linkStateHello bool
-	quicStreams, quicStreamHello                    bool
-	resume, windows                                 bool
-	sizeProbe, sizeProbeHello                       bool
-	accepted                                        bool
-	// peerHeartbeat is the dialer's heartbeat, as its introduction stated.
+	pathExchange, streams, quicStreams, linkState bool
+	sizeProbe, resume, windows                    bool
+	accepted                                      bool
+	// peerHeartbeat is the dialer's heartbeat, as its HELLO stated.
 	peerHeartbeat time.Duration
-	// heartbeat is the dialer's heartbeat as the acceptor understood its
-	// introduction; the dialer never probes more slowly than that.
+	// heartbeat is the heartbeat the dialer stated; it never probes more
+	// slowly than that.
 	heartbeat time.Duration
+	// helloAck is the acceptor's HELLO_ACK, sent again for a repeated HELLO.
+	helloAck []byte
 }
-
-// legacyHeartbeat is the heartbeat of dialers that do not state theirs.
-const legacyHeartbeat = 2 * time.Second
 
 // linkTiming derives a Link's heartbeat and timeout from the Network's
 // failover time: a silent Link fails within its timeout plus one heartbeat,
@@ -101,12 +100,8 @@ const legacyHeartbeat = 2 * time.Second
 // stretches the timeout to its RTT; see Link.timeoutLocked.
 func linkTiming(failover time.Duration, caps linkCaps) (heartbeat, timeout time.Duration) {
 	timeout = failover / 2
-	if caps.accepted {
-		peer := caps.peerHeartbeat
-		if peer <= 0 {
-			peer = legacyHeartbeat
-		}
-		timeout = max(timeout, 3*min(peer, model.MaxFailoverTime*time.Millisecond/3))
+	if caps.accepted && caps.peerHeartbeat > 0 {
+		timeout = max(timeout, 3*min(caps.peerHeartbeat, model.MaxFailoverTime*time.Millisecond/3))
 	}
 	heartbeat = timeout / 3
 	if !caps.accepted && caps.heartbeat > 0 && caps.heartbeat < heartbeat {
@@ -120,7 +115,7 @@ func linkTiming(failover time.Duration, caps linkCaps) (heartbeat, timeout time.
 	return heartbeat, timeout
 }
 
-func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, pathExchange bool, caps linkCaps) {
+func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, caps linkCaps) {
 	g.mu.Lock()
 	if g.ctx.Err() != nil {
 		g.mu.Unlock()
@@ -137,14 +132,14 @@ func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, pa
 	if options.Heartbeat == 0 {
 		options.Heartbeat, options.Timeout = linkTiming(cfg.failover, caps)
 	}
-	options.PathExchange = pathExchange
+	options.PathExchange = caps.pathExchange
 	options.Accepted = caps.accepted
+	options.HelloAck = caps.helloAck
 	if caps.streams {
-		options.Streams, options.StreamHello = g.mux, caps.streamHello
+		options.Streams = g.mux
 	}
 	if caps.quicStreams && channel.SupportsSubstreams() {
 		options.QUICStreams = true
-		options.QUICStreamHello = caps.quicStreamHello
 		options.QUICStreamHandler = g
 		options.Substreams = &link.SubstreamProvider{
 			Open: func(ctx context.Context, urgency int8, incremental bool) (link.Substream, error) {
@@ -157,9 +152,9 @@ func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, pa
 		}
 	}
 	if caps.linkState {
-		options.LinkState, options.LinkStateHello = g, caps.linkStateHello
+		options.LinkState = g
 	}
-	options.SizeProbe, options.SizeProbeHello = caps.sizeProbe, caps.sizeProbeHello
+	options.SizeProbe = caps.sizeProbe
 	options.Resume = caps.resume
 	options.Windows = caps.windows
 	if h := g.manager.linkStateHandler(); h != nil {

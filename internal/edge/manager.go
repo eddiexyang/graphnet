@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -18,7 +16,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/noisev2"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	quic "github.com/eddiexyang/quic-go"
 )
@@ -54,20 +52,16 @@ type Manager struct {
 	extensionSlots     chan struct{}
 	dns                *endpointDNS
 	identity           ed25519.PrivateKey
-	replay             noisev2.ReplayFilter
+	replay             noise.ReplayFilter
 	ctx                context.Context
 	cancel             context.CancelFunc
 	listener           net.Listener
 	tcp                *carrier.TCP
-	punches            map[punchKey]*carrier.PunchMux
+	punches            map[punchKey]*punched
 	punchDials         map[punchKey]*punchDial
 	punchNotify        chan struct{}
 	webListener        *connIngress
 	webServer          *http.Server
-	tls                *tls.Config
-	wssTLS             *tls.Config
-	requireOriginMTLS  bool
-	wsRoots            *x509.CertPool
 	sniffSlots         chan struct{}
 	pending            map[net.Conn]bool
 	udp                *carrier.UDP
@@ -92,15 +86,6 @@ type Manager struct {
 type Options struct {
 	QUIC         carrier.QUICOptions
 	StreamWindow uint64
-	// OriginClientCAs requires incoming WSS connections to authenticate with
-	// a client certificate signed by one of these CAs (CDN mTLS origin pull).
-	OriginClientCAs *x509.CertPool
-	// OriginTLS optionally overrides the server TLS config for incoming WSS
-	// connections (for example, a CA-signed origin certificate verified by a CDN).
-	OriginTLS *tls.Config
-	// WebSocketRoots overrides the CA roots trusted when dialing WSS endpoints
-	// behind a CDN or reverse proxy (nil uses system roots plus peer identity pin).
-	WebSocketRoots *x509.CertPool
 	// PreferredTransport, when set and allowed by an Edge, causes the dialer to
 	// use only this transport while healthy, falling back to other allowed
 	// transports when all preferred candidates fail and switching back on recovery.
@@ -110,10 +95,6 @@ type Options struct {
 func New(parent context.Context, identity ed25519.PrivateKey, host string, port uint16, receive Receive, headers link.Headers, opts Options) (*Manager, error) {
 	if len(identity) != ed25519.PrivateKeySize || receive == nil || headers == nil {
 		return nil, errors.New("edge manager requires identity, packet receiver and headers")
-	}
-	tlsConfig, err := carrier.PeerServerTLS(identity)
-	if err != nil {
-		return nil, err
 	}
 	var quicBudget *quic.StreamReceiveBudget
 	if opts.StreamWindow > 0 && opts.StreamWindow < uint64(muxWindow) {
@@ -130,25 +111,8 @@ func New(parent context.Context, identity ed25519.PrivateKey, host string, port 
 	m.dns = newEndpointDNS()
 	m.tcp = listener
 	m.quic = quicHub
-	m.punches = map[punchKey]*carrier.PunchMux{}
+	m.punches = map[punchKey]*punched{}
 	m.punchDials = map[punchKey]*punchDial{}
-	m.tls = tlsConfig
-	m.wsRoots = opts.WebSocketRoots
-	if opts.OriginTLS != nil {
-		m.wssTLS = opts.OriginTLS.Clone()
-	} else {
-		m.wssTLS = tlsConfig.Clone()
-	}
-	m.wssTLS.MinVersion = tls.VersionTLS13
-	if len(m.wssTLS.CurvePreferences) == 0 {
-		m.wssTLS.CurvePreferences = []tls.CurveID{tls.X25519}
-	}
-	m.wssTLS.NextProtos = []string{"http/1.1"}
-	if opts.OriginClientCAs != nil {
-		m.requireOriginMTLS = true
-		m.wssTLS.ClientAuth = tls.RequireAndVerifyClientCert
-		m.wssTLS.ClientCAs = opts.OriginClientCAs
-	}
 	m.startHTTP()
 	m.wg.Add(3)
 	go m.acceptTCP()
@@ -178,7 +142,7 @@ func (m *Manager) Close() error {
 	edges := m.edges
 	m.edges = map[key]*Edge{}
 	punches := m.punches
-	m.punches = map[punchKey]*carrier.PunchMux{}
+	m.punches = map[punchKey]*punched{}
 	pending := make([]net.Conn, 0, len(m.pending))
 	for conn := range m.pending {
 		pending = append(pending, conn)
@@ -191,8 +155,8 @@ func (m *Manager) Close() error {
 		conn.Close()
 	}
 	m.udp.Close()
-	for _, session := range punches {
-		session.Close()
+	for _, entry := range punches {
+		entry.stream.Close()
 	}
 	for _, g := range edges {
 		g.close()
@@ -258,26 +222,24 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 	m.edges = next
 	admittedPeers := map[[32]byte]bool{}
 	for _, g := range next {
-		if peerX, err := noisev2.Ed25519PublicToX25519(g.policy.Load().peer.PublicKey); err == nil {
+		if peerX, err := noise.Ed25519PublicToX25519(g.policy.Load().peer.PublicKey); err == nil {
 			admittedPeers[peerX] = true
 		}
 	}
 	m.replay.Prune(admittedPeers)
-	stalePunches := []*carrier.PunchMux{}
-	for k, session := range m.punches {
-		if !m.allowsTCPPunchLocked(session.Identity()) {
+	stalePunches := []*punched{}
+	for k, entry := range m.punches {
+		if !m.allowsTCPPunchLocked(entry.identity) {
 			delete(m.punches, k)
-			stalePunches = append(stalePunches, session)
-		} else {
-			session.EnsureStreamCapacity(m.punchStreamCapacityLocked(session.Identity()))
+			stalePunches = append(stalePunches, entry)
 		}
 	}
 	m.mu.Unlock()
 	for _, l := range retiredLinks {
 		l.Close()
 	}
-	for _, session := range stalePunches {
-		session.Close()
+	for _, entry := range stalePunches {
+		entry.stream.Close()
 	}
 	for _, g := range retired {
 		g.close()
@@ -342,8 +304,4 @@ func (m *Manager) Report() []model.LinkStatus {
 // Counters reports data-plane event totals for the Agent's report.
 func (m *Manager) Counters() map[string]uint64 {
 	return map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
-}
-
-func (m *Manager) noiseConfig(cfg *policy, kind model.Transport) noisev2.Config {
-	return noisev2.Config{Network: cfg.network.Wire(), Edge: cfg.peer.Edge.ID.Wire(), Local: cfg.self.Wire(), Peer: cfg.peer.Node.ID.Wire(), Carrier: noisev2.Carrier(kind), KEX: noisev2.KEX(cfg.keyExchange.Effective()), Suite: noisev2.Suite(cfg.cipher), Identity: m.identity, PeerIdentity: cfg.peer.PublicKey}
 }

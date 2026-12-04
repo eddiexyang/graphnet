@@ -64,9 +64,6 @@ type Config struct {
 	// StreamReceiveWindow caps the mux stream receive window when a Link does not
 	// expose a kernel socket receive buffer (such as QUIC). Zero defaults to 32 MiB.
 	StreamReceiveWindow uint64
-	// WebSocketRoots overrides the CA roots trusted when dialing WSS peer endpoints
-	// (nil trusts system roots for public CDNs plus direct peer identity pins).
-	WebSocketRoots *x509.CertPool
 	// PreferredTransport selects a preferred peer data-plane transport (for
 	// example "quic" or "tcp") when allowed by the Edge, falling back to other
 	// allowed transports automatically if unreachable.
@@ -196,7 +193,6 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 		QUICStreamReceiveWindow:     cfg.QUICStreamReceiveWindow,
 		QUICConnectionReceiveWindow: cfg.QUICConnectionReceiveWindow,
 		StreamReceiveWindow:         cfg.StreamReceiveWindow,
-		WebSocketRoots:              cfg.WebSocketRoots,
 		PreferredTransport:          prefTransport,
 		Logger:                      cfg.Logger,
 		Endpoints: func(endpoints []model.Endpoint) error {

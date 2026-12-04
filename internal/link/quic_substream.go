@@ -9,215 +9,125 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
-	"github.com/eddiexyang/graphnet/internal/noisev2"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
-// NoiseSubstream carries length-framed, AEAD-authenticated records on one ordered
-// QUIC stream derived from an authenticated NoiseChannel's Noise session. It holds
-// zero persistent read/write buffers while idle or backpressured, borrowing
-// pooled packetbuf storage only for the active record in flight.
-type NoiseSubstream struct {
+// recordHeader is a QUIC substream record's [kind][length 2].
+const recordHeader = 3
+
+// RecordStream carries records [kind][length 2][body] on one QUIC stream of
+// the Link's connection, which QUIC itself protects. It holds no buffer while
+// idle, borrowing pooled storage only for the record in flight.
+type RecordStream struct {
 	raw        *carrier.QUICSubstream
-	cipher     *noisev2.SubstreamCipher
 	sendMu     sync.Mutex
 	readMu     sync.Mutex
-	hdr        [4]byte
-	hdrRead    uint8
+	hdr        [recordHeader]byte
+	hdrRead    int
 	pending    *packetbuf.Buffer
 	pendingOff int
 }
 
-func newSubstream(raw *carrier.QUICSubstream, session *noisev2.Session) (*NoiseSubstream, error) {
-	cipher, err := session.NewSubstreamCipher(raw.StreamID())
-	if err != nil {
-		raw.Close()
-		return nil, err
-	}
-	return &NoiseSubstream{
-		raw:    raw,
-		cipher: cipher,
-	}, nil
-}
+func (s *RecordStream) StreamID() uint64 { return s.raw.StreamID() }
 
-func (s *NoiseSubstream) StreamID() uint64 { return s.raw.StreamID() }
-
-func (s *NoiseSubstream) SetPriority(urgency int8, incremental bool) {
+func (s *RecordStream) SetPriority(urgency int8, incremental bool) {
 	s.raw.SetPriority(urgency, incremental)
 }
 
-func (s *NoiseSubstream) SetReadDeadline(t time.Time) error  { return s.raw.SetReadDeadline(t) }
-func (s *NoiseSubstream) SetWriteDeadline(t time.Time) error { return s.raw.SetWriteDeadline(t) }
-func (s *NoiseSubstream) CloseWrite() error                  { return s.raw.CloseWrite() }
+func (s *RecordStream) SetReadDeadline(t time.Time) error  { return s.raw.SetReadDeadline(t) }
+func (s *RecordStream) SetWriteDeadline(t time.Time) error { return s.raw.SetWriteDeadline(t) }
+func (s *RecordStream) CloseWrite() error                  { return s.raw.CloseWrite() }
 
-func (s *NoiseSubstream) Cancel(code uint64) {
+func (s *RecordStream) Cancel(code uint64) {
 	s.raw.Cancel(code)
-	if s.readMu.TryLock() {
-		if s.pending != nil {
-			s.pending.Release()
-			s.pending = nil
-			s.pendingOff = 0
-		}
-		s.hdrRead = 0
-		s.readMu.Unlock()
-	}
+	s.dropPending()
 }
 
-func (s *NoiseSubstream) Close() error {
+func (s *RecordStream) Close() error {
 	err := s.raw.Close()
-	if s.readMu.TryLock() {
-		if s.pending != nil {
-			s.pending.Release()
-			s.pending = nil
-			s.pendingOff = 0
-		}
-		s.hdrRead = 0
-		s.readMu.Unlock()
-	}
+	s.dropPending()
 	return err
 }
 
-var substreamBatchPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, (64<<10)+8*(4+1+noisev2.SubstreamTagSize))
-		return &b
-	},
+func (s *RecordStream) dropPending() {
+	if s.readMu.TryLock() {
+		if s.pending != nil {
+			s.pending.Release()
+			s.pending = nil
+			s.pendingOff = 0
+		}
+		s.hdrRead = 0
+		s.readMu.Unlock()
+	}
 }
 
-// SendRecordChunks encrypts and writes a sequence of records in a single
-// underlying stream Write call using pooled storage, reporting whether any byte
-// was written before an error occurred.
-func (s *NoiseSubstream) SendRecordChunks(kind byte, bodies [][]byte) (bool, error) {
-	if len(bodies) == 0 {
-		return false, nil
+func appendRecord(dst []byte, kind byte, body []byte) []byte {
+	dst = binary.BigEndian.AppendUint16(append(dst, kind), uint16(len(body)))
+	return append(dst, body...)
+}
+
+func validRecord(body []byte) error {
+	if len(body) > wire.MaxPlaintext {
+		return errors.New("substream record too large")
 	}
-	if len(bodies) == 1 {
-		return s.SendRecord(kind, bodies[0])
-	}
+	return nil
+}
+
+// SendRecordChunks writes one record per body in a single write, reporting
+// whether any byte was written before an error.
+func (s *RecordStream) SendRecordChunks(kind byte, bodies [][]byte) (bool, error) {
 	total := 0
 	for _, body := range bodies {
-		total += 4 + 1 + len(body) + noisev2.SubstreamTagSize
-	}
-	var raw []byte
-	var pooled *[]byte
-	if bp := substreamBatchPool.Get().(*[]byte); len(*bp) >= total {
-		pooled = bp
-		raw = (*bp)[:total]
-	} else {
-		substreamBatchPool.Put(bp)
-		raw = make([]byte, total)
-	}
-	if pooled != nil {
-		defer substreamBatchPool.Put(pooled)
-	}
-
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	used := 0
-	var sealed uint64
-	for _, body := range bodies {
-		recLen := 4 + 1 + len(body) + noisev2.SubstreamTagSize
-		if _, err := s.cipher.SealRecordInPlace(raw[used:used:used+recLen], kind, body); err != nil {
-			s.cipher.UndoSealN(sealed)
+		if err := validRecord(body); err != nil {
 			return false, err
 		}
-		used += recLen
-		sealed++
+		total += recordHeader + len(body)
 	}
-	n, err := s.raw.Write(raw[:used])
-	if err != nil && n == 0 {
-		s.cipher.UndoSealN(sealed)
-		return false, err
-	}
-	return n > 0, err
-}
-
-// SendRecord encrypts and writes one record using pooled storage, reporting
-// whether any byte was written to the underlying stream before an error occurred.
-func (s *NoiseSubstream) SendRecord(kind byte, body []byte) (bool, error) {
-	total := 4 + 1 + len(body) + noisev2.SubstreamTagSize
 	buf := packetbuf.Get(total)
 	defer buf.Release()
-
+	out := buf.Data[:0]
+	for _, body := range bodies {
+		out = appendRecord(out, kind, body)
+	}
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	out, err := s.cipher.SealRecordInPlace(buf.Data[:0], kind, body)
-	if err != nil {
-		return false, err
-	}
 	n, err := s.raw.Write(out)
-	if err != nil && n == 0 {
-		s.cipher.UndoSeal()
-		return false, err
-	}
 	return n > 0, err
 }
 
-// SendRecordBatch encrypts and writes a batch of records on a packet substream,
-// packing records into pooled 16 KiB buffers without retaining per-stream slices.
-func (s *NoiseSubstream) SendRecordBatch(kind byte, bodies [][]byte) error {
-	if len(bodies) == 0 {
-		return nil
-	}
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-
-	const batchCap = 16384
-	buf := packetbuf.Get(batchCap)
-	defer buf.Release()
-
-	used := 0
-	flush := func() error {
-		if used == 0 {
-			return nil
-		}
-		_, err := s.raw.Write(buf.Data[:used])
-		used = 0
-		return err
-	}
-
-	for _, body := range bodies {
-		recLen := 4 + 1 + len(body) + noisev2.SubstreamTagSize
-		if recLen > batchCap {
-			if err := flush(); err != nil {
-				return err
-			}
-			single := packetbuf.Get(recLen)
-			out, err := s.cipher.SealRecordInPlace(single.Data[:0], kind, body)
-			if err != nil {
-				single.Release()
-				return err
-			}
-			_, err = s.raw.Write(out)
-			single.Release()
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		if used+recLen > batchCap {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-		_, err := s.cipher.SealRecordInPlace(buf.Data[used:used:used+recLen], kind, body)
-		if err != nil {
-			return err
-		}
-		used += recLen
-	}
-	return flush()
+// SendRecord writes one record, reporting whether any byte was written
+// before an error.
+func (s *RecordStream) SendRecord(kind byte, body []byte) (bool, error) {
+	return s.SendRecordChunks(kind, [][]byte{body})
 }
 
-func (s *NoiseSubstream) ReceiveOwnedRecord() (byte, []byte, *packetbuf.Buffer, error) {
+// SendRecordBatch writes records in writes of up to 16 KiB.
+func (s *RecordStream) SendRecordBatch(kind byte, bodies [][]byte) error {
+	const batchCap = 16 << 10
+	for len(bodies) > 0 {
+		n, size := 0, 0
+		for n < len(bodies) && (n == 0 || size+recordHeader+len(bodies[n]) <= batchCap) {
+			size += recordHeader + len(bodies[n])
+			n++
+		}
+		if _, err := s.SendRecordChunks(kind, bodies[:n]); err != nil {
+			return err
+		}
+		bodies = bodies[n:]
+	}
+	return nil
+}
+
+// ReceiveOwnedRecord reads the next record. A read deadline leaves a
+// partly read record to be finished by the next call.
+func (s *RecordStream) ReceiveOwnedRecord() (byte, []byte, *packetbuf.Buffer, error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
-
-	for s.hdrRead < 4 {
+	for s.hdrRead < recordHeader {
 		n, err := s.raw.Read(s.hdr[s.hdrRead:])
-		s.hdrRead += uint8(n)
-		if s.hdrRead == 4 {
+		s.hdrRead += n
+		if s.hdrRead == recordHeader {
 			break
 		}
 		if err != nil {
@@ -227,17 +137,16 @@ func (s *NoiseSubstream) ReceiveOwnedRecord() (byte, []byte, *packetbuf.Buffer, 
 			return 0, nil, nil, err
 		}
 	}
-
 	if s.pending == nil {
-		size := int(binary.BigEndian.Uint32(s.hdr[:]))
-		if size < 1+noisev2.SubstreamTagSize || size > wire.MaxPlaintext+noisev2.SubstreamTagSize {
+		size := int(binary.BigEndian.Uint16(s.hdr[1:]))
+		if size > wire.MaxPlaintext {
 			s.hdrRead = 0
-			return 0, nil, nil, errors.New("invalid substream frame size")
+			return 0, nil, nil, errors.New("invalid substream record size")
 		}
-		s.pending = packetbuf.Get(size)
-		s.pendingOff = 0
+		s.pending = packetbuf.Get(1 + size)
+		s.pending.Data[0] = s.hdr[0]
+		s.pendingOff = 1
 	}
-
 	for s.pendingOff < len(s.pending.Data) {
 		n, err := s.raw.Read(s.pending.Data[s.pendingOff:])
 		s.pendingOff += n
@@ -245,69 +154,52 @@ func (s *NoiseSubstream) ReceiveOwnedRecord() (byte, []byte, *packetbuf.Buffer, 
 			break
 		}
 		if err != nil {
-			if errors.Is(err, os.ErrDeadlineExceeded) {
-				if s.pendingOff == 0 {
-					s.pending.Release()
-					s.pending = nil
-				}
-				return 0, nil, nil, err
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				s.pending.Release()
+				s.pending = nil
+				s.pendingOff = 0
+				s.hdrRead = 0
 			}
-			s.pending.Release()
-			s.pending = nil
-			s.pendingOff = 0
-			s.hdrRead = 0
 			return 0, nil, nil, err
 		}
 	}
-
 	buf := s.pending
-	s.pending = nil
-	s.pendingOff = 0
-	s.hdrRead = 0
-
-	kind, body, err := s.cipher.OpenInPlace(buf.Data)
-	if err != nil {
-		buf.Release()
-		return 0, nil, nil, err
-	}
-	buf.Data = buf.Data[:1+len(body)]
-	return kind, body, buf, nil
+	s.pending, s.pendingOff, s.hdrRead = nil, 0, 0
+	return buf.Data[0], buf.Data[1:], buf, nil
 }
 
-// SubstreamErrorCode extracts the peer's QUIC stream reset/stop error code.
+// SubstreamErrorCode extracts the peer's QUIC stream reset or stop code.
 func SubstreamErrorCode(err error) (uint64, bool) {
 	return carrier.StreamErrorCode(err)
 }
 
-// SupportsSubstreams reports whether the underlying transport supports native
-// multiplexed substreams.
+// SupportsSubstreams reports a QUIC Link, whose connection carries other
+// streams beside stream 0.
 func (c *NoiseChannel) SupportsSubstreams() bool {
-	_, ok := c.conn.(*carrier.QUIC)
+	_, ok := c.conn.(*carrier.QUICLink)
 	return ok
 }
 
-// OpenSubstream opens an authenticated, independently encrypted substream.
-func (c *NoiseChannel) OpenSubstream(ctx context.Context, urgency int8, incremental bool) (*NoiseSubstream, error) {
-	q, ok := c.conn.(*carrier.QUIC)
+func (c *NoiseChannel) OpenSubstream(ctx context.Context, urgency int8, incremental bool) (*RecordStream, error) {
+	q, ok := c.conn.(*carrier.QUICLink)
 	if !ok {
-		return nil, errors.New("transport does not support substreams")
+		return nil, errors.New("carrier does not support substreams")
 	}
 	raw, err := q.OpenSubstream(ctx, urgency, incremental)
 	if err != nil {
 		return nil, err
 	}
-	return newSubstream(raw, c.session)
+	return &RecordStream{raw: raw}, nil
 }
 
-// AcceptSubstream accepts a peer-opened authenticated substream.
-func (c *NoiseChannel) AcceptSubstream(ctx context.Context) (*NoiseSubstream, error) {
-	q, ok := c.conn.(*carrier.QUIC)
+func (c *NoiseChannel) AcceptSubstream(ctx context.Context) (*RecordStream, error) {
+	q, ok := c.conn.(*carrier.QUICLink)
 	if !ok {
-		return nil, errors.New("transport does not support substreams")
+		return nil, errors.New("carrier does not support substreams")
 	}
 	raw, err := q.AcceptSubstream(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return newSubstream(raw, c.session)
+	return &RecordStream{raw: raw}, nil
 }

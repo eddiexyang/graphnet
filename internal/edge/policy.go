@@ -2,7 +2,6 @@ package edge
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"slices"
 	"time"
 
@@ -13,9 +12,9 @@ import (
 // Candidate IDs describe a stable preference. Bind the introduction separately
 // to the exact current endpoint URL/source so an old completed handshake cannot
 // claim the replacement endpoint merely by reusing its unchanged ID.
-func endpointFingerprint(endpoint model.Endpoint) string {
+func endpointFingerprint(endpoint model.Endpoint) [16]byte {
 	sum := sha256.Sum256([]byte(string(endpoint.Source) + "\x00" + string(endpoint.Transport) + "\x00" + endpoint.URL))
-	return hex.EncodeToString(sum[:16])
+	return [16]byte(sum[:16])
 }
 
 // A healthy observed path can outlive its discovery lease, but never the

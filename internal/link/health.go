@@ -192,7 +192,7 @@ func (l *Link) deadlineLocked() time.Time {
 		}
 		earliest(l.movedLocked(heard).Add(timeout))
 	}
-	if l.sizeMode == sizeProbeOn && !l.sizeSent.IsZero() {
+	if l.options.SizeProbe && !l.sizeSent.IsZero() {
 		earliest(l.movedLocked(l.sizeSent).Add(timeout))
 	}
 	return deadline
@@ -360,7 +360,7 @@ func (l *Link) heartbeat(now time.Time) bool {
 	if l.held {
 		// Keep probing without deadlines; an unanswered size probe is
 		// resent rather than failing the Link again.
-		if l.sizeMode == sizeProbeOn && !l.sizeSent.IsZero() && now.Sub(l.movedLocked(l.sizeSent)) >= timeout {
+		if l.options.SizeProbe && !l.sizeSent.IsZero() && now.Sub(l.movedLocked(l.sizeSent)) >= timeout {
 			l.sizeFailed = true
 			l.sizeSent = time.Time{}
 		}

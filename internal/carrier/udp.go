@@ -2,8 +2,8 @@ package carrier
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -17,84 +17,61 @@ import (
 )
 
 const (
-	// udpTokenSize trails each GraphNet datagram: the sender's random token,
-	// which with its address names one message connection.
-	udpTokenSize = 4
 	// udpReceiveBuffer absorbs receive bursts while readers hand batches on.
 	udpReceiveBuffer = 7 << 20
 	maxPendingUDP    = 512
 	udpQueueSize     = 256
+	// maxRoaming bounds the new source addresses a Datagram remembers until
+	// its Link confirms one.
+	maxRoaming = 8
 )
 
-type udpKey struct {
+// initKey names a peer's message 1 by its source and ephemeral key, so a
+// retransmitted Init reaches the Datagram the first one created.
+type initKey struct {
 	remote netip.AddrPort
-	token  [udpTokenSize]byte
+	e      [32]byte
 }
 
-// UDP multiplexes independent message connections over one data socket per address
-// family. The same socket is used for STUN and hole punching; a NAT mapping must
-// never be discovered on a different socket than the one carrying peer traffic.
+// UDP carries Links over one data socket per address family, as frames that
+// name their receiver by index. The same socket is used for STUN, QUIC and
+// hole punching; a NAT mapping must never be discovered on a different socket
+// than the one carrying peer traffic.
 type UDP struct {
 	sockets      []*net.UDPConn
 	batchSockets map[*net.UDPConn]*udpBatchSocket
 	mu           sync.Mutex
 	writeMu      sync.Mutex
-	peers        map[udpKey]*Datagram
+	peers        map[uint32]*Datagram
+	inits        map[initKey]*Datagram
 	quic         *QUICHub
-	pending      int // Only peers that have not passed the configured Noise handshake.
+	pending      int // Datagrams whose Link has not completed its handshake.
 	accept       chan *Datagram
 	done         chan struct{}
 	closeOnce    sync.Once
 	wg           sync.WaitGroup
 	stunMu       sync.Mutex
 	stunPending  map[[12]byte]*stunTransaction
-	hpEnabled    bool
-	recvHP       [32]byte
 }
 
+// Datagram is one Link's frames on the UDP socket, received under its own
+// index.
 type Datagram struct {
 	replyControl  []byte
 	batchSend     *udpBatchSend
 	hub           *UDP
-	key           udpKey
+	index         uint32
+	remote        netip.AddrPort // guarded by hub.mu
+	roaming       map[uint32]netip.AddrPort
+	init          *initKey
 	incoming      *packetbuf.Queue
 	done          chan struct{}
 	closeOnce     sync.Once
 	lastSeen      atomic.Int64
 	authenticated atomic.Bool
-	sendMu        sync.Mutex
-	sendHPSet     bool
-	sendHP        [32]byte
 }
 
-// EnableHeaderProtection masks and unmasks UDP tokens, kinds and counters with
-// ChaCha20 keyed from each receiver's public key.
-func (h *UDP) EnableHeaderProtection(localPub ed25519.PublicKey) {
-	h.mu.Lock()
-	h.recvHP = HeaderProtectionKey(localPub)
-	h.hpEnabled = true
-	h.mu.Unlock()
-}
-
-// SetPeerPublicKey configures the peer's header-protection key for outgoing UDP datagrams.
-func (d *Datagram) SetPeerPublicKey(peerPub ed25519.PublicKey) {
-	if len(peerPub) != ed25519.PublicKeySize {
-		return
-	}
-	hp := HeaderProtectionKey(peerPub)
-	d.sendMu.Lock()
-	d.sendHP = hp
-	d.sendHPSet = true
-	d.sendMu.Unlock()
-}
-
-func (d *Datagram) peerHP() ([32]byte, bool) {
-	d.sendMu.Lock()
-	defer d.sendMu.Unlock()
-	return d.sendHP, d.sendHPSet
-}
-
-// ListenUDP shares each address family's data socket between native UDP,
+// ListenUDP shares each address family's data socket between Links, QUIC
 // and STUN. The sockets use the hooks of ctx.
 func ListenUDP(ctx context.Context, address string) (*UDP, error) {
 	sockets, err := listenUDPSockets(ctx, address)
@@ -107,18 +84,17 @@ func ListenUDP(ctx context.Context, address string) (*UDP, error) {
 func newUDP(sockets []*net.UDPConn) (*UDP, error) {
 	for _, socket := range sockets {
 		// macOS defaults may be smaller than one permitted GraphNet message.
-		var err error
 		if runtime.GOOS == "darwin" {
 			setUDPSocketBuffers(socket)
 		}
-		if err = enableUDPPacketInfo(socket); err != nil {
+		if err := enableUDPPacketInfo(socket); err != nil {
 			for _, owned := range sockets {
 				owned.Close()
 			}
 			return nil, err
 		}
 	}
-	hub := &UDP{sockets: sockets, peers: map[udpKey]*Datagram{}, accept: make(chan *Datagram, 64), done: make(chan struct{})}
+	hub := &UDP{sockets: sockets, peers: map[uint32]*Datagram{}, inits: map[initKey]*Datagram{}, accept: make(chan *Datagram, 64), done: make(chan struct{})}
 	hub.batchSockets = make(map[*net.UDPConn]*udpBatchSocket, len(sockets))
 	for _, socket := range sockets {
 		hub.batchSockets[socket] = newUDPBatchSocket(socket)
@@ -168,24 +144,32 @@ func (h *UDP) stop() {
 			peer.closeOnce.Do(func() { close(peer.done); peer.incoming.Close() })
 		}
 		clear(h.peers)
+		clear(h.inits)
 		h.pending = 0
 	})
 }
-func (h *UDP) newPeer(key udpKey, reply []byte) *Datagram {
-	peer := &Datagram{replyControl: reply, hub: h, key: key, incoming: packetbuf.NewQueue(udpQueueSize), done: make(chan struct{})}
+
+// newPeerLocked registers a Datagram under a fresh random index.
+func (h *UDP) newPeerLocked(remote netip.AddrPort, reply []byte) *Datagram {
+	var index uint32
+	for index == 0 || h.peers[index] != nil {
+		var raw [4]byte
+		rand.Read(raw[:])
+		index = binary.BigEndian.Uint32(raw[:])
+	}
+	peer := &Datagram{replyControl: reply, hub: h, index: index, remote: remote, incoming: packetbuf.NewQueue(udpQueueSize), done: make(chan struct{})}
 	peer.lastSeen.Store(time.Now().UnixNano())
-	h.peers[key] = peer
+	h.peers[index] = peer
 	h.pending++
 	return peer
 }
+
+// Dial starts a Link toward remote; its frames are received under the
+// returned Datagram's index.
 func (h *UDP) Dial(remote netip.AddrPort) (*Datagram, error) {
 	remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
 	if !remote.IsValid() || remote.Port() == 0 || remote.Addr().IsUnspecified() || remote.Addr().IsMulticast() {
 		return nil, errors.New("invalid UDP peer address")
-	}
-	key := udpKey{remote: remote}
-	for key.token == [udpTokenSize]byte{} {
-		rand.Read(key.token[:])
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -197,8 +181,11 @@ func (h *UDP) Dial(remote netip.AddrPort) (*Datagram, error) {
 	if h.pending >= maxPendingUDP {
 		return nil, errors.New("UDP pending peer limit reached")
 	}
-	return h.newPeer(key, nil), nil
+	return h.newPeerLocked(remote, nil), nil
 }
+
+// Accept returns the Datagram of the next peer's Init, which is its first
+// frame.
 func (h *UDP) Accept(ctx context.Context) (*Datagram, error) {
 	for {
 		select {
@@ -248,9 +235,10 @@ func (h *UDP) readLoop(socket *net.UDPConn) {
 	}
 }
 
-// receivePackets publishes each consecutive run for a peer together, preserving
-// socket/GRO batches through the decryption queue. The lock also serializes
-// acceptance and close, so no storage can arrive after the last close drain.
+// receivePackets routes each frame to its Datagram and publishes each
+// consecutive run for one Datagram together, preserving socket and GRO batches
+// through the decryption queue. The lock also serializes acceptance and close,
+// so no storage can arrive after the last close drain.
 func (h *UDP) receivePackets(socket *net.UDPConn, packets []udpPacket) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -272,69 +260,111 @@ func (h *UDP) receivePackets(socket *net.UDPConn, packets []udpPacket) {
 	}
 	defer flush()
 	for _, p := range packets {
-		raw, remote := p.raw, p.remote
-		n := len(raw)
-		if n <= udpTokenSize || n > wire.MaxMessage+udpTokenSize {
+		raw := p.raw
+		if len(raw) == 0 || len(raw) > wire.MaxMessage {
 			continue
 		}
-		remoteAddr := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+		remote := netip.AddrPortFrom(p.remote.Addr().Unmap(), p.remote.Port())
 		if h.quic != nil {
-			if n == quicKnockSize && h.quic.knock(raw, remoteAddr, now) {
+			if len(raw) == quicKnockSize && h.quic.knock(raw, remote, now) {
 				continue
 			}
-			if h.quic.admit(raw, remoteAddr, now) {
-				h.quic.sockets[socket].pass(raw, remote)
+			if h.quic.admit(raw, remote, now) {
+				h.quic.sockets[socket].pass(raw, p.remote)
 				continue
 			}
 		}
-		var unmaskedHdr [udpMaskHeaderLen]byte
-		var token [udpTokenSize]byte
-		if h.hpEnabled {
-			var ok bool
-			unmaskedHdr, token, ok = unmaskUDPDatagram(h.recvHP, raw)
-			if !ok || unmaskedHdr[0] < wire.CarrierMinKind {
+		var peer *Datagram
+		switch raw[0] {
+		case wire.UDPInit:
+			if peer = h.initPeerLocked(raw, remote, p); peer == nil {
 				continue
 			}
-		} else {
-			if raw[0] < wire.CarrierMinKind {
+		case wire.UDPResp, wire.UDPData:
+			index, ok := wire.UDPReceiver(raw)
+			if peer = h.peers[index]; !ok || peer == nil {
 				continue
 			}
-			token = [udpTokenSize]byte(raw[n-udpTokenSize:])
-		}
-		if token == [udpTokenSize]byte{} {
+			if remote != peer.remote {
+				if raw[0] != wire.UDPData {
+					continue
+				}
+				peer.roamLocked(wire.UDPCounterLow(raw), remote)
+			}
+		default:
 			continue
-		}
-		key := udpKey{remote: remoteAddr, token: token}
-		peer := h.peers[key]
-		if peer == nil {
-			if h.hpEnabled && unmaskedHdr[0] != wire.CarrierHello {
-				continue
-			}
-			if h.pending >= maxPendingUDP {
-				continue
-			}
-			peer = h.newPeer(key, udpReplyControl(p.control, remote))
-			select {
-			case h.accept <- peer:
-			default:
-				delete(h.peers, key)
-				h.pending--
-				peer.closeOnce.Do(func() { close(peer.done); peer.incoming.Close() })
-				continue
-			}
 		}
 		if peer != previous || count == len(pending) {
 			flush()
 			previous = peer
 		}
-		payload := packetbuf.Get(n - udpTokenSize)
-		copy(payload.Data, raw[:n-udpTokenSize])
-		if h.hpEnabled {
-			copy(payload.Data[:udpMaskHeaderLen], unmaskedHdr[:])
-		}
-		pending[count] = payload
+		frame := packetbuf.Get(len(raw))
+		copy(frame.Data, raw)
+		pending[count] = frame
 		count++
 	}
+}
+
+// initPeerLocked returns the Datagram for an Init: the one an earlier copy
+// created, or a new one handed to Accept.
+func (h *UDP) initPeerLocked(raw []byte, remote netip.AddrPort, p udpPacket) *Datagram {
+	if len(raw) < 2+32 {
+		return nil
+	}
+	key := initKey{remote: remote, e: [32]byte(raw[2:34])}
+	if peer := h.inits[key]; peer != nil {
+		return peer
+	}
+	if h.pending >= maxPendingUDP {
+		return nil
+	}
+	peer := h.newPeerLocked(remote, udpReplyControl(p.control, p.remote))
+	peer.init = &key
+	h.inits[key] = peer
+	select {
+	case h.accept <- peer:
+		return peer
+	default:
+		peer.closeLocked()
+		return nil
+	}
+}
+
+// roamLocked remembers that the Data frame with counterLow came from remote.
+func (d *Datagram) roamLocked(counterLow uint32, remote netip.AddrPort) {
+	if d.roaming == nil {
+		d.roaming = map[uint32]netip.AddrPort{}
+	}
+	if len(d.roaming) >= maxRoaming {
+		clear(d.roaming)
+	}
+	d.roaming[counterLow] = remote
+}
+
+// Roamed tells the Datagram that the Data frame with counterLow
+// authenticated with the highest counter yet: replies go to its source from
+// now on.
+func (d *Datagram) Roamed(counterLow uint32) {
+	d.hub.mu.Lock()
+	defer d.hub.mu.Unlock()
+	remote, ok := d.roaming[counterLow]
+	if !ok {
+		return
+	}
+	clear(d.roaming)
+	d.remote, d.replyControl = remote, nil
+	if d.batchSend != nil {
+		d.batchSend.remote = net.UDPAddrFromAddrPort(remote)
+	}
+}
+
+// Index is the index the peer addresses this Datagram's frames to.
+func (d *Datagram) Index() uint32 { return d.index }
+
+func (d *Datagram) remoteAddr() netip.AddrPort {
+	d.hub.mu.Lock()
+	defer d.hub.mu.Unlock()
+	return d.remote
 }
 
 func (h *UDP) expireLoop() {
@@ -364,16 +394,20 @@ func (h *UDP) expireLoop() {
 		}
 	}
 }
-func (d *Datagram) LocalAddr() net.Addr  { return d.hub.socketFor(d.key.remote.Addr()).LocalAddr() }
-func (d *Datagram) RemoteAddr() net.Addr { return net.UDPAddrFromAddrPort(d.key.remote) }
+func (d *Datagram) LocalAddr() net.Addr  { return d.hub.socketFor(d.remoteAddr().Addr()).LocalAddr() }
+func (d *Datagram) RemoteAddr() net.Addr { return net.UDPAddrFromAddrPort(d.remoteAddr()) }
 
 // Authenticated is called only after validating a peer handshake. Validated
 // application packets call Alive; unauthenticated traffic cannot extend lifetime.
 // Established configured Links must not exhaust pending handshake admission.
 func (d *Datagram) Authenticated() {
 	d.hub.mu.Lock()
-	if d.hub.peers[d.key] == d && !d.authenticated.Swap(true) {
+	if d.hub.peers[d.index] == d && !d.authenticated.Swap(true) {
 		d.hub.pending--
+		if d.init != nil {
+			delete(d.hub.inits, *d.init)
+			d.init = nil
+		}
 	}
 	d.hub.mu.Unlock()
 	d.Alive()
@@ -382,38 +416,40 @@ func (d *Datagram) Alive() { d.lastSeen.Store(time.Now().UnixNano()) }
 func (d *Datagram) Close() error {
 	d.hub.mu.Lock()
 	defer d.hub.mu.Unlock()
+	d.closeLocked()
+	return nil
+}
+
+func (d *Datagram) closeLocked() {
 	d.closeOnce.Do(func() {
 		close(d.done)
 		d.incoming.Close()
-		if d.hub.peers[d.key] == d {
-			delete(d.hub.peers, d.key)
+		if d.hub.peers[d.index] == d {
+			delete(d.hub.peers, d.index)
 			if !d.authenticated.Load() {
 				d.hub.pending--
 			}
 		}
+		if d.init != nil && d.hub.inits[*d.init] == d {
+			delete(d.hub.inits, *d.init)
+		}
 	})
-	return nil
 }
-func (d *Datagram) Send(ctx context.Context, payload []byte) error {
-	if len(payload) == 0 || len(payload) > wire.MaxMessage || payload[0] < wire.CarrierMinKind {
-		return errors.New("invalid UDP message size")
+
+// Send writes one whole frame.
+func (d *Datagram) Send(ctx context.Context, frame []byte) error {
+	if len(frame) == 0 || len(frame) > wire.MaxMessage {
+		return errors.New("invalid UDP frame size")
 	}
 	select {
 	case <-d.done:
 		return net.ErrClosed
 	default:
 	}
-	raw := make([]byte, 0, len(payload)+udpTokenSize)
-	raw = append(append(raw, payload...), d.key.token[:]...)
-	if hpKey, ok := d.peerHP(); ok {
-		hdr, tok, masked := maskUDPParts(hpKey, payload, nil, d.key.token)
-		if !masked {
-			return errors.New("UDP message too short for header protection")
-		}
-		copy(raw[:udpMaskHeaderLen], hdr[:])
-		copy(raw[len(payload):], tok[:])
-	}
-	return d.hub.writeDatagramControl(ctx, raw, d.key.remote, d.replyControl)
+	d.hub.mu.Lock()
+	remote, control := d.remote, d.replyControl
+	d.hub.mu.Unlock()
+	return d.hub.writeDatagramControl(ctx, frame, remote, control)
 }
 
 func (h *UDP) writeDatagram(ctx context.Context, raw []byte, remote netip.AddrPort) error {

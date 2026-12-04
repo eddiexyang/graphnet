@@ -97,12 +97,12 @@ func (m *Manager) allowedTCPPunchPeers() []ed25519.PublicKey {
 	return peers
 }
 
-// Budget one peer's multiplexed streams from locally authorized configuration,
-// never from remote stream requests or observed live stream counts. Endpoint
-// aliases and IPv6 egress scopes can produce distinct candidates on one socket.
-// Four slots per potential candidate cover current/replacement sessions plus
-// retiring generations; the fixed headroom covers bounded concurrent admission.
-func (m *Manager) punchStreamCapacityLocked(identity ed25519.PublicKey) int {
+// Budget one peer's Links on a punched connection from locally authorized
+// configuration, never from what the peer opens. Endpoint aliases and IPv6
+// egress scopes can produce distinct candidates on one socket. Four slots per
+// potential candidate cover current and replacement Links plus retiring ones;
+// the fixed headroom covers bounded concurrent admission.
+func (m *Manager) punchLinkCapacityLocked(identity ed25519.PublicKey) int {
 	return m.punchCapacityLocked(identity, false)
 }
 
@@ -153,33 +153,42 @@ func punchAddress(addr net.Addr) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(value.Addr().Unmap(), value.Port()), nil
 }
 
-func (m *Manager) installPunch(session *carrier.PunchMux) bool {
-	address, err := punchAddress(session.RemoteAddr())
+// punched is a hole-punched TCP connection, which several Links to one peer
+// share.
+type punched struct {
+	stream   *carrier.Stream
+	identity ed25519.PublicKey
+}
+
+// installPunch pools a punched connection to identity and accepts the Links
+// the peer opens on it.
+func (m *Manager) installPunch(stream *carrier.Stream, identity ed25519.PublicKey) bool {
+	address, err := punchAddress(stream.RemoteAddr())
 	if err != nil {
 		return false
 	}
-	local, err := punchAddress(session.LocalAddr())
+	local, err := punchAddress(stream.LocalAddr())
 	if err != nil {
 		return false
 	}
 	// The same remote source port can reach several local NICs. Pooling only
 	// by the remote half would reject those independent TCP four-tuples.
-	k := punchKey{remote: address, identity: [32]byte(session.Identity()), local: local}
+	k := punchKey{remote: address, identity: [32]byte(identity), local: local}
 	m.mu.Lock()
-	if !m.allowsTCPPunchLocked(session.Identity()) || !m.punchConnectionAvailableLocked(k) {
+	if !m.allowsTCPPunchLocked(identity) || !m.punchConnectionAvailableLocked(k) {
 		m.mu.Unlock()
 		return false
 	}
 	if old := m.punches[k]; old != nil {
 		select {
-		case <-old.Done():
+		case <-old.stream.Done():
 		default:
 			m.mu.Unlock()
 			return false
 		}
 	}
-	session.EnsureStreamCapacity(m.punchStreamCapacityLocked(session.Identity()))
-	m.punches[k] = session
+	entry := &punched{stream: stream, identity: bytes.Clone(identity)}
+	m.punches[k] = entry
 	if m.punchNotify != nil {
 		close(m.punchNotify)
 		m.punchNotify = make(chan struct{})
@@ -189,25 +198,32 @@ func (m *Manager) installPunch(session *carrier.PunchMux) bool {
 	go func() {
 		defer m.wg.Done()
 		defer func() {
-			session.Close()
+			stream.Close()
 			m.mu.Lock()
-			if m.punches[k] == session {
+			if m.punches[k] == entry {
 				delete(m.punches, k)
 			}
 			m.mu.Unlock()
 		}()
 		for {
-			conn, err := session.Accept(m.ctx)
+			l, err := stream.Accept(m.ctx)
 			if err != nil {
 				return
 			}
-			m.accept(conn, model.TCP)
+			m.mu.Lock()
+			full := stream.Links() > m.punchLinkCapacityLocked(identity)
+			m.mu.Unlock()
+			if full {
+				l.Close()
+				continue
+			}
+			m.accept(l, model.TCP)
 		}
 	}()
 	return true
 }
 
-func (m *Manager) dialTCPPunch(ctx context.Context, candidate link.Candidate, identity ed25519.PublicKey) (*carrier.PunchStream, error) {
+func (m *Manager) dialTCPPunch(ctx context.Context, candidate link.Candidate, identity ed25519.PublicKey) (*carrier.StreamLink, error) {
 	u, err := url.Parse(candidate.Endpoint.URL)
 	if err != nil || len(identity) != ed25519.PublicKeySize {
 		return nil, errors.New("invalid TCP punch candidate")
@@ -234,7 +250,7 @@ func (m *Manager) dialTCPPunch(ctx context.Context, candidate link.Candidate, id
 		if deadline, ok := ctx.Deadline(); ok {
 			attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(addresses)-i))
 		}
-		conn, err := m.punchStream(attempt, netip.AddrPortFrom(address.Unmap(), uint16(port)), identity)
+		conn, err := m.punchLink(attempt, netip.AddrPortFrom(address.Unmap(), uint16(port)), identity)
 		cancel()
 		if err == nil {
 			return conn, nil
@@ -249,30 +265,30 @@ func (m *Manager) dialTCPPunch(ctx context.Context, candidate link.Candidate, id
 
 const tcpPunchConnectTimeout = 8 * time.Second
 
-func (m *Manager) findInstalledPunchLocked(remote netip.AddrPort, identity [32]byte) *carrier.PunchMux {
-	for existing, session := range m.punches {
+func (m *Manager) findInstalledPunchLocked(remote netip.AddrPort, identity [32]byte) *punched {
+	for existing, entry := range m.punches {
 		if existing.remote != remote || existing.identity != identity {
 			continue
 		}
 		select {
-		case <-session.Done():
+		case <-entry.stream.Done():
 			delete(m.punches, existing)
 		default:
-			return session
+			return entry
 		}
 	}
 	return nil
 }
 
-// waitForInstalledPunch waits briefly for an incoming PunchMux accepted on the
-// same 4-tuple when an outgoing DialTCPPort hits EADDRINUSE during handshake.
-func (m *Manager) waitForInstalledPunch(ctx context.Context, remote netip.AddrPort, identity [32]byte, wait time.Duration) *carrier.PunchMux {
+// waitForInstalledPunch waits briefly for a connection accepted on the same
+// four-tuple when an outgoing DialTCPPort hits EADDRINUSE.
+func (m *Manager) waitForInstalledPunch(ctx context.Context, remote netip.AddrPort, identity [32]byte, wait time.Duration) *punched {
 	deadline := time.Now().Add(wait)
 	for {
 		m.mu.Lock()
-		if session := m.findInstalledPunchLocked(remote, identity); session != nil {
+		if entry := m.findInstalledPunchLocked(remote, identity); entry != nil {
 			m.mu.Unlock()
-			return session
+			return entry
 		}
 		notify := m.punchNotify
 		m.mu.Unlock()
@@ -292,23 +308,30 @@ func (m *Manager) waitForInstalledPunch(ctx context.Context, remote netip.AddrPo
 			timer.Stop()
 		case <-timer.C:
 			m.mu.Lock()
-			session := m.findInstalledPunchLocked(remote, identity)
+			entry := m.findInstalledPunchLocked(remote, identity)
 			m.mu.Unlock()
-			return session
+			return entry
 		}
 	}
 }
 
-func (m *Manager) punchStream(ctx context.Context, remote netip.AddrPort, identity ed25519.PublicKey) (*carrier.PunchStream, error) {
+// openPunched opens a Link to identity on a pooled punched connection.
+func (m *Manager) openPunched(entry *punched) (*carrier.StreamLink, error) {
+	return entry.stream.Open(link.StreamIndex(m.identity.Public().(ed25519.PublicKey), entry.identity))
+}
+
+// punchLink opens a Link to identity at remote, on a pooled punched
+// connection or a new one.
+func (m *Manager) punchLink(ctx context.Context, remote netip.AddrPort, identity ed25519.PublicKey) (*carrier.StreamLink, error) {
 	k := punchKey{remote: remote, identity: [32]byte(identity)}
 	m.mu.Lock()
 	if !m.allowsTCPPunchLocked(identity) {
 		m.mu.Unlock()
 		return nil, errors.New("TCP punching is not permitted")
 	}
-	if session := m.findInstalledPunchLocked(remote, k.identity); session != nil {
+	if entry := m.findInstalledPunchLocked(remote, k.identity); entry != nil {
 		m.mu.Unlock()
-		return session.Open(ctx)
+		return m.openPunched(entry)
 	}
 	if pending := m.punchDials[k]; pending != nil {
 		m.mu.Unlock()
@@ -319,7 +342,7 @@ func (m *Manager) punchStream(ctx context.Context, remote netip.AddrPort, identi
 			if pending.err != nil {
 				return nil, pending.err
 			}
-			return m.punchStream(ctx, remote, identity)
+			return m.punchLink(ctx, remote, identity)
 		}
 	}
 	if !m.punchConnectionAvailableLocked(k) {
@@ -329,31 +352,22 @@ func (m *Manager) punchStream(ctx context.Context, remote netip.AddrPort, identi
 	pending := &punchDial{done: make(chan struct{})}
 	m.punchDials[k] = pending
 	m.mu.Unlock()
-	var result *carrier.PunchStream
 	connectCtx, cancelConnect := context.WithTimeout(ctx, tcpPunchConnectTimeout)
 	conn, err := carrier.DialTCPPort(connectCtx, m.listener.Addr().(*net.TCPAddr), remote)
 	cancelConnect()
-	var reused *carrier.PunchMux
-	if err != nil && addressInUse(err) {
-		reused = m.waitForInstalledPunch(ctx, remote, k.identity, 2*time.Second)
-	}
-	if reused != nil {
-		err = nil
-	} else if err == nil {
-		var session *carrier.PunchMux
-		session, err = carrier.NewPunchMux(ctx, conn, m.identity, m.tls, func() []ed25519.PublicKey {
-			if !m.allowsTCPPunch(identity) {
-				return nil
-			}
-			return []ed25519.PublicKey{identity}
-		}, false)
-		if err == nil {
-			if !m.installPunch(session) {
-				session.Close()
-				err = errors.New("TCP punch connection no longer permitted")
-			} else {
-				result, err = session.Open(ctx)
-			}
+	var entry *punched
+	switch {
+	case err != nil && addressInUse(err):
+		if entry = m.waitForInstalledPunch(ctx, remote, k.identity, 2*time.Second); entry != nil {
+			err = nil
+		}
+	case err == nil:
+		stream := carrier.NewStream(conn, true)
+		if m.installPunch(stream, identity) {
+			entry = &punched{stream: stream, identity: identity}
+		} else {
+			stream.Close()
+			err = errors.New("TCP punch connection no longer permitted")
 		}
 	}
 	m.mu.Lock()
@@ -361,8 +375,8 @@ func (m *Manager) punchStream(ctx context.Context, remote netip.AddrPort, identi
 	delete(m.punchDials, k)
 	close(pending.done)
 	m.mu.Unlock()
-	if reused != nil {
-		return reused.Open(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return result, err
+	return m.openPunched(entry)
 }

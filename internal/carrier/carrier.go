@@ -1,11 +1,10 @@
-// Package carrier carries bounded messages between peers over UDP, TCP,
-// WebSocket and QUIC, without encryption or overlay routing. Every carrier
-// preserves message boundaries.
+// Package carrier carries the frames of Links between peers over UDP, TCP,
+// WebSocket and QUIC, and routes received frames to their Link by index. It
+// neither encrypts nor routes overlay packets.
 package carrier
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"net"
 	"net/netip"
@@ -14,11 +13,13 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 )
 
-// Send consumes its input synchronously and never retains it. Receive transfers
-// ownership of a fresh message to the caller, which may mutate it.
+// Conn is one Link's frames on a carrier connection. Send writes one whole
+// frame, header included, and never retains it. ReceiveOwnedBatch returns at
+// least one whole frame of this Link, header included, and passes the
+// buffers' ownership to the caller.
 type Conn interface {
 	Send(context.Context, []byte) error
-	Receive(context.Context) ([]byte, error)
+	ReceiveOwnedBatch(context.Context) ([]*packetbuf.Buffer, error)
 	Close() error
 	LocalAddr() net.Addr
 	RemoteAddr() net.Addr
@@ -33,33 +34,17 @@ type (
 	// ReceiveWindowed reports the receive buffer of its connection, when
 	// known.
 	ReceiveWindowed interface{ ReceiveWindow() (int, bool) }
-	// Lossy is a connection whose messages may be lost or reordered.
-	Lossy interface{ Unreliable() bool }
-	// Authenticatable learns when a peer handshake on it completed.
+	// Authenticatable learns when the Link's handshake completed.
 	Authenticatable interface{ Authenticated() }
-	// Keepalive learns when an authenticated message arrived on it.
+	// Keepalive learns when an authenticated frame arrived.
 	Keepalive interface{ Alive() }
-	// LocalHeaderKey and PeerHeaderKey take the keys that mask message
-	// headers.
-	LocalHeaderKey interface{ SetLocalPublicKey(ed25519.PublicKey) }
-	PeerHeaderKey  interface{ SetPeerPublicKey(ed25519.PublicKey) }
-	// BatchSender sends several messages in one call.
+	// BatchSender sends several frames in one call.
 	BatchSender interface {
 		SendBatch(context.Context, [][]byte) error
 	}
-	// FramedBatchSender sends messages already framed in one buffer: each
-	// is preceded by its 4-byte length.
-	FramedBatchSender interface {
-		SendFramedBatch(context.Context, []byte) error
-	}
-	// BatchReceiver receives several messages in one call.
-	BatchReceiver interface {
-		ReceiveBatch(context.Context) ([][]byte, error)
-	}
-	// OwnedBatchReceiver receives several messages in pooled buffers whose
-	// ownership passes to the caller.
-	OwnedBatchReceiver interface {
-		ReceiveOwnedBatch(context.Context) ([]*packetbuf.Buffer, error)
+	// FrameWriter sends whole frames laid out back to back in one buffer.
+	FrameWriter interface {
+		SendFrames(context.Context, []byte) error
 	}
 	// buffersWriter writes several buffers in one call, as net.Buffers does
 	// on a socket.

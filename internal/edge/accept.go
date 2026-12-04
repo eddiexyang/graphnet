@@ -2,21 +2,20 @@ package edge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"crypto/tls"
-	"errors"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/noisev2"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // connIngress receives already-classified connections from the main
@@ -89,10 +88,6 @@ func (m *Manager) startHTTP() {
 				if ic.raw != nil {
 					ctx = context.WithValue(ctx, wsRawConnKey{}, ic.raw)
 				}
-				if tc, ok := ic.Conn.(*tls.Conn); ok {
-					state := tc.ConnectionState()
-					ctx = context.WithValue(ctx, wsTLSStateKey{}, &state)
-				}
 			}
 			return ctx
 		},
@@ -141,20 +136,9 @@ func (m *Manager) classify(conn net.Conn) {
 		defer stop()
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		reader := bufio.NewReaderSize(conn, 4096)
-		first, err := reader.Peek(1)
-		if err != nil {
-			return
-		}
 		var current net.Conn = &bufferedConn{Conn: conn, reader: reader}
-		switch first[0] {
-		case 0x16: // TLS 1.3 handshake record for WSS (optionally with mTLS origin pull).
-			secured := tls.Server(current, m.wssTLS)
-			if err := secured.HandshakeContext(ctx); err != nil {
-				return
-			}
-			current = secured
-			fallthrough
-		case 'G': // HTTP/1.1 WebSocket upgrade (direct WS/WSS or reverse-proxied).
+		if first, err := reader.Peek(4); err == nil && wire.IsHTTP(first) {
+			// A WebSocket upgrade, direct or through a proxy that ended TLS.
 			conn.SetReadDeadline(time.Time{})
 			if !stop() {
 				return
@@ -165,36 +149,19 @@ func (m *Manager) classify(conn net.Conn) {
 			case <-ctx.Done():
 			case <-m.webListener.done:
 			}
-		default:
-			preface, err := reader.Peek(carrier.PunchPrefaceSize)
-			if err != nil {
-				return
-			}
-			if _, ok := carrier.MatchPunchPreface(m.identity, preface, m.allowedTCPPunchPeers()); ok {
-				session, err := carrier.NewPunchMux(ctx, current, m.identity, m.tls, m.allowedTCPPunchPeers, true)
-				if err != nil {
-					return
-				}
-				if !stop() {
-					session.Close()
-					return
-				}
-				transferred = m.installPunch(session)
-				if transferred {
-					release()
-				} else {
-					session.Close()
-				}
-				return
-			}
-			conn.SetReadDeadline(time.Time{})
-			if !stop() {
-				return
-			}
-			transferred = true
-			release()
-			m.accept(carrier.NewStream(current), model.TCP)
+			return
 		}
+		conn.SetReadDeadline(time.Time{})
+		if !stop() {
+			return
+		}
+		link, err := carrier.NewStream(current, false).Accept(ctx)
+		if err != nil {
+			return
+		}
+		transferred = true
+		release()
+		m.accept(link, model.TCP)
 	}()
 }
 
@@ -249,7 +216,18 @@ func (m *Manager) acceptQUIC() {
 		if err != nil {
 			return
 		}
-		m.accept(conn, model.QUIC)
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
+			defer cancel()
+			l, err := conn.Accept(ctx)
+			if err != nil {
+				conn.Close()
+				return
+			}
+			m.accept(l, model.QUIC)
+		}()
 	}
 }
 func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
@@ -273,88 +251,108 @@ func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
 		defer func() { <-m.acceptSlots }()
 		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
 		defer cancel()
-		var selected *Edge
-		actualKind := kind
-		channel, err := link.AcceptChannel(ctx, conn, noisev2.Carrier(kind), m.identity, &m.replay, func(hello noisev2.ClientHello) (noisev2.Config, error) {
-			resolvedKind := kind
-			if resolvedKind == "" {
-				ws, ok := conn.(*carrier.WebSocket)
-				if !ok || !m.allowsEndpoint(model.Transport(hello.Carrier), ws.EndpointPath()) {
-					return noisev2.Config{}, errors.New("WebSocket endpoint policy denied")
-				}
-				resolvedKind = model.Transport(hello.Carrier)
-			}
-			m.mu.Lock()
-			g := m.edges[key{model.IDFromWire(hello.Network), model.IDFromWire(hello.Initiator)}]
-			m.mu.Unlock()
-			if g == nil {
-				return noisev2.Config{}, errors.New("unconfigured peer")
-			}
-			cfg := g.policy.Load()
-			if cfg.self.Wire() != hello.Responder || cfg.peer.Edge.ID.Wire() != hello.Edge || !slices.Contains(cfg.peer.Edge.Transports, resolvedKind) {
-				return noisev2.Config{}, errors.New("edge policy denied")
-			}
-			selected = g
-			actualKind = resolvedKind
-			return m.noiseConfig(cfg, resolvedKind), nil
-		})
+		channel, err := link.AcceptChannel(ctx, conn, noiseCarrier(kind), m.identity, &m.replay, m.authorize)
 		if err != nil {
 			return
 		}
-		introduction, err := receiveIntroduction(ctx, channel)
+		raw, err := channel.Receive(ctx)
 		if err != nil {
 			channel.Close()
 			return
 		}
-		cfg := selected.policy.Load()
-		var candidate *link.Candidate
-		// The remote dialing direction must target an endpoint actually advertised
-		// by this Agent and allowed by this Edge's connection policy.
-		for _, c := range selected.candidates(cfg, false) {
-			if endpointFingerprint(c.Endpoint) != introduction.Endpoint {
-				continue
-			}
-			if introduction.Target != "" {
-				address, err := netip.ParseAddr(introduction.Target)
-				if err != nil {
-					continue
-				}
-				c, err = link.ResolveCandidate(c, address)
-				if err != nil {
-					continue
-				}
-			}
-			var scoped bool
-			c, scoped = introducedScope(c, introduction.Scope, cfg.peer.Endpoints)
-			if !scoped {
-				continue
-			}
-			if c.ID == introduction.Candidate && c.Endpoint.Transport == actualKind && candidateIngress(c, conn) {
-				copy := c
-				candidate = &copy
-				break
-			}
-		}
-		if candidate == nil {
+		h, err := wire.ParseHello(raw)
+		if err != nil {
 			channel.Close()
 			return
 		}
-		m.mu.Lock()
-		stillCurrent := m.edges[key{cfg.network, cfg.peer.Node.ID}] == selected
-		m.mu.Unlock()
-		if !stillCurrent {
+		g, candidate, caps, ok := m.admitHello(conn, kind, channel, h)
+		if !ok {
 			channel.Close()
 			return
 		}
-		// The acceptor confirms each offered capability in band.
-		streams := introduction.TCPStreams && m.streamsEnabled() && streamTransport(actualKind)
-		quicStreams := introduction.QUICStreams && streams && actualKind == model.QUIC
-		resume := introduction.TCPResume && m.resumeEnabled()
-		windows := introduction.Windows && streams && m.resumeEnabled()
-		linkState := introduction.LinkState && m.linkStateEnabled()
-		sizeProbe := introduction.SizeProbe && streamTransport(actualKind)
-		selected.register(channel, *candidate, introduction.PathExchange, linkCaps{streams: streams, quicStreams: quicStreams, quicStreamHello: true, resume: resume, windows: windows, streamHello: true, linkState: linkState, linkStateHello: true, sizeProbe: sizeProbe, sizeProbeHello: true, accepted: true, peerHeartbeat: time.Duration(introduction.Heartbeat) * time.Millisecond})
+		if candidate.Endpoint.Transport == model.TCP && candidate.Method == link.Punch {
+			// Several Links to this peer may share a hole-punched connection.
+			s, ok := conn.(*carrier.StreamLink)
+			if !ok || !channel.Share() || !m.installPunch(s.Stream(), channel.Peer()) {
+				channel.Close()
+				return
+			}
+		}
+		ack := wire.AppendHelloAck(nil, caps.bits())
+		if err := channel.Send(ctx, ack); err != nil {
+			channel.Close()
+			return
+		}
+		caps.helloAck = ack
+		g.register(channel, candidate, caps)
 	}()
+}
+
+// admitHello finds the Edge and candidate a HELLO names, and the
+// capabilities this side confirms.
+func (m *Manager) admitHello(conn carrier.Conn, kind model.Transport, channel *link.NoiseChannel, h wire.Hello) (*Edge, link.Candidate, linkCaps, bool) {
+	network := model.IDFromWire(h.Network)
+	m.mu.Lock()
+	var selected *Edge
+	for k, g := range m.edges {
+		cfg := g.policy.Load()
+		if k.network == network && cfg.peer.Edge.ID.Wire() == h.Edge && bytes.Equal(cfg.peer.PublicKey, channel.Peer()) {
+			selected = g
+			break
+		}
+	}
+	m.mu.Unlock()
+	if selected == nil {
+		return nil, link.Candidate{}, linkCaps{}, false
+	}
+	cfg := selected.policy.Load()
+	if channel.Suite() != noiseSuite(cfg.cipher) || channel.KEX() != noiseKEX(cfg.keyExchange) {
+		return nil, link.Candidate{}, linkCaps{}, false
+	}
+	// The dialer must target an endpoint this Agent advertises and this
+	// Edge's connection policy allows.
+	for _, c := range selected.candidates(cfg, false) {
+		if endpointFingerprint(c.Endpoint) != h.Endpoint {
+			continue
+		}
+		if ws, ok := conn.(*carrier.WebSocket); ok && (kind != "" || !m.allowsEndpoint(c.Endpoint.Transport, ws.EndpointPath())) {
+			continue
+		}
+		if len(h.Target) > 0 {
+			address, ok := netip.AddrFromSlice(h.Target)
+			if !ok {
+				continue
+			}
+			var err error
+			if c, err = link.ResolveCandidate(c, address); err != nil {
+				continue
+			}
+		}
+		var scope string
+		if h.Scope != ([16]byte{}) {
+			scope = hex.EncodeToString(h.Scope[:])
+		}
+		c, scoped := introducedScope(c, scope, cfg.peer.Endpoints)
+		if !scoped || wireID(c.ID) != h.Candidate || kind != "" && c.Endpoint.Transport != kind || !candidateIngress(c, conn) {
+			continue
+		}
+		offered := capsOf(h.Caps)
+		t := c.Endpoint.Transport
+		streams := offered.streams && m.streamsEnabled() && streamTransport(t)
+		caps := linkCaps{
+			pathExchange:  offered.pathExchange,
+			streams:       streams,
+			quicStreams:   offered.quicStreams && streams && t == model.QUIC,
+			resume:        offered.resume && m.resumeEnabled(),
+			windows:       offered.windows && streams && m.resumeEnabled(),
+			linkState:     offered.linkState && m.linkStateEnabled(),
+			sizeProbe:     offered.sizeProbe && streamTransport(t),
+			accepted:      true,
+			peerHeartbeat: time.Duration(h.HeartbeatMS) * time.Millisecond,
+		}
+		return selected, c, caps, true
+	}
+	return nil, link.Candidate{}, linkCaps{}, false
 }
 
 func addressFamily(address net.Addr) int {
@@ -386,12 +384,6 @@ func candidateIngress(candidate link.Candidate, conn carrier.Conn) bool {
 		}
 	}
 
-	if candidate.Endpoint.Transport == model.TCP {
-		_, punched := conn.(*carrier.PunchStream)
-		if (candidate.Method == link.Punch) != punched {
-			return false
-		}
-	}
 	if ws, ok := conn.(*carrier.WebSocket); ok {
 		parsed, err := url.Parse(candidate.Endpoint.URL)
 		if err != nil || candidate.Endpoint.Source != model.Manual {

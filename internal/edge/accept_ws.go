@@ -1,7 +1,7 @@
 package edge
 
 import (
-	"crypto/tls"
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,7 +13,6 @@ import (
 )
 
 type wsRawConnKey struct{}
-type wsTLSStateKey struct{}
 
 func (m *Manager) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.URL.ForceQuery || r.Header.Get("Origin") != "" {
@@ -31,29 +30,14 @@ func (m *Manager) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
 		return
 	}
+	// Peers never send an Origin or a query; the path must name a manual
+	// WebSocket endpoint. TLS, if any, ended at a gateway, CDN or proxy.
 	path := carrier.WebSocketPath(r.URL)
-	tlsState := r.TLS
-	if tlsState == nil {
-		tlsState, _ = r.Context().Value(wsTLSStateKey{}).(*tls.ConnectionState)
+	if r.Header.Get("Origin") != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		http.Error(w, "invalid WebSocket upgrade", http.StatusBadRequest)
+		return
 	}
-	var kind model.Transport
-	if tlsState != nil {
-		if m.requireOriginMTLS && len(tlsState.VerifiedChains) == 0 {
-			http.Error(w, "client certificate required", http.StatusForbidden)
-			return
-		}
-		if !m.allowsEndpoint(model.WSS, path) {
-			http.NotFound(w, r)
-			return
-		}
-		kind = model.WSS
-	} else if m.requireOriginMTLS {
-		if !m.allowsEndpoint(model.WS, path) {
-			http.Error(w, "origin mTLS required", http.StatusForbidden)
-			return
-		}
-		kind = model.WS
-	} else if !m.allowsEndpoint(model.WS, path) && !m.allowsEndpoint(model.WSS, path) {
+	if !m.allowsEndpoint(model.WS, path) && !m.allowsEndpoint(model.WSS, path) {
 		http.NotFound(w, r)
 		return
 	}
@@ -83,8 +67,13 @@ func (m *Manager) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawSock, _ := r.Context().Value(wsRawConnKey{}).(net.Conn)
-	// WSS may terminate at a CDN or reverse proxy (optionally with mTLS origin
-	// pull). No subprotocol is negotiated; the encrypted Noise IK Message 1
-	// specifies WS vs WSS and binds it to the configured endpoint policy.
-	m.accept(carrier.NewWebSocket(conn, brw.Reader, rawSock, local, remote, path, false), kind)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	ws, err := carrier.AcceptWebSocket(ctx, conn, brw.Reader, rawSock, local, remote, path)
+	if err != nil {
+		return
+	}
+	// Whether the dialer used ws:// or wss:// shows in the candidate its
+	// HELLO names.
+	m.accept(ws, "")
 }

@@ -71,20 +71,18 @@ func setUDPReadBuffer(socket *net.UDPConn, size int) error {
 
 type udpBatchSend struct {
 	messages   [128]ipv6.Message
-	buffers    [512][]byte
-	headers    [128][udpMaskHeaderLen]byte
-	tokens     [128][udpTokenSize]byte
+	buffers    [256][]byte
 	controls   [128][128]byte
 	starts     [128]int
-	token      [udpTokenSize]byte
 	remote     *net.UDPAddr
 	disableGSO bool // A route/device can reject GSO even when the kernel supports it.
 }
 
-// prepare preserves every original datagram and appends its token. Scatter/gather
-// avoids concatenating payloads in userspace. GSO allows only equal-size segments
-// followed by at most one smaller final segment, at most 32 per super-packet.
-func (b *udpBatchSend) prepare(payloads, tails [][]byte, reply []byte, gso bool, hpSet bool, hpKey [32]byte) ([]ipv6.Message, error) {
+// prepare lays out every datagram as its payload and tail, gathered by the
+// kernel without concatenation in userspace. GSO allows only equal-size
+// segments followed by at most one smaller final segment, at most 32 per
+// super-packet.
+func (b *udpBatchSend) prepare(payloads, tails [][]byte, reply []byte, gso bool) []ipv6.Message {
 	length := func(i int) int {
 		if tails == nil {
 			return len(payloads[i])
@@ -94,11 +92,11 @@ func (b *udpBatchSend) prepare(payloads, tails [][]byte, reply []byte, gso bool,
 	count, used := 0, 0
 	for start := 0; start < len(payloads); {
 		end := start + 1
-		size := length(start) + udpTokenSize
+		size := length(start)
 		total := size
 		if gso {
 			for end < len(payloads) && end-start < maxUDPGSOSegments {
-				next := length(end) + udpTokenSize
+				next := length(end)
 				if next > size || total+next > maxUDPSuperPacket {
 					break
 				}
@@ -115,33 +113,10 @@ func (b *udpBatchSend) prepare(payloads, tails [][]byte, reply []byte, gso bool,
 			if tails != nil {
 				tail = tails[i]
 			}
-			if hpSet {
-				hdr, tok, ok := maskUDPParts(hpKey, payloads[i], tail, b.token)
-				if !ok {
-					return nil, errors.New("UDP message too short for header protection")
-				}
-				b.headers[i] = hdr
-				b.tokens[i] = tok
-				b.buffers[used] = b.headers[i][:]
-				used++
-				if len(payloads[i]) > udpMaskHeaderLen {
-					b.buffers[used] = payloads[i][udpMaskHeaderLen:]
-					used++
-				}
-				if len(tail) > 0 {
-					b.buffers[used] = tail
-					used++
-				}
-				b.buffers[used] = b.tokens[i][:]
-				used++
-			} else {
-				b.buffers[used] = payloads[i]
-				used++
-				if len(tail) > 0 {
-					b.buffers[used] = tail
-					used++
-				}
-				b.buffers[used] = b.token[:]
+			b.buffers[used] = payloads[i]
+			used++
+			if len(tail) > 0 {
+				b.buffers[used] = tail
 				used++
 			}
 		}
@@ -155,7 +130,7 @@ func (b *udpBatchSend) prepare(payloads, tails [][]byte, reply []byte, gso bool,
 		count++
 		start = end
 	}
-	return b.messages[:count], nil
+	return b.messages[:count]
 }
 
 func appendUDPSegment(control []byte, size uint16) []byte {
@@ -173,7 +148,7 @@ func udpGSOUnsupported(err error) bool {
 }
 
 // SendBatch uses sendmmsg and, when supported by the route, UDP segmentation.
-// The receiver still sees the same independent datagrams and wire protocol.
+// The receiver still sees the same independent datagrams.
 func (d *Datagram) SendBatch(ctx context.Context, payloads [][]byte) error {
 	return d.SendBatchParts(ctx, payloads, nil)
 }
@@ -189,8 +164,8 @@ func (d *Datagram) SendBatchParts(ctx context.Context, payloads, tails [][]byte)
 		if tails != nil {
 			size += len(tails[i])
 		}
-		if len(raw) == 0 || raw[0] < wire.CarrierMinKind || size > wire.MaxMessage {
-			return errors.New("invalid UDP message size")
+		if len(raw) == 0 || size > wire.MaxMessage {
+			return errors.New("invalid UDP frame size")
 		}
 	}
 	select {
@@ -198,17 +173,18 @@ func (d *Datagram) SendBatchParts(ctx context.Context, payloads, tails [][]byte)
 		return net.ErrClosed
 	default:
 	}
-	hpKey, hpSet := d.peerHP()
 	h := d.hub
+	h.mu.Lock()
+	remote, reply := d.remote, d.replyControl
+	if d.batchSend == nil {
+		d.batchSend = &udpBatchSend{remote: net.UDPAddrFromAddrPort(remote)}
+	}
+	h.mu.Unlock()
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
-	if d.batchSend == nil {
-		d.batchSend = &udpBatchSend{remote: net.UDPAddrFromAddrPort(d.key.remote)}
-		d.batchSend.token = d.key.token
-	}
 	b := d.batchSend
 	defer func() { clear(b.buffers[:]); clear(b.messages[:]) }()
-	socket := h.socketFor(d.key.remote.Addr())
+	socket := h.socketFor(remote.Addr())
 	cleanup, err := deadline(ctx, socket.SetWriteDeadline)
 	if err != nil {
 		return err
@@ -216,10 +192,7 @@ func (d *Datagram) SendBatchParts(ctx context.Context, payloads, tails [][]byte)
 	defer cleanup()
 	batchSocket := h.batchSockets[socket]
 	gso := batchSocket.gso && !b.disableGSO
-	messages, err := b.prepare(payloads, tails, d.replyControl, gso, hpSet, hpKey)
-	if err != nil {
-		return err
-	}
+	messages := b.prepare(payloads, tails, reply, gso)
 	sent := 0
 	for sent < len(messages) {
 		n, err := batchSocket.conn.WriteBatch(messages[sent:], 0)
@@ -237,10 +210,7 @@ func (d *Datagram) SendBatchParts(ctx context.Context, payloads, tails [][]byte)
 					rest = tails[b.starts[sent]:]
 				}
 				b.disableGSO, gso = true, false
-				messages, err = b.prepare(remaining, rest, d.replyControl, false, hpSet, hpKey)
-				if err != nil {
-					return err
-				}
+				messages = b.prepare(remaining, rest, reply, false)
 				sent = 0
 				continue
 			}
@@ -266,7 +236,7 @@ type udpPacketReader struct {
 
 func newUDPPacketReader(socket *net.UDPConn) *udpPacketReader {
 	r := &udpPacketReader{conn: ipv6.NewPacketConn(socket)}
-	size := wire.MaxMessage + udpTokenSize + 1
+	size := wire.MaxMessage + 1
 	if raw, err := socket.SyscallConn(); err == nil {
 		_ = raw.Control(func(fd uintptr) {
 			// Readback support excludes older kernels with incomplete UDP GRO support.

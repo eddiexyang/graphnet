@@ -65,34 +65,28 @@ type Options struct {
 	// prove liveness, and own pings only sample RTT every acceptedProbe.
 	// The ping format is unchanged, so older peers keep probing as before.
 	Accepted bool
-	// PathExchange is enabled by the authenticated introduction capability.
+	// The capabilities below are those both ends confirmed in HELLO and
+	// HELLO_ACK before the Link starts.
 	PathExchange bool
-	// Streams carries byte streams on this Link when both sides support them.
-	// The accepting side sets StreamHello and announces support; the dialing
-	// side enables streams when that announcement arrives.
-	Streams     StreamHandler
-	StreamHello bool
+	// Streams carries byte streams on a TCP-backed Link.
+	Streams StreamHandler
 	// QUICStreams carries per-hop byte streams and packets on native QUIC
-	// substreams instead of Stream 0 multiplexing when both sides support it.
+	// streams instead of stream 0.
 	QUICStreams       bool
-	QUICStreamHello   bool
 	QUICStreamHandler QUICStreamHandler
 	Substreams        *SubstreamProvider
-	// Resume offers (dialer) or confirms (acceptor) resumable TCP sessions on
-	// the streams. The acceptor confirms with a hello message.
+	// Resume carries resumable TCP connections on the streams.
 	Resume bool
-	// Windows offers (dialer) or confirms (acceptor) stream windows that
-	// follow the kernel's receive buffer, whose acknowledgements state what
-	// the receiver consumed. The acceptor confirms with a hello message.
+	// Windows makes stream windows follow the kernel's receive buffer, and
+	// their acknowledgements state what the receiver consumed.
 	Windows bool
-	// LinkState carries link-state advertisements; LinkStateHello is set by
-	// the accepting side, as for streams. Any transport may carry them.
-	LinkState      LinkStateHandler
-	LinkStateHello bool
+	// LinkState carries link-state advertisements; any carrier may.
+	LinkState LinkStateHandler
 	// SizeProbe holds the Link back from traffic until a full-size probe is
-	// answered; see sizeprobe.go. SizeProbeHello is set by the accepting side.
-	SizeProbe      bool
-	SizeProbeHello bool
+	// answered; see sizeprobe.go.
+	SizeProbe bool
+	// HelloAck is the acceptor's HELLO_ACK, sent again for a repeated HELLO.
+	HelloAck []byte
 	// Failed is called when the Link turns unhealthy or stops so routing can react
 	// without waiting for its next poll. It must not block.
 	Failed func()
@@ -218,7 +212,6 @@ type Link struct {
 	// TCP, which access TCP termination exists to prevent.
 	tcpPackets atomic.Uint64
 	// Size probe state, guarded by mu. The zero value is a verified Link.
-	sizeMode     sizeProbeMode
 	unverified   bool
 	sizeNonce    uint64
 	sizeSent     time.Time
@@ -255,33 +248,16 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	l.hopAckWake = make(chan struct{}, 1)
 	l.linkStateOut = make(chan []byte, linkStateQueue)
 	l.dataGeneration.Store(1)
-	// The size-probe hello must precede every other message; see sizeprobe.go.
 	l.initSizeProbe()
-	if options.Windows && options.Accepted {
-		// Before the streams' announcement: the dialer knows the windows'
-		// format before it sends a stream frame.
-		l.control <- []byte{wire.MsgWindowHello, 1}
-		l.windows.Store(true)
-	}
-	if options.Resume && options.Accepted {
-		// Before the streams' announcement: the dialer knows resumable
-		// sessions are supported before StreamsReady exposes the Link.
-		l.control <- []byte{wire.MsgResumeHello, 1}
-		l.resume.Store(true)
-	}
-	if options.QUICStreams && options.QUICStreamHello && l.info.Transport == model.QUIC && options.Substreams != nil && options.QUICStreamHandler != nil {
-		l.control <- []byte{wire.MsgQUICStreamHello, 1}
+	l.windows.Store(options.Windows)
+	l.resume.Store(options.Resume)
+	if options.QUICStreams && l.info.Transport == model.QUIC && options.Substreams != nil && options.QUICStreamHandler != nil {
 		l.quicStreams.Store(true)
 		l.streamsReady.Store(true)
-	} else if options.Streams != nil && options.StreamHello && l.tcpBacked() {
-		// Prior capability hellos precede streamHello, which precedes every stream frame.
-		l.control <- []byte{wire.MsgStreamHello, 1}
+	} else if options.Streams != nil && l.tcpBacked() {
 		l.streamsReady.Store(true)
 	}
-	if options.LinkState != nil && options.LinkStateHello {
-		l.control <- []byte{wire.MsgLinkStateHello, 1}
-		l.linkStateReady.Store(true)
-	}
+	l.linkStateReady.Store(options.LinkState != nil)
 	if _, err := hex.Decode(l.networkWire[:], []byte(info.NetworkID)); err != nil {
 		cancel()
 		return nil, err
@@ -291,7 +267,8 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	go l.writeLoop()
 	go l.healthLoop()
 	if l.quicStreams.Load() {
-		l.startQUICSubstreams(false)
+		// The dialer opens the packet substream.
+		l.startQUICSubstreams(!options.Accepted)
 		options.QUICStreamHandler.QUICStreamsReady(l)
 	} else if l.streamsReady.Load() {
 		options.Streams.StreamsReady(l)

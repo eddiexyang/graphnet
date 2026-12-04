@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -43,6 +42,19 @@ func (l *Link) readLoop() {
 			return
 		}
 		switch raw[0] {
+		case wire.MsgHello:
+			// A UDP initiator repeats HELLO until HELLO_ACK arrives.
+			if l.options.HelloAck == nil {
+				return
+			}
+			select {
+			case l.control <- l.options.HelloAck:
+			default:
+			}
+		case wire.MsgHelloAck:
+			if l.options.Accepted {
+				return
+			}
 		case wire.MsgPath, wire.MsgRetire, wire.MsgRetired:
 			if !l.handlePathControl(raw) {
 				return
@@ -76,16 +88,6 @@ func (l *Link) readLoop() {
 			if count == len(ready) {
 				flush()
 			}
-		case wire.MsgQUICStreamHello:
-			if len(raw) != wire.HelloSize || l.streamsReady.Load() || !l.options.QUICStreams || l.options.QUICStreamHello || l.info.Transport != model.QUIC || l.options.Substreams == nil || l.options.QUICStreamHandler == nil {
-				return
-			}
-			l.sizeProbeUnsupported()
-			if !l.quicStreams.Swap(true) {
-				l.streamsReady.Store(true)
-				l.startQUICSubstreams(true)
-				l.options.QUICStreamHandler.QUICStreamsReady(l)
-			}
 		case wire.MsgHopDelivered:
 			if !l.quicStreams.Load() || len(raw) != wire.HopDeliveredSize {
 				return
@@ -96,34 +98,6 @@ func (l *Link) readLoop() {
 			delivered := binary.BigEndian.Uint64(raw[18:26])
 			l.options.QUICStreamHandler.ReceiveHopDelivered(l, streamID, consumed, delivered, flags&wire.HopFlagFin != 0, flags&wire.HopFlagExplicit != 0)
 			l.sawStream(time.Now())
-		case wire.MsgStreamHello:
-			if len(raw) != wire.HelloSize || l.options.Streams == nil || l.options.StreamHello || !l.tcpBacked() {
-				return
-			}
-			l.sizeProbeUnsupported()
-			if !l.quicStreams.Load() && !l.streamsReady.Swap(true) {
-				l.options.Streams.StreamsReady(l)
-			}
-		case wire.MsgResumeHello:
-			if len(raw) != wire.HelloSize || !l.options.Resume || l.options.Accepted {
-				return
-			}
-			l.sizeProbeUnsupported()
-			l.resume.Store(true)
-		case wire.MsgWindowHello:
-			if len(raw) != wire.HelloSize || !l.options.Windows || l.options.Accepted {
-				return
-			}
-			l.sizeProbeUnsupported()
-			l.windows.Store(true)
-		case wire.MsgLinkStateHello:
-			if len(raw) != wire.HelloSize || l.options.LinkState == nil || l.options.LinkStateHello {
-				return
-			}
-			l.sizeProbeUnsupported()
-			if !l.linkStateReady.Swap(true) {
-				l.options.LinkState.LinkStateReady(l)
-			}
 		case wire.MsgLinkState:
 			if !l.linkStateReady.Load() || len(raw) < 2 {
 				return
@@ -171,12 +145,7 @@ func (l *Link) readLoop() {
 				return
 			}
 			nonce := binary.BigEndian.Uint64(raw[1:])
-			l.sizeProbeUnsupported()
 			l.recordPong(nonce, time.Now())
-		case wire.MsgSizeProbeHello:
-			if !l.receiveSizeProbeHello(raw) {
-				return
-			}
 		case wire.MsgSizeProbe:
 			if !l.answerSizeProbe(raw) {
 				return
