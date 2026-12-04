@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -15,6 +14,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 var (
@@ -58,7 +58,7 @@ type node struct {
 
 type network struct {
 	id            model.ID
-	header        [packet.HeaderSize]byte
+	header        [wire.OverlayHeaderSize]byte
 	self          model.Node
 	mtu           int
 	byAddress     map[netip.Addr]*node
@@ -121,7 +121,7 @@ func (r *Router) SendSessionReplay(ctx context.Context, networkID, destinationID
 	if n == nil {
 		return ErrNetwork
 	}
-	dest := n.byNode[wireID(destinationID)]
+	dest := n.byNode[destinationID.Wire()]
 	if dest == nil || dest.id == n.self.ID {
 		return ErrDestination
 	}
@@ -129,16 +129,13 @@ func (r *Router) SendSessionReplay(ctx context.Context, networkID, destinationID
 	if !ok {
 		return ErrUnreachable
 	}
-	frame, err := (packet.Packet{
-		Header: packet.Header{
-			Kind:        packet.KindSessionReplay,
-			Network:     networkID,
-			Source:      n.self.ID,
-			Destination: dest.id,
-			HopLimit:    packet.DefaultHopLimit,
-		},
-		Payload: payload,
-	}).MarshalBinary()
+	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{
+		Kind:        wire.OverlaySessionReplay,
+		Network:     networkID.Wire(),
+		Source:      n.self.ID.Wire(),
+		Destination: dest.wire,
+		HopLimit:    wire.DefaultHopLimit,
+	}, payload)
 	if err != nil {
 		return err
 	}
@@ -180,7 +177,7 @@ func (r *Router) refuseTCP(ctx context.Context, n *network, raw []byte, from, to
 	if !ok || r.carriesTCP(n.id, next) {
 		return ErrTCPOverTCP
 	}
-	frame, err := (packet.Packet{Header: packet.Header{Network: n.id, Source: to.id, Destination: from.id, HopLimit: packet.DefaultHopLimit}, Payload: reset}).MarshalBinary()
+	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.id.Wire(), Source: to.wire, Destination: from.wire, HopLimit: wire.DefaultHopLimit}, reset)
 	if err != nil {
 		return errors.Join(ErrTCPOverTCP, err)
 	}
@@ -222,7 +219,7 @@ func (r *Router) Configure(snapshot model.Snapshot) error {
 	for _, config := range snapshot.Networks {
 		n := &network{id: config.ID, self: config.Self, mtu: config.MTU, byAddress: map[netip.Addr]*node{}, byNode: map[[16]byte]*node{}, byIndex: map[uint16]*node{}, peers: map[model.ID]bool{}, routes: map[model.ID][]model.ID{}, costs: map[model.ID]uint64{}, ecmp: config.EqualCostPaths == model.EqualCostECMP}
 		// Snapshot validation above is the sole place where IDs need checking.
-		header, err := (packet.Packet{Header: packet.Header{Network: config.ID, Source: config.Self.ID, Destination: config.Self.ID, HopLimit: packet.DefaultHopLimit, Epoch: snapshot.Revision}, Payload: []byte{0}}).MarshalBinary()
+		header, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: config.ID.Wire(), Source: config.Self.ID.Wire(), Destination: config.Self.ID.Wire(), HopLimit: wire.DefaultHopLimit, Epoch: snapshot.Revision}, []byte{0})
 		if err != nil {
 			return err
 		}
@@ -233,9 +230,7 @@ func (r *Router) Configure(snapshot model.Snapshot) error {
 		lengths := map[int]bool{}
 		for _, dest := range config.Directory {
 			entry := &node{id: dest.NodeID, address: dest.Address, index: dest.Index, client: dest.Client}
-			if _, err := hex.Decode(entry.wire[:], []byte(dest.NodeID)); err != nil {
-				return err
-			}
+			entry.wire = dest.NodeID.Wire()
 			n.byAddress[dest.Address] = entry
 			n.byNode[entry.wire] = entry
 			n.byIndex[entry.index] = entry
@@ -360,13 +355,13 @@ func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*pack
 		return nil, "", r.refuseTCP(ctx, n, raw, nil, nil)
 	}
 	// Room for the two-byte prefix of a Link's IP message.
-	buffer := packetbuf.GetHeadroom(packet.HeaderSize+len(raw), 2)
-	frame := buffer.Data[:packet.HeaderSize+len(raw)]
+	buffer := packetbuf.GetHeadroom(wire.OverlayHeaderSize+len(raw), 2)
+	frame := buffer.Data[:wire.OverlayHeaderSize+len(raw)]
 	copy(frame, n.header[:])
 	copy(frame[40:56], destination.wire[:])
 	binary.BigEndian.PutUint64(frame[64:72], info.Flow)
-	copy(frame[packet.HeaderSize:], raw)
-	binary.BigEndian.PutUint16(frame[4:6], uint16(len(frame)-packet.HeaderSize))
+	copy(frame[wire.OverlayHeaderSize:], raw)
+	binary.BigEndian.PutUint16(frame[4:6], uint16(len(frame)-wire.OverlayHeaderSize))
 	buffer.Data = frame
 	return buffer, nextHop, nil
 }
@@ -450,7 +445,7 @@ func (r *Router) FromPeerOwnedBatch(ctx context.Context, peerID model.ID, owners
 // fromPeer forwards a transit frame with forward, which takes the caller's
 // buffer; its hop limits are decremented in place.
 func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, deliver Deliver, forward func(network, next model.ID)) error {
-	p, err := packet.ParseView(frame)
+	p, raw, err := wire.ParseOverlay(frame)
 	if err != nil {
 		return err
 	}
@@ -462,7 +457,6 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 	if !n.peers[peerID] {
 		return ErrPeer
 	}
-	raw := p.Payload
 	if len(raw) > n.mtu {
 		return ErrMTU
 	}
@@ -474,7 +468,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 	if !ok {
 		return ErrDestination
 	}
-	if p.Kind == packet.KindSessionReplay {
+	if p.Kind == wire.OverlaySessionReplay {
 		if len(raw) != 20 {
 			return errors.New("invalid session replay payload")
 		}
@@ -485,7 +479,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 			return nil
 		}
 		if p.HopLimit <= 1 {
-			return packet.ErrHopLimit
+			return wire.ErrHopLimit
 		}
 		nextHop, ok := n.next(destination.id, func() uint64 { return binary.BigEndian.Uint64(raw[:8]) })
 		if !ok {
@@ -512,7 +506,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 		return deliver(ctx, n.id, raw)
 	}
 	if p.HopLimit <= 1 {
-		return packet.ErrHopLimit
+		return wire.ErrHopLimit
 	}
 	nextHop, ok := n.next(destination.id, func() uint64 { flow, _ := packet.InspectIP(raw); return flow.Flow })
 	if !ok {
@@ -532,7 +526,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 		return r.refuseTCP(ctx, n, raw, source, destination)
 	}
 	frame[3]--
-	packet.DecrementIPHopLimit(frame[packet.HeaderSize:])
+	packet.DecrementIPHopLimit(frame[wire.OverlayHeaderSize:])
 	forward(n.id, nextHop)
 	return nil
 }
@@ -567,7 +561,7 @@ func (r *Router) RebuildHeader(header []byte, networkWire [16]byte, hopLimit uin
 	if source == nil || err != nil {
 		return false
 	}
-	packet.PutHeader(header, networkWire, source.wire, destination.wire, hopLimit, len(payload))
+	wire.PutOverlayHeader(header, networkWire, source.wire, destination.wire, hopLimit, len(payload))
 	return true
 }
 
@@ -686,7 +680,7 @@ func (n *network) mayRelay(peerID model.ID, source *node) bool {
 	if source.id == peerID {
 		return true
 	}
-	peer := n.byNode[wireID(peerID)]
+	peer := n.byNode[peerID.Wire()]
 	return peer == nil || !peer.client
 }
 

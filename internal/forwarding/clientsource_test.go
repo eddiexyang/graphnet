@@ -8,10 +8,10 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // A client neighbor never relays: every frame and stream it sends must carry
@@ -32,7 +32,7 @@ func TestClientNeighborCannotClaimAnotherSource(t *testing.T) {
 		}
 		b, cID, d := n.Nodes[1], n.Nodes[2], n.Nodes[3]
 		frame := func(source model.Node, kind uint8, payload []byte) []byte {
-			raw, err := packet.Packet{Header: packet.Header{Network: n.ID, Source: source.ID, Destination: cID.ID, HopLimit: packet.DefaultHopLimit, Epoch: s.Revision, Kind: kind}, Payload: payload}.MarshalBinary()
+			raw, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: source.ID.Wire(), Destination: cID.ID.Wire(), HopLimit: wire.DefaultHopLimit, Epoch: s.Revision, Kind: kind}, payload)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -43,7 +43,7 @@ func TestClientNeighborCannotClaimAnotherSource(t *testing.T) {
 		if client && !errors.Is(err, forwarding.ErrSource) || !client && err != nil {
 			t.Fatalf("client=%t: frame from D claiming B: %v", client, err)
 		}
-		replay := frame(b, packet.KindSessionReplay, make([]byte, 20))
+		replay := frame(b, wire.OverlaySessionReplay, make([]byte, 20))
 		if err := fromPeer(c, context.Background(), d.ID, replay); client && !errors.Is(err, forwarding.ErrSource) {
 			t.Fatalf("session replay from client D claiming B: %v", err)
 		}
@@ -65,5 +65,5 @@ func TestClientNeighborCannotClaimAnotherSource(t *testing.T) {
 }
 
 func forwardingRequest(network, source, destination model.ID, from, to string) streamproxy.Request {
-	return streamproxy.Request{Network: network, Source: source, Destination: destination, From: netip.MustParseAddrPort(from), To: netip.MustParseAddrPort(to), Hops: packet.DefaultHopLimit}
+	return streamproxy.Request{Network: network, Source: source, Destination: destination, From: netip.MustParseAddrPort(from), To: netip.MustParseAddrPort(to), Hops: wire.DefaultHopLimit}
 }

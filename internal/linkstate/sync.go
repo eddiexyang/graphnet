@@ -9,12 +9,12 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Reserve the envelope and the Link message byte; each JSON map entry needs
 // at most 56 bytes for a 32-character ID and a maximal uint64 sequence.
-const inventoryEntries = (packet.MaxFrame - 512) / 64
+const inventoryEntries = (wire.MaxOverlayFrame - 512) / 64
 
 // The digest is constant while the database is unchanged. On a mismatch,
 // inventories exchange origin sequences; only newer LSAs are transferred.

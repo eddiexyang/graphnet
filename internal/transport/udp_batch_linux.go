@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"unsafe"
 
+	"github.com/eddiexyang/graphnet/internal/wire"
 	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
@@ -188,7 +189,7 @@ func (d *Datagram) SendBatchParts(ctx context.Context, payloads, tails [][]byte)
 		if tails != nil {
 			size += len(tails[i])
 		}
-		if len(raw) == 0 || raw[0] < udpFirstKind || size > MaxMessage {
+		if len(raw) == 0 || raw[0] < udpFirstKind || size > wire.MaxMessage {
 			return errors.New("invalid UDP message size")
 		}
 	}
@@ -265,7 +266,7 @@ type udpPacketReader struct {
 
 func newUDPPacketReader(socket *net.UDPConn) *udpPacketReader {
 	r := &udpPacketReader{conn: ipv6.NewPacketConn(socket)}
-	size := MaxMessage + udpTokenSize + 1
+	size := wire.MaxMessage + udpTokenSize + 1
 	if raw, err := socket.SyscallConn(); err == nil {
 		_ = raw.Control(func(fd uintptr) {
 			// Readback support excludes older kernels with incomplete UDP GRO support.

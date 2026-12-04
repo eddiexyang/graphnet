@@ -331,21 +331,29 @@ func TestManagedServiceEnvBootstrapAndUpdateDelivery(t *testing.T) {
 		SHA256:  digest,
 		Size:    int64(len(payload)),
 	}
-	state, _ := db.Read()
-	if _, err := db.Update(state.Revision, func(s *model.State) error {
-		for i := range s.Agents {
-			if s.Agents[i].ID == agentID {
-				s.Agents[i].Update = &model.UpdateRequest{
-					ID:        updateID,
-					Source:    "server",
-					Asset:     asset,
-					CreatedAt: time.Now().UTC(),
+	// The running Agent's reports move the revision, so retry on conflict.
+	for {
+		state, _ := db.Read()
+		_, err := db.Update(state.Revision, func(s *model.State) error {
+			for i := range s.Agents {
+				if s.Agents[i].ID == agentID {
+					s.Agents[i].Update = &model.UpdateRequest{
+						ID:        updateID,
+						Source:    "server",
+						Asset:     asset,
+						CreatedAt: time.Now().UTC(),
+					}
 				}
 			}
+			return nil
+		})
+		if errors.Is(err, store.ErrConflict) {
+			continue
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
 	}
 	patchReq, _ := http.NewRequest("PATCH", listener.URL+"/api/v1/agents/"+string(agentID), strings.NewReader(`{"name":"systemd-node-updated"}`))
 	patchReq.Header.Set("Content-Type", "application/json")

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
+	"github.com/eddiexyang/graphnet/internal/wire"
 	"github.com/flynn/noise"
 )
 
@@ -21,9 +21,6 @@ const (
 	MaxMessages   = uint64(1) << 32
 	RenewMessages = 3 * (uint64(1) << 30)
 	MaxSessionAge = time.Hour
-	// Plaintext is a Link message: its type and, for data, at most a
-	// complete overlay frame. Peers enforce the same bound, so it stays.
-	MaxPlaintext = packet.MaxFrame + 3
 	// Overhead is a message's nonce, its sequence in 4 bytes, and its tag.
 	Overhead = NonceSize + 16
 	// NonceSize is the bytes of a message's sequence on the wire; a session
@@ -83,7 +80,7 @@ func (s *Session) Seal(plaintext []byte) ([]byte, error) {
 // SealAppend appends one encrypted message to dst. The caller owns dst and must
 // not overlap it with plaintext. Nonces and associated data remain session-owned.
 func (s *Session) SealAppend(dst, plaintext []byte) ([]byte, error) {
-	if len(plaintext) == 0 || len(plaintext) > MaxPlaintext {
+	if len(plaintext) == 0 || len(plaintext) > wire.MaxPlaintext {
 		return nil, errors.New("invalid encrypted message size")
 	}
 	s.sendMu.Lock()
@@ -108,7 +105,7 @@ func (s *Session) SealBatchAppend(dst, plaintexts [][]byte) error {
 	}
 	bytes := 0
 	for _, plaintext := range plaintexts {
-		if len(plaintext) == 0 || len(plaintext) > MaxPlaintext {
+		if len(plaintext) == 0 || len(plaintext) > wire.MaxPlaintext {
 			return errors.New("invalid encrypted message size")
 		}
 		bytes += len(plaintext)
@@ -159,7 +156,7 @@ func (s *Session) OpenInPlace(frame []byte) ([]byte, error) {
 	return s.open(frame[NonceSize:NonceSize], frame)
 }
 func (s *Session) open(dst, frame []byte) ([]byte, error) {
-	if len(frame) <= Overhead || len(frame) > MaxPlaintext+Overhead {
+	if len(frame) <= Overhead || len(frame) > wire.MaxPlaintext+Overhead {
 		return nil, errors.New("invalid encrypted frame size")
 	}
 	if time.Since(s.created) >= MaxSessionAge {
@@ -208,7 +205,7 @@ func (s *Session) OpenBatchInPlace(frames [][]byte) []error {
 	}
 	bytes := 0
 	for i, frame := range frames {
-		if len(frame) <= Overhead || len(frame) > MaxPlaintext+Overhead {
+		if len(frame) <= Overhead || len(frame) > wire.MaxPlaintext+Overhead {
 			frames[i] = nil
 			errs[i] = errors.New("invalid encrypted frame size")
 			continue
@@ -346,7 +343,7 @@ func (s *Session) NewSubstreamCipher(streamID uint64) (*SubstreamCipher, error) 
 // Callers serialize writes on one SubstreamCipher.
 func (c *SubstreamCipher) SealRecordInPlace(dst []byte, kind byte, body []byte) ([]byte, error) {
 	plainLen := 1 + len(body)
-	if plainLen > MaxPlaintext {
+	if plainLen > wire.MaxPlaintext {
 		return nil, errors.New("invalid substream record size")
 	}
 	if c.sendSeq >= MaxMessages-1 || time.Since(c.session.created) >= MaxSessionAge {
@@ -386,7 +383,7 @@ func (c *SubstreamCipher) UndoSealN(n uint64) {
 // OpenInPlace authenticates and decrypts frame in place, returning the record
 // kind and body slice aliasing frame. Callers serialize reads on one SubstreamCipher.
 func (c *SubstreamCipher) OpenInPlace(frame []byte) (byte, []byte, error) {
-	if len(frame) < 1+SubstreamTagSize || len(frame) > MaxPlaintext+SubstreamTagSize {
+	if len(frame) < 1+SubstreamTagSize || len(frame) > wire.MaxPlaintext+SubstreamTagSize {
 		return 0, nil, errors.New("invalid substream ciphertext size")
 	}
 	if time.Since(c.session.created) >= MaxSessionAge {

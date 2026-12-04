@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/transport"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 func TestUDPPunchAcrossPortRestrictedConeAndBlockAllFirewall(t *testing.T) {
@@ -223,10 +223,10 @@ func TestUDPPunchAcrossPortRestrictedConeAndBlockAllFirewall(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	payloadA := make([]byte, packet.HeaderSize+16)
-	copy(payloadA[packet.HeaderSize:], "from-A")
-	payloadB := make([]byte, packet.HeaderSize+16)
-	copy(payloadB[packet.HeaderSize:], "from-B")
+	payloadA := make([]byte, wire.OverlayHeaderSize+16)
+	copy(payloadA[wire.OverlayHeaderSize:], "from-A")
+	payloadB := make([]byte, wire.OverlayHeaderSize+16)
+	copy(payloadB[wire.OverlayHeaderSize:], "from-B")
 
 	deadline := time.Now().Add(6 * time.Second)
 	for {
@@ -358,8 +358,8 @@ func TestTCPPunchIgnoresDirectDialStarvation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	payload := make([]byte, packet.HeaderSize+16)
-	copy(payload[packet.HeaderSize:], "tcp-punch-ok")
+	payload := make([]byte, wire.OverlayHeaderSize+16)
+	copy(payload[wire.OverlayHeaderSize:], "tcp-punch-ok")
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		if err := mA.Send(ctx, netID, nodeB, payload); err == nil {

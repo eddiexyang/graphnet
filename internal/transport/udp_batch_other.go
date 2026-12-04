@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 type udpBatchSocket struct{}
@@ -38,7 +40,7 @@ func (d *Datagram) SendBatch(ctx context.Context, payloads [][]byte) error {
 		return errors.New("invalid UDP batch size")
 	}
 	for _, raw := range payloads {
-		if len(raw) == 0 || len(raw) > MaxMessage || raw[0] < udpFirstKind {
+		if len(raw) == 0 || len(raw) > wire.MaxMessage || raw[0] < udpFirstKind {
 			return errors.New("invalid UDP message size")
 		}
 	}
@@ -52,7 +54,7 @@ func (d *Datagram) SendBatch(ctx context.Context, payloads [][]byte) error {
 
 type udpPacketReader struct {
 	socket  *net.UDPConn
-	buffer  [MaxMessage + udpTokenSize + 1]byte
+	buffer  [wire.MaxMessage + udpTokenSize + 1]byte
 	control [256]byte
 }
 

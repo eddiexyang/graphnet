@@ -3,7 +3,7 @@ package packetbuf
 import (
 	"testing"
 
-	"github.com/eddiexyang/graphnet/internal/packet"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Storage returns to the pool only when its last owner releases it.
@@ -40,7 +40,7 @@ func TestAdvanceKeepsHeadroom(t *testing.T) {
 // A full-size frame with its message byte and crypto overhead fits the frame
 // class, which wastes far less than the 16 KiB class.
 func TestFrameClass(t *testing.T) {
-	b := Get(packet.MaxFrame + 1 + 24)
+	b := Get(wire.MaxOverlayFrame + 1 + 24)
 	if len(b.storage) != FrameSize {
 		t.Fatalf("frame of %d bytes uses %d bytes of storage", len(b.Data), len(b.storage))
 	}

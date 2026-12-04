@@ -4,6 +4,8 @@ package model
 import (
 	"net/netip"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 const (
@@ -15,7 +17,7 @@ const (
 	DefaultMTU = 1500 - 48 - 30
 	// MinMTU is IPv6's minimum.
 	MinMTU       = 1280
-	MaxMTU       = 9000
+	MaxMTU       = wire.MaxIPPacket
 	MaxNodes     = 10000
 	MaxEdges     = 100000
 	MaxEndpoints = 64

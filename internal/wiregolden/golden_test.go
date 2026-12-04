@@ -22,11 +22,11 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/peer"
 	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/transport"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 var update = flag.Bool("update", false, "rewrite testdata/golden.txt")
@@ -399,7 +399,7 @@ func TestUDPCarrier(t *testing.T) {
 // TestEncoders pins pure encoders above the Link.
 func TestEncoders(t *testing.T) {
 	var s samples
-	frame, err := packet.Packet{Header: packet.Header{Kind: packet.KindSessionReplay, Network: networkID, Source: initiatorID, Destination: responderID, HopLimit: 32, Epoch: 1, Flow: 2, Sequence: 3}, Payload: []byte("0123456789abcdef0123")}.AppendBinary(nil)
+	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Kind: wire.OverlaySessionReplay, Network: networkID.Wire(), Source: initiatorID.Wire(), Destination: responderID.Wire(), HopLimit: 32, Epoch: 1, Flow: 2, Sequence: 3}, []byte("0123456789abcdef0123"))
 	if err != nil {
 		t.Fatal(err)
 	}

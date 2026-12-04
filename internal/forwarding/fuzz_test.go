@@ -10,6 +10,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // A neighbor chooses every byte of the frames it sends, and a masked frame's
@@ -27,13 +28,13 @@ func FuzzFromPeer(f *testing.F) {
 		f.Fatal(err)
 	}
 	ip := packet.UDP(netipPort(n.Nodes[0].Address, 1), netipPort(n.Nodes[2].Address, 2), []byte("payload"))
-	frame, _ := (packet.Packet{Header: packet.Header{Network: n.ID, Source: n.Nodes[0].ID, Destination: n.Nodes[2].ID, HopLimit: 9}, Payload: ip}).MarshalBinary()
+	frame, _ := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: n.Nodes[0].ID.Wire(), Destination: n.Nodes[2].ID.Wire(), HopLimit: 9}, ip)
 	f.Add(frame)
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		fromPeer(r, context.Background(), n.Nodes[0].ID, raw)
-		if len(raw) > packet.HeaderSize {
-			var header [packet.HeaderSize]byte
-			r.RebuildHeader(header[:], [16]byte(raw[8:24]), raw[3], raw[packet.HeaderSize:])
+		if len(raw) > wire.OverlayHeaderSize {
+			var header [wire.OverlayHeaderSize]byte
+			r.RebuildHeader(header[:], [16]byte(raw[8:24]), raw[3], raw[wire.OverlayHeaderSize:])
 		}
 	})
 }

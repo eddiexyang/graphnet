@@ -26,6 +26,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
+	"github.com/eddiexyang/graphnet/internal/wire"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -423,7 +424,7 @@ func (r *DataPlane) readTunnel(network model.ID, device *runtimeTunnel) {
 		r.readTunnelPackets(network, device, 1, 65535, owned.ReadOwnedOffloadBatch)
 		return
 	}
-	buffer := make([]byte, packet.MaxPayload+1)
+	buffer := make([]byte, wire.MaxIPPacket+1)
 	for {
 		n, err := device.Read(buffer)
 		if err == nil && n == 0 {
@@ -491,7 +492,7 @@ func (r *DataPlane) readTunnelBatch(network model.ID, device *runtimeTunnel, bat
 			})
 		return
 	}
-	r.readTunnelPackets(network, device, batch.BatchSize(), packet.MaxPayload+1,
+	r.readTunnelPackets(network, device, batch.BatchSize(), wire.MaxIPPacket+1,
 		func(buffers [][]byte, sizes, _ []int, _ []*stack.PacketBuffer) (int, error) {
 			return batch.ReadBatch(buffers, sizes)
 		})
@@ -515,7 +516,7 @@ func (r *DataPlane) readTunnelPackets(network model.ID, device *runtimeTunnel, b
 	// TCP offload may return one coalesced packet. Other slots are MTU sized.
 	buffers[0] = make([]byte, firstBufferSize)
 	for i := 1; i < batchSize; i++ {
-		buffers[i] = make([]byte, packet.MaxPayload+1)
+		buffers[i] = make([]byte, wire.MaxIPPacket+1)
 	}
 
 	for {

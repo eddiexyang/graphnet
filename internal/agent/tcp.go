@@ -18,6 +18,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
+	"github.com/eddiexyang/graphnet/internal/wire"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -603,7 +604,7 @@ func (r *DataPlane) acceptTCP(parent context.Context, network, remote model.ID, 
 // hopLimit answers the source of a stream whose hop limit ended at this relay
 // with ICMP Time Exceeded, and reports it as ErrHopLimit; other errors pass.
 func (r *DataPlane) hopLimit(ctx context.Context, state *runtimeState, request streamproxy.Request, err error) error {
-	if !errors.Is(err, packet.ErrHopLimit) {
+	if !errors.Is(err, wire.ErrHopLimit) {
 		return err
 	}
 	_ = state.router.TCPTimeExceeded(ctx, request)

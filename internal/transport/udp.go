@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 const (
@@ -277,7 +278,7 @@ func (h *UDP) receivePackets(socket *net.UDPConn, packets []udpPacket) {
 	for _, p := range packets {
 		raw, remote := p.raw, p.remote
 		n := len(raw)
-		if n <= udpTokenSize || n > MaxMessage+udpTokenSize {
+		if n <= udpTokenSize || n > wire.MaxMessage+udpTokenSize {
 			continue
 		}
 		remoteAddr := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
@@ -398,7 +399,7 @@ func (d *Datagram) Close() error {
 	return nil
 }
 func (d *Datagram) Send(ctx context.Context, payload []byte) error {
-	if len(payload) == 0 || len(payload) > MaxMessage || payload[0] < udpFirstKind {
+	if len(payload) == 0 || len(payload) > wire.MaxMessage || payload[0] < udpFirstKind {
 		return errors.New("invalid UDP message size")
 	}
 	select {

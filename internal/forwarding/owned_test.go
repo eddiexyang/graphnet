@@ -7,10 +7,10 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // A transit Node forwards a frame it owns in the same buffer, with both hop
@@ -74,10 +74,10 @@ func TestOwnedTransitForwardsInPlace(t *testing.T) {
 	if sent != owner || &sent.Data[0] != &data[0] {
 		t.Fatal("transit did not forward its own buffer")
 	}
-	if sent.Data[3] != frame[3]-1 || sent.Data[packet.HeaderSize+8] != frame[packet.HeaderSize+8]-1 {
-		t.Fatalf("hop limits %d/%d, want %d/%d", sent.Data[3], sent.Data[packet.HeaderSize+8], frame[3]-1, frame[packet.HeaderSize+8]-1)
+	if sent.Data[3] != frame[3]-1 || sent.Data[wire.OverlayHeaderSize+8] != frame[wire.OverlayHeaderSize+8]-1 {
+		t.Fatalf("hop limits %d/%d, want %d/%d", sent.Data[3], sent.Data[wire.OverlayHeaderSize+8], frame[3]-1, frame[wire.OverlayHeaderSize+8]-1)
 	}
-	if binary.BigEndian.Uint16(sent.Data[packet.HeaderSize+10:]) == binary.BigEndian.Uint16(frame[packet.HeaderSize+10:]) {
+	if binary.BigEndian.Uint16(sent.Data[wire.OverlayHeaderSize+10:]) == binary.BigEndian.Uint16(frame[wire.OverlayHeaderSize+10:]) {
 		t.Fatal("IPv4 checksum not updated")
 	}
 	sent.Release()

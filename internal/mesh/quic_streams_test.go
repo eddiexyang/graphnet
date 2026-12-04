@@ -15,11 +15,11 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/mesh"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/transport"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 func newQUICStreamFixture(t *testing.T, seedOffset byte, quicOpts transport.QUICOptions, onPacket func([]byte), onStream mesh.StreamHandler) (*mesh.Mesh, *mesh.Mesh, model.ID, model.ID, model.ID) {
@@ -219,7 +219,7 @@ func TestQUICStreamsBackpressureIsolationAndPackets(t *testing.T) {
 	}
 
 	// Send 32 non-IP overlay frames on the dedicated packet substream.
-	frame := make([]byte, packet.HeaderSize+64)
+	frame := make([]byte, wire.OverlayHeaderSize+64)
 	frame[6] = 2 // non-KindIP overlay frame
 	for range 32 {
 		if err := meshB.Send(ctx, netID, nodeA, frame); err != nil {

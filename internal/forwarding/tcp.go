@@ -2,7 +2,6 @@ package forwarding
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"net/netip"
 
@@ -10,6 +9,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // TCPIngress validates local access packets before the userspace TCP stack sees
@@ -48,8 +48,6 @@ func (r *Router) tcpIngress(networkID model.ID, raw []byte, segmentSize int) err
 	}
 	return nil
 }
-
-func wireID(id model.ID) (out [16]byte) { hex.Decode(out[:], []byte(id)); return }
 
 // NextHop returns the neighbor that carries traffic to destination, or local
 // when this Agent delivers it.
@@ -107,7 +105,7 @@ func (r *Router) TCPAdmits(networkID, nodeID model.ID, ip netip.Addr) bool {
 	if n == nil {
 		return false
 	}
-	return n.admits(n.byNode[wireID(nodeID)], ip)
+	return n.admits(n.byNode[nodeID.Wire()], ip)
 }
 
 // AdmitsLocal reports whether this Agent's Node in networkID still admits ip.
@@ -142,7 +140,7 @@ func (r *Router) TCPRequest(networkID model.ID, from, to netip.AddrPort, hops ui
 		return streamproxy.Request{}, err
 	}
 	if hops == 0 {
-		hops = packet.DefaultHopLimit
+		hops = wire.DefaultHopLimit
 	}
 	request := streamproxy.Request{Network: networkID, Source: source.id, Destination: dest.id, From: from, To: to, Hops: hops, Seq: seq}
 	return request, request.Validate()
@@ -171,7 +169,7 @@ func (r *Router) TCPRoute(request streamproxy.Request, ingress model.ID) (next m
 	if ingress != "" && !n.peers[ingress] {
 		return "", false, ErrPeer
 	}
-	source, dest := n.byNode[wireID(request.Source)], n.byNode[wireID(request.Destination)]
+	source, dest := n.byNode[request.Source.Wire()], n.byNode[request.Destination.Wire()]
 	if !n.admits(source, request.From.Addr()) || ingress != "" && (source.id == n.self.ID || !n.mayRelay(ingress, source)) {
 		return "", false, ErrSource
 	}
@@ -186,7 +184,7 @@ func (r *Router) TCPRoute(request streamproxy.Request, ingress model.ID) (next m
 		return "", false, ErrUnreachable
 	}
 	if request.Hops <= 1 {
-		return "", false, packet.ErrHopLimit
+		return "", false, wire.ErrHopLimit
 	}
 	if next == ingress {
 		return "", false, ErrUnreachable
@@ -232,7 +230,7 @@ func (r *Router) TCPOutput(ctx context.Context, networkID model.ID, raw []byte) 
 	if r.carriesTCP(networkID, next) {
 		return r.refuseTCP(ctx, n, raw, nil, nil)
 	}
-	frame, err := (packet.Packet{Header: packet.Header{Network: networkID, Source: source.id, Destination: dest.id, HopLimit: packet.DefaultHopLimit}, Payload: raw}).MarshalBinary()
+	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: networkID.Wire(), Source: source.wire, Destination: dest.wire, HopLimit: wire.DefaultHopLimit}, raw)
 	if err != nil {
 		return err
 	}

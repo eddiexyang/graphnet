@@ -11,9 +11,8 @@ import (
 func FuzzPacketParsers(f *testing.F) {
 	f.Add(UDP(netip.MustParseAddrPort("10.0.0.1:1"), netip.MustParseAddrPort("10.0.0.2:2"), []byte("payload")))
 	f.Add(UDP(netip.MustParseAddrPort("[fd00::1]:1"), netip.MustParseAddrPort("[fd00::2]:2"), []byte("payload")))
-	f.Add(make([]byte, HeaderSize+20))
+	f.Add(make([]byte, 40))
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		ParseView(raw)
 		IsTCP(raw)
 		TCPFlow(raw)
 		TCPHeaderLength(raw)

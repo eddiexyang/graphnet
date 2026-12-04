@@ -16,6 +16,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/transport"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Message kinds are at least 0x41, so that no datagram transport mistakes
@@ -244,7 +245,7 @@ func (c *Channel) SendBatch(ctx context.Context, payloads [][]byte) error {
 	}
 	needed := 0
 	for _, payload := range payloads {
-		if len(payload) == 0 || len(payload) > secure.MaxPlaintext {
+		if len(payload) == 0 || len(payload) > wire.MaxPlaintext {
 			return errors.New("invalid peer message size")
 		}
 		needed += headroom + 1 + secure.Overhead + len(payload)

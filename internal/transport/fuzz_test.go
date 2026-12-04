@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // STUN replies arrive on the shared data socket from anyone.
@@ -60,7 +62,7 @@ func FuzzStreamReceive(f *testing.F) {
 				if err != nil {
 					break
 				}
-				if len(message) == 0 || len(message) > MaxMessage || !masked && !bytes.Contains(raw, message) {
+				if len(message) == 0 || len(message) > wire.MaxMessage || !masked && !bytes.Contains(raw, message) {
 					t.Fatal("stream returned an invalid message")
 				}
 			}

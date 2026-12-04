@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/wire"
 	"golang.org/x/crypto/chacha20"
 )
 
@@ -137,7 +138,7 @@ func (s *Stream) SendFramedBatch(ctx context.Context, frames []byte) (err error)
 			return errors.New("truncated transport frame prefix")
 		}
 		size := int(binary.BigEndian.Uint32(frames[offset:]))
-		if size == 0 || size > MaxMessage || size > len(frames)-offset-4 {
+		if size == 0 || size > wire.MaxMessage || size > len(frames)-offset-4 {
 			return errors.New("invalid transport frame size")
 		}
 		count++
@@ -240,7 +241,7 @@ func (s *Stream) SendFramedParts(ctx context.Context, parts [][]byte, frames int
 				return errors.New("truncated transport frame prefix")
 			}
 			fSize := int(binary.BigEndian.Uint32(body[offset:]))
-			if fSize == 0 || fSize > MaxMessage || fSize > len(body)-offset-4 {
+			if fSize == 0 || fSize > wire.MaxMessage || fSize > len(body)-offset-4 {
 				return errors.New("invalid transport frame size")
 			}
 			s.maskFrameInPlace(body[offset : offset+4+fSize])
@@ -256,7 +257,7 @@ func (s *Stream) SendBatch(ctx context.Context, messages [][]byte) (err error) {
 	}
 	size := 0
 	for _, data := range messages {
-		if len(data) == 0 || len(data) > MaxMessage {
+		if len(data) == 0 || len(data) > wire.MaxMessage {
 			return errors.New("invalid transport message size")
 		}
 		size += 4 + len(data)
@@ -381,7 +382,7 @@ func (s *Stream) receive(ctx context.Context, limit int) (out []*packetbuf.Buffe
 				s.recvCipher.XORKeyStream(prefix[:], prefix[:])
 			}
 			size := binary.BigEndian.Uint32(prefix[:])
-			if size == 0 || size > MaxMessage {
+			if size == 0 || size > wire.MaxMessage {
 				return nil, fmt.Errorf("invalid transport frame size %d", size)
 			}
 			s.pendingSize = size

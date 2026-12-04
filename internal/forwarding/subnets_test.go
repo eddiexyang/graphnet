@@ -9,9 +9,9 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 func ipv4(src, dst string) []byte {
@@ -63,7 +63,7 @@ func TestAdvertisedSubnetForwarding(t *testing.T) {
 	if err := routers[c].FromTunnel(ctx, n.ID, ipv4("192.168.11.7", "10.42.0.1")); !errors.Is(err, forwarding.ErrSource) {
 		t.Fatalf("spoofed external source admitted: %v", err)
 	}
-	forged, err := (packet.Packet{Header: packet.Header{Network: n.ID, Source: c, Destination: a, HopLimit: 16, Epoch: state.Revision}, Payload: ipv4("192.168.11.7", "10.42.0.1")}).MarshalBinary()
+	forged, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: c.Wire(), Destination: a.Wire(), HopLimit: 16, Epoch: state.Revision}, ipv4("192.168.11.7", "10.42.0.1"))
 	if err != nil {
 		t.Fatal(err)
 	}

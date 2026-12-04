@@ -14,6 +14,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 const (
@@ -124,7 +125,7 @@ type Options struct {
 // Headers rebuilds the packet header an IP message does not carry from the
 // active forwarding table.
 type Headers interface {
-	// Rebuild writes the packet header into header[:packet.HeaderSize] for
+	// Rebuild writes the packet header into header[:wire.OverlayHeaderSize] for
 	// payload, or reports that its addresses have no admitted owners.
 	Rebuild(header []byte, network [16]byte, hopLimit uint8, payload []byte) bool
 }
@@ -389,7 +390,7 @@ func (l *Link) LinkStateLost() uint64 { return l.linkStateLost.Load() }
 
 // SendLinkState queues one advertisement without blocking.
 func (l *Link) SendLinkState(payload []byte) bool {
-	if !l.linkStateReady.Load() || len(payload)+1 > packet.MaxFrame {
+	if !l.linkStateReady.Load() || len(payload)+1 > wire.MaxOverlayFrame {
 		return false
 	}
 	select {
@@ -464,7 +465,7 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 		return errors.New("invalid overlay batch size")
 	}
 	for _, frame := range frames {
-		if len(frame) <= packet.HeaderSize || len(frame) > packet.MaxFrame {
+		if len(frame) <= wire.OverlayHeaderSize || len(frame) > wire.MaxOverlayFrame {
 			return errors.New("invalid overlay frame size")
 		}
 	}
@@ -483,7 +484,7 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 	limit := min(len(frames), len(l.data)-l.dataCount)
 	tcpBacked := l.tcpBacked()
 	for i, frame := range frames[:limit] {
-		if tcpBacked && frame[6] == packet.KindIP && packet.IsTCP(frame[packet.HeaderSize:]) {
+		if tcpBacked && frame[6] == wire.OverlayIP && packet.IsTCP(frame[wire.OverlayHeaderSize:]) {
 			l.tcpPackets.Add(1)
 			if owners != nil {
 				owners[i].Release()
@@ -492,14 +493,14 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 			continue
 		}
 		size := len(frame) + 1
-		if frame[6] == packet.KindIP {
-			size = len(frame) - packet.HeaderSize + 2
+		if frame[6] == wire.OverlayIP {
+			size = len(frame) - wire.OverlayHeaderSize + 2
 		}
 		if tcpBacked && l.dataBytes+size > tcpQueueBytes {
 			break
 		}
 		var buffer *packetbuf.Buffer
-		if frame[6] == packet.KindIP {
+		if frame[6] == wire.OverlayIP {
 			buffer = ipFrame(frame, owners, i)
 		} else if owners != nil && owners[i].PrependByte(dataMessage) {
 			buffer = owners[i]
@@ -534,14 +535,14 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 func ipFrame(frame []byte, owners []*packetbuf.Buffer, i int) *packetbuf.Buffer {
 	if owners != nil {
 		buffer := owners[i]
-		buffer.Data[packet.HeaderSize-2] = ipMessage
-		buffer.Data[packet.HeaderSize-1] = frame[3]
-		buffer.Data = buffer.Data[packet.HeaderSize-2:]
+		buffer.Data[wire.OverlayHeaderSize-2] = ipMessage
+		buffer.Data[wire.OverlayHeaderSize-1] = frame[3]
+		buffer.Data = buffer.Data[wire.OverlayHeaderSize-2:]
 		return buffer
 	}
-	buffer := packetbuf.Get(len(frame) - packet.HeaderSize + 2)
+	buffer := packetbuf.Get(len(frame) - wire.OverlayHeaderSize + 2)
 	buffer.Data[0], buffer.Data[1] = ipMessage, frame[3]
-	copy(buffer.Data[2:], frame[packet.HeaderSize:])
+	copy(buffer.Data[2:], frame[wire.OverlayHeaderSize:])
 	return buffer
 }
 
@@ -733,7 +734,7 @@ func (l *Link) readLoop() {
 			}
 		case dataMessage:
 			// IP packets only arrive as ipMessage.
-			if len(raw) <= packet.HeaderSize+1 || len(raw) > packet.MaxFrame+1 || raw[1+6] == packet.KindIP {
+			if len(raw) <= wire.OverlayHeaderSize+1 || len(raw) > wire.MaxOverlayFrame+1 || raw[1+6] == wire.OverlayIP {
 				return
 			}
 			l.rx.Add(uint64(len(raw) - 1))
@@ -744,16 +745,16 @@ func (l *Link) readLoop() {
 				flush()
 			}
 		case ipMessage:
-			if len(raw) <= 2 || len(raw)-2 > packet.MaxPayload {
+			if len(raw) <= 2 || len(raw)-2 > wire.MaxIPPacket {
 				return
 			}
-			buffer := packetbuf.Get(packet.HeaderSize + len(raw) - 2)
-			if !l.headers.Rebuild(buffer.Data[:packet.HeaderSize], l.networkWire, raw[1], raw[2:]) {
+			buffer := packetbuf.Get(wire.OverlayHeaderSize + len(raw) - 2)
+			if !l.headers.Rebuild(buffer.Data[:wire.OverlayHeaderSize], l.networkWire, raw[1], raw[2:]) {
 				buffer.Release()
 				l.dropped.Add(1)
 				continue
 			}
-			copy(buffer.Data[packet.HeaderSize:], raw[2:])
+			copy(buffer.Data[wire.OverlayHeaderSize:], raw[2:])
 			l.rx.Add(uint64(len(buffer.Data)))
 			ready[count] = buffer
 			count++
@@ -979,7 +980,7 @@ func (l *Link) writeLoop() {
 			case raw[0] == dataMessage, raw[0] == streamMessage:
 				l.tx.Add(uint64(len(raw) - 1))
 			case raw[0] == ipMessage:
-				l.tx.Add(uint64(len(raw) - 2 + packet.HeaderSize))
+				l.tx.Add(uint64(len(raw) - 2 + wire.OverlayHeaderSize))
 			}
 			messages[i] = nil
 			owners[i].Release()

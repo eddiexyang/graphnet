@@ -16,6 +16,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/transport"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // The receiver exposes only the original single-message transport API.
@@ -249,7 +250,7 @@ func TestPacketChannelBatchWithLegacyReceiver(t *testing.T) {
 						if i == 0 {
 							size = 9 // Control messages share the packet channel.
 						} else if i == count-1 {
-							size = secure.MaxPlaintext
+							size = wire.MaxPlaintext
 						}
 						payloads[i] = bytes.Repeat([]byte{byte(i%0x7f + 1)}, size)
 						originals[i] = bytes.Clone(payloads[i])

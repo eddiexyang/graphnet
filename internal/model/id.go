@@ -16,6 +16,12 @@ func NewID() ID {
 	return ID(hex.EncodeToString(b[:]))
 }
 
+// Wire returns the 16 bytes that id encodes. id must be valid.
+func (id ID) Wire() (out [16]byte) {
+	hex.Decode(out[:], []byte(id))
+	return out
+}
+
 func (id ID) Validate() error {
 	if len(id) != 32 {
 		return fmt.Errorf("invalid ID %q: want 32 lowercase hex digits", id)

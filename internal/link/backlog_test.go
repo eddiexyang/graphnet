@@ -3,10 +3,11 @@ package link
 import (
 	"context"
 	"errors"
-	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
-	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"testing"
+
+	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 func TestTCPBacklogOwnershipAndDrain(t *testing.T) {
@@ -21,7 +22,7 @@ func TestTCPBacklogOwnershipAndDrain(t *testing.T) {
 			}
 			err := l.SendOwnedBatch(context.Background(), owners)
 			// Each zero frame is an IP packet, queued as an IP message.
-			size := 4096 - packet.HeaderSize + 2
+			size := 4096 - wire.OverlayHeaderSize + 2
 			want := 128
 			if l.tcpBacked() {
 				want = tcpQueueBytes / size

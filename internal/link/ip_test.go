@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // pipeChannel is one end of an in-memory Channel pair that records every
@@ -94,22 +94,17 @@ func (testHeaders) Rebuild(header []byte, network [16]byte, hop uint8, payload [
 	if payload[0] == 0xff {
 		return false
 	}
-	frame, _ := (packet.Packet{Header: packet.Header{Network: testNetwork, Source: testSource, Destination: testDest, HopLimit: hop}, Payload: payload}).MarshalBinary()
+	frame, _ := wire.AppendOverlay(nil, wire.OverlayHeader{Network: testNetwork.Wire(), Source: testSource.Wire(), Destination: testDest.Wire(), HopLimit: hop}, payload)
 	if [16]byte(frame[8:24]) != network {
 		return false
 	}
-	copy(header, frame[:packet.HeaderSize])
+	copy(header, frame[:wire.OverlayHeaderSize])
 	return true
-}
-
-func wire(id model.ID) (out [16]byte) {
-	frame, _ := (packet.Packet{Header: packet.Header{Network: id, Source: id, Destination: id, HopLimit: 1}, Payload: []byte{0}}).MarshalBinary()
-	return [16]byte(frame[8:24])
 }
 
 func testFrame(t *testing.T, payload []byte) []byte {
 	t.Helper()
-	frame, err := (packet.Packet{Header: packet.Header{Network: testNetwork, Source: testSource, Destination: testDest, HopLimit: 9, Epoch: 7, Flow: 5, Sequence: 3}, Payload: payload}).MarshalBinary()
+	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: testNetwork.Wire(), Source: testSource.Wire(), Destination: testDest.Wire(), HopLimit: 9, Epoch: 7, Flow: 5, Sequence: 3}, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +138,7 @@ func receiveFrame(t *testing.T, l *Link) []byte {
 // receivers ignore, are zero.
 func wantRebuilt(sent []byte) []byte {
 	want := bytes.Clone(sent)
-	clear(want[56:packet.HeaderSize])
+	clear(want[56:wire.OverlayHeaderSize])
 	return want
 }
 
@@ -172,6 +167,12 @@ func TestIPFraming(t *testing.T) {
 			if len(full) != 0 || len(ip) != 1 || !bytes.Equal(ip[0], append([]byte{ipMessage, 9}, payload...)) {
 				t.Fatalf("%s sent full=%x ip=%x", name, full, ip)
 			}
+		}
+		// The writer counts tx after the send returns, which can be after the
+		// peer has already received the message.
+		deadline := time.Now().Add(time.Second)
+		for dialer.tx.Load() != uint64(len(frame)) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
 		}
 		if dialer.tx.Load() != uint64(len(frame)) || acceptor.rx.Load() != uint64(len(frame)) {
 			t.Fatal("IP messages not counted as their full frame size")
@@ -214,7 +215,7 @@ func TestIPOwnedFramesInPlace(t *testing.T) {
 	headroom := packetbuf.GetHeadroom(len(frame), 1)
 	copy(headroom.Data, frame)
 	plain := packetbuf.Wrap(bytes.Clone(frame))
-	storage := []*byte{&headroom.Data[packet.HeaderSize], &plain.Data[packet.HeaderSize]}
+	storage := []*byte{&headroom.Data[wire.OverlayHeaderSize], &plain.Data[wire.OverlayHeaderSize]}
 	if err := l.SendOwnedBatch(context.Background(), []*packetbuf.Buffer{headroom, plain}); err != nil {
 		t.Fatal(err)
 	}

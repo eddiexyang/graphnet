@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 type gatherConn struct {
@@ -115,7 +117,7 @@ func TestStreamFramedBatchRejectsMalformedInputBeforeWrite(t *testing.T) {
 	defer b.Close()
 	conn := &countedWriteConn{Conn: a}
 	sender := NewStream(conn)
-	for _, frames := range [][]byte{nil, {0}, {0, 0, 0, 0}, {0, 0, 0, 2, 1}, binary.BigEndian.AppendUint32(nil, MaxMessage+1), bytes.Repeat([]byte{0, 0, 0, 1, 1}, 129)} {
+	for _, frames := range [][]byte{nil, {0}, {0, 0, 0, 0}, {0, 0, 0, 2, 1}, binary.BigEndian.AppendUint32(nil, wire.MaxMessage+1), bytes.Repeat([]byte{0, 0, 0, 1, 1}, 129)} {
 		if err := sender.SendFramedBatch(context.Background(), frames); err == nil {
 			t.Fatal("invalid framed input accepted")
 		}

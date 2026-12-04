@@ -3,10 +3,11 @@ package transport
 import (
 	"context"
 	"errors"
-	"github.com/eddiexyang/graphnet/internal/sockets"
 	"io"
 	"net"
 	"net/netip"
+
+	"github.com/eddiexyang/graphnet/internal/sockets"
 )
 
 // Wildcard endpoints must cover both address families even on kernels that do

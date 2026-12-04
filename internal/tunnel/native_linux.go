@@ -6,11 +6,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"io"
 	"net"
 	"os"
 	"sync"
+
+	"github.com/eddiexyang/graphnet/internal/packetbuf"
 
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/vishvananda/netlink"

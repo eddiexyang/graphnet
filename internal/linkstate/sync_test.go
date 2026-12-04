@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 func TestSyncRepairsLostChangeBeforeFullRefresh(t *testing.T) {
@@ -98,7 +98,7 @@ func TestSyncInventoryChunks(t *testing.T) {
 	seen := map[model.ID]bool{}
 	var previous model.ID
 	for i, raw := range chunks {
-		if len(raw)+1 > packet.MaxFrame {
+		if len(raw)+1 > wire.MaxOverlayFrame {
 			t.Fatalf("oversized inventory: %d", len(raw))
 		}
 		var m syncMessage

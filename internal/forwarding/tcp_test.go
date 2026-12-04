@@ -11,9 +11,9 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 func TestTCPStreamAdmissionAndRoutes(t *testing.T) {
@@ -84,7 +84,7 @@ func TestTCPPacketsAndTransitIntercept(t *testing.T) {
 	}
 	raw := ipv4("10.42.0.1", "10.42.0.3")
 	raw[9] = 6
-	frame, err := (packet.Packet{Header: packet.Header{Network: n.ID, Source: a, Destination: c, HopLimit: 10}, Payload: raw}).MarshalBinary()
+	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: a.Wire(), Destination: c.Wire(), HopLimit: 10}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}

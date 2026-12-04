@@ -11,6 +11,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/transport"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Substream carries length-framed, AEAD-authenticated records on one ordered
@@ -229,7 +230,7 @@ func (s *Substream) ReceiveOwnedRecord() (byte, []byte, *packetbuf.Buffer, error
 
 	if s.pending == nil {
 		size := int(binary.BigEndian.Uint32(s.hdr[:]))
-		if size < 1+secure.SubstreamTagSize || size > secure.MaxPlaintext+secure.SubstreamTagSize {
+		if size < 1+secure.SubstreamTagSize || size > wire.MaxPlaintext+secure.SubstreamTagSize {
 			s.hdrRead = 0
 			return 0, nil, nil, errors.New("invalid substream frame size")
 		}

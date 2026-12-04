@@ -8,9 +8,9 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Every hop carries only the hop limit and IP packet, as a Link does.
@@ -33,10 +33,10 @@ func TestRebuildHeaderRoutesFrames(t *testing.T) {
 		r, err := forwarding.New(snapshot, func(ctx context.Context, network, next model.ID, frame []byte) error {
 			hops++
 			rebuilt := make([]byte, len(frame))
-			if !routers[next].RebuildHeader(rebuilt, [16]byte(frame[8:24]), frame[3], frame[packet.HeaderSize:]) {
+			if !routers[next].RebuildHeader(rebuilt, [16]byte(frame[8:24]), frame[3], frame[wire.OverlayHeaderSize:]) {
 				t.Fatalf("hop %d: header not rebuilt", hops)
 			}
-			copy(rebuilt[packet.HeaderSize:], frame[packet.HeaderSize:])
+			copy(rebuilt[wire.OverlayHeaderSize:], frame[wire.OverlayHeaderSize:])
 			if !bytes.Equal(rebuilt[:56], frame[:56]) {
 				t.Fatalf("hop %d: rebuilt header %x, sent %x", hops, rebuilt[:56], frame[:56])
 			}
@@ -72,8 +72,8 @@ func TestRebuildHeaderRoutesFrames(t *testing.T) {
 		}
 	}
 	// Addresses without an admitted owner have no header to rebuild.
-	header := make([]byte, packet.HeaderSize)
-	full, err := (packet.Packet{Header: packet.Header{Network: n.ID, Source: a, Destination: c, HopLimit: 1}, Payload: []byte{0}}).MarshalBinary()
+	header := make([]byte, wire.OverlayHeaderSize)
+	full, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: a.Wire(), Destination: c.Wire(), HopLimit: 1}, []byte{0})
 	if err != nil {
 		t.Fatal(err)
 	}

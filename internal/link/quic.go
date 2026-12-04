@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 const (
@@ -289,7 +289,7 @@ func (l *Link) packetWriteLoop(sub Substream) {
 					case raw[0] == dataMessage:
 						l.tx.Add(uint64(len(raw) - 1))
 					case raw[0] == ipMessage:
-						l.tx.Add(uint64(len(raw) - 2 + packet.HeaderSize))
+						l.tx.Add(uint64(len(raw) - 2 + wire.OverlayHeaderSize))
 					}
 				}
 				messages[i] = nil
@@ -340,7 +340,7 @@ func (l *Link) packetReadLoop(sub Substream) {
 		}
 		switch body[0] {
 		case dataMessage:
-			if len(body) <= packet.HeaderSize+1 || len(body) > packet.MaxFrame+1 || body[1+6] == packet.KindIP {
+			if len(body) <= wire.OverlayHeaderSize+1 || len(body) > wire.MaxOverlayFrame+1 || body[1+6] == wire.OverlayIP {
 				owner.Release()
 				flush()
 				l.stop()
@@ -352,20 +352,20 @@ func (l *Link) packetReadLoop(sub Substream) {
 			ready[count] = owner
 			count++
 		case ipMessage:
-			if len(body) <= 2 || len(body)-2 > packet.MaxPayload {
+			if len(body) <= 2 || len(body)-2 > wire.MaxIPPacket {
 				owner.Release()
 				flush()
 				l.stop()
 				return
 			}
-			buffer := packetbuf.Get(packet.HeaderSize + len(body) - 2)
-			if !l.headers.Rebuild(buffer.Data[:packet.HeaderSize], l.networkWire, body[1], body[2:]) {
+			buffer := packetbuf.Get(wire.OverlayHeaderSize + len(body) - 2)
+			if !l.headers.Rebuild(buffer.Data[:wire.OverlayHeaderSize], l.networkWire, body[1], body[2:]) {
 				buffer.Release()
 				owner.Release()
 				l.dropped.Add(1)
 				continue
 			}
-			copy(buffer.Data[packet.HeaderSize:], body[2:])
+			copy(buffer.Data[wire.OverlayHeaderSize:], body[2:])
 			owner.Release()
 			l.rx.Add(uint64(len(buffer.Data)))
 			ready[count] = buffer

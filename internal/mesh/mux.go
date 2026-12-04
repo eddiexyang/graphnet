@@ -16,8 +16,8 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Stream frames share an Edge's existing Links with packets. A stream belongs
@@ -43,7 +43,7 @@ const (
 	muxHeader     = 1 + 1 + 8
 	muxDataHeader = muxHeader + 8 + 1
 	muxAckSize    = muxHeader + 8 + 8
-	muxMaxData    = secure.MaxPlaintext - muxDataHeader
+	muxMaxData    = wire.MaxPlaintext - muxDataHeader
 	// A TCP session relay's acknowledgements add the far end's delivered
 	// offset; a session reset adds whether it resets the connection.
 	muxSessionAckSize = muxAckSize + 8
