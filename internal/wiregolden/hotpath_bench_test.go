@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
+	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/peer"
 )
 
 // Hot-path benchmarks compared before and after the refactor with benchstat:
@@ -90,7 +90,7 @@ func BenchmarkSessionBatch(b *testing.B) {
 }
 
 // channelPair returns an established dialer/acceptor Channel pair.
-func channelPair(b *testing.B, kind model.Transport) (*peer.Channel, *peer.Channel, func()) {
+func channelPair(b *testing.B, kind model.Transport) (*link.NoiseChannel, *link.NoiseChannel, func()) {
 	ctx := context.Background()
 	var dialConn carrier.Conn
 	acceptConn := make(chan carrier.Conn, 1)
@@ -123,14 +123,14 @@ func channelPair(b *testing.B, kind model.Transport) (*peer.Channel, *peer.Chann
 			acceptConn <- c
 		}()
 	}
-	res := make(chan *peer.Channel, 1)
+	res := make(chan *link.NoiseChannel, 1)
 	go func() {
 		c := <-acceptConn
 		if c == nil {
 			res <- nil
 			return
 		}
-		ch, err := peer.Accept(ctx, c, noise.Carrier(kind), responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
+		ch, err := link.AcceptChannel(ctx, c, noise.Carrier(kind), responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
 			return config(model.KEXX25519, model.AES128GCM, kind, false), nil
 		})
 		if err != nil {
@@ -138,7 +138,7 @@ func channelPair(b *testing.B, kind model.Transport) (*peer.Channel, *peer.Chann
 		}
 		res <- ch
 	}()
-	dialer, err := peer.Dial(ctx, dialConn, config(model.KEXX25519, model.AES128GCM, kind, true))
+	dialer, err := link.DialChannel(ctx, dialConn, config(model.KEXX25519, model.AES128GCM, kind, true))
 	if err != nil {
 		b.Fatal(err)
 	}

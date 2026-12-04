@@ -22,9 +22,9 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
+	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/noise"
-	"github.com/eddiexyang/graphnet/internal/peer"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -250,9 +250,9 @@ func TestStreamCarrier(t *testing.T) {
 		a, b := tcpPair(t)
 		ca, cb := &capture{Conn: a}, &capture{Conn: b}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		accepted := make(chan *peer.Channel, 1)
+		accepted := make(chan *link.NoiseChannel, 1)
 		go func() {
-			ch, err := peer.Accept(ctx, carrier.NewStream(cb), noise.TCP, responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
+			ch, err := link.AcceptChannel(ctx, carrier.NewStream(cb), noise.TCP, responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
 				return config(model.KEXX25519, suite, model.TCP, false), nil
 			})
 			if err != nil {
@@ -260,7 +260,7 @@ func TestStreamCarrier(t *testing.T) {
 			}
 			accepted <- ch
 		}()
-		dialer, err := peer.Dial(ctx, carrier.NewStream(ca), config(model.KEXX25519, suite, model.TCP, true))
+		dialer, err := link.DialChannel(ctx, carrier.NewStream(ca), config(model.KEXX25519, suite, model.TCP, true))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -345,7 +345,7 @@ func TestUDPCarrier(t *testing.T) {
 			relay.WriteToUDPAddrPort(pkt, to)
 		}
 	}()
-	accepted := make(chan *peer.Channel, 1)
+	accepted := make(chan *link.NoiseChannel, 1)
 	go func() {
 		d, err := hubB.Accept(ctx)
 		if err != nil {
@@ -353,7 +353,7 @@ func TestUDPCarrier(t *testing.T) {
 			accepted <- nil
 			return
 		}
-		ch, err := peer.Accept(ctx, d, noise.UDP, responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
+		ch, err := link.AcceptChannel(ctx, d, noise.UDP, responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
 			return config(model.KEXX25519, model.ChaCha20Poly1305, model.UDP, false), nil
 		})
 		if err != nil {
@@ -365,7 +365,7 @@ func TestUDPCarrier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dialer, err := peer.Dial(ctx, d, config(model.KEXX25519, model.ChaCha20Poly1305, model.UDP, true))
+	dialer, err := link.DialChannel(ctx, d, config(model.KEXX25519, model.ChaCha20Poly1305, model.UDP, true))
 	if err != nil {
 		t.Fatal(err)
 	}

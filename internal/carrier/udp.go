@@ -20,10 +20,6 @@ const (
 	// udpTokenSize trails each GraphNet datagram: the sender's random token,
 	// which with its address names one message connection.
 	udpTokenSize = 4
-	// A GraphNet datagram's first byte, its peer message kind, is at least
-	// udpFirstKind, so STUN, whose first byte is 0 or 1, cannot be mistaken
-	// for one.
-	udpFirstKind = 0x40
 	// udpReceiveBuffer absorbs receive bursts while readers hand batches on.
 	udpReceiveBuffer = 7 << 20
 	maxPendingUDP    = 512
@@ -296,11 +292,11 @@ func (h *UDP) receivePackets(socket *net.UDPConn, packets []udpPacket) {
 		if h.hpEnabled {
 			var ok bool
 			unmaskedHdr, token, ok = unmaskUDPDatagram(h.recvHP, raw)
-			if !ok || unmaskedHdr[0] < udpFirstKind {
+			if !ok || unmaskedHdr[0] < wire.CarrierMinKind {
 				continue
 			}
 		} else {
-			if raw[0] < udpFirstKind {
+			if raw[0] < wire.CarrierMinKind {
 				continue
 			}
 			token = [udpTokenSize]byte(raw[n-udpTokenSize:])
@@ -311,7 +307,7 @@ func (h *UDP) receivePackets(socket *net.UDPConn, packets []udpPacket) {
 		key := udpKey{remote: remoteAddr, token: token}
 		peer := h.peers[key]
 		if peer == nil {
-			if h.hpEnabled && unmaskedHdr[0] != 0x41 {
+			if h.hpEnabled && unmaskedHdr[0] != wire.CarrierHello {
 				continue
 			}
 			if h.pending >= maxPendingUDP {
@@ -399,7 +395,7 @@ func (d *Datagram) Close() error {
 	return nil
 }
 func (d *Datagram) Send(ctx context.Context, payload []byte) error {
-	if len(payload) == 0 || len(payload) > wire.MaxMessage || payload[0] < udpFirstKind {
+	if len(payload) == 0 || len(payload) > wire.MaxMessage || payload[0] < wire.CarrierMinKind {
 		return errors.New("invalid UDP message size")
 	}
 	select {

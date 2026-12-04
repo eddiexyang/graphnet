@@ -1,4 +1,4 @@
-package peer
+package link
 
 import (
 	"bytes"
@@ -141,7 +141,7 @@ func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
 				recvMsg := make(chan []byte, 1)
 				acceptErr := make(chan error, 1)
 				go func() {
-					ch, err := Accept(ctx, recB, noise.Carrier(kind), keyB, replay, func(noise.ClientHello) (noise.Config, error) { return b, nil })
+					ch, err := AcceptChannel(ctx, recB, noise.Carrier(kind), keyB, replay, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 					if err != nil {
 						acceptErr <- err
 						return
@@ -154,7 +154,7 @@ func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
 					}
 					recvMsg <- got
 				}()
-				sender, err := Dial(ctx, recA, a)
+				sender, err := DialChannel(ctx, recA, a)
 				if err != nil {
 					t.Fatalf("dial %s: %v", kind, err)
 				}
@@ -222,15 +222,15 @@ func TestPacketChannelBatchWithLegacyReceiver(t *testing.T) {
 					outgoing = legacyChannelTransport{Conn: framed}
 				}
 				type result struct {
-					channel *Channel
+					channel *NoiseChannel
 					err     error
 				}
 				accepted := make(chan result, 1)
 				go func() {
-					channel, err := Accept(ctx, legacyChannelTransport{Conn: carrier.NewStream(y)}, noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
+					channel, err := AcceptChannel(ctx, legacyChannelTransport{Conn: carrier.NewStream(y)}, noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 					accepted <- result{channel, err}
 				}()
-				sender, err := Dial(ctx, outgoing, a)
+				sender, err := DialChannel(ctx, outgoing, a)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -325,9 +325,9 @@ func TestReceiveOwnedBatchRejectsForgedOversizedBatchOnUDP(t *testing.T) {
 	defer x.Close()
 	defer y.Close()
 	batches := make(chan []*packetbuf.Buffer, 2)
-	accepted := make(chan *Channel, 1)
+	accepted := make(chan *NoiseChannel, 1)
 	go func() {
-		ch, err := Accept(ctx, &oversizedBatchTransport{Conn: carrier.NewStream(y), batches: batches}, noise.UDP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
+		ch, err := AcceptChannel(ctx, &oversizedBatchTransport{Conn: carrier.NewStream(y), batches: batches}, noise.UDP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 		if err != nil {
 			t.Error(err)
 			return
@@ -336,7 +336,7 @@ func TestReceiveOwnedBatchRejectsForgedOversizedBatchOnUDP(t *testing.T) {
 	}()
 	sx := carrier.NewStream(x)
 	sx.SetLocalPublicKey(keyA.Public().(ed25519.PublicKey))
-	sender, err := Dial(ctx, sx, a)
+	sender, err := DialChannel(ctx, sx, a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestReceiveOwnedBatchRejectsForgedOversizedBatchOnUDP(t *testing.T) {
 	forged := make([]*packetbuf.Buffer, 140)
 	for i := range forged {
 		buf := packetbuf.Get(48)
-		buf.Data[0] = dataKind
+		buf.Data[0] = wire.CarrierData
 		for j := 1; j < len(buf.Data); j++ {
 			buf.Data[j] = 0xaa
 		}

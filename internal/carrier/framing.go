@@ -125,7 +125,7 @@ func (s *Stream) ensureSendCipherLocked(hpKey [32]byte) ([]byte, error) {
 // and (for data frames with a 4-byte sequence counter) the 4-byte counter.
 func (s *Stream) maskFrameInPlace(frame []byte) {
 	n := 5
-	if len(frame) >= 9 && frame[4] == dataFrameKind {
+	if len(frame) >= 9 && frame[4] == wire.CarrierData {
 		n = 9
 	}
 	s.sendCipher.XORKeyStream(frame[:n], frame[:n])
@@ -401,7 +401,7 @@ func (s *Stream) receive(ctx context.Context, limit int) (out []*packetbuf.Buffe
 		}
 		if s.recvCipher != nil {
 			s.recvCipher.XORKeyStream(data.Data[:1], data.Data[:1])
-			if data.Data[0] == dataFrameKind && len(data.Data) >= 5 {
+			if data.Data[0] == wire.CarrierData && len(data.Data) >= 5 {
 				s.recvCipher.XORKeyStream(data.Data[1:5], data.Data[1:5])
 			}
 		}

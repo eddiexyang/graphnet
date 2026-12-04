@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 func TestStreamHeaderProtectionMasksLengthsKindsAndCounters(t *testing.T) {
@@ -22,12 +24,12 @@ func TestStreamHeaderProtectionMasksLengthsKindsAndCounters(t *testing.T) {
 	defer left.Close()
 	defer right.Close()
 
-	var wireMu sync.Mutex
-	var wire bytes.Buffer
+	var capturedMu sync.Mutex
+	var captured bytes.Buffer
 	tapLeft := &recordingNetConn{Conn: left, record: func(b []byte) {
-		wireMu.Lock()
-		wire.Write(b)
-		wireMu.Unlock()
+		capturedMu.Lock()
+		captured.Write(b)
+		capturedMu.Unlock()
 	}}
 
 	sender := NewStream(tapLeft)
@@ -42,7 +44,7 @@ func TestStreamHeaderProtectionMasksLengthsKindsAndCounters(t *testing.T) {
 	sent := make([][]byte, count)
 	for i := range sent {
 		frame := make([]byte, 1+4+64)
-		frame[0] = dataFrameKind
+		frame[0] = wire.CarrierData
 		binary.BigEndian.PutUint32(frame[1:5], uint32(i+1))
 		rand.Read(frame[5:])
 		sent[i] = frame
@@ -64,9 +66,9 @@ func TestStreamHeaderProtectionMasksLengthsKindsAndCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wireMu.Lock()
-	raw := bytes.Clone(wire.Bytes())
-	wireMu.Unlock()
+	capturedMu.Lock()
+	raw := bytes.Clone(captured.Bytes())
+	capturedMu.Unlock()
 	if len(raw) <= hpSaltSize {
 		t.Fatal("missing stream salt")
 	}
@@ -78,7 +80,7 @@ func TestStreamHeaderProtectionMasksLengthsKindsAndCounters(t *testing.T) {
 	unmaskedHeaders := 0
 	offset := hpSaltSize
 	for range count {
-		if bytes.Equal(raw[offset:offset+4], plainLen[:]) && raw[offset+4] == dataFrameKind {
+		if bytes.Equal(raw[offset:offset+4], plainLen[:]) && raw[offset+4] == wire.CarrierData {
 			unmaskedHeaders++
 		}
 		offset += 4 + 69
@@ -158,7 +160,7 @@ func TestUDPHeaderProtectionMasksTokenKindAndCounter(t *testing.T) {
 	originals := make([][]byte, 8)
 	for i := range batch {
 		msg := make([]byte, 1+4+48)
-		msg[0] = dataFrameKind
+		msg[0] = wire.CarrierData
 		binary.BigEndian.PutUint32(msg[1:5], uint32(i+1))
 		rand.Read(msg[5:])
 		batch[i] = msg

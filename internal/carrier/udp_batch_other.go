@@ -40,7 +40,7 @@ func (d *Datagram) SendBatch(ctx context.Context, payloads [][]byte) error {
 		return errors.New("invalid UDP batch size")
 	}
 	for _, raw := range payloads {
-		if len(raw) == 0 || len(raw) > wire.MaxMessage || raw[0] < udpFirstKind {
+		if len(raw) == 0 || len(raw) > wire.MaxMessage || raw[0] < wire.CarrierMinKind {
 			return errors.New("invalid UDP message size")
 		}
 	}

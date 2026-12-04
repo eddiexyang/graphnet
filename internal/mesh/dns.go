@@ -3,13 +3,14 @@ package mesh
 import (
 	"context"
 	"errors"
-	"github.com/eddiexyang/graphnet/internal/sockets"
 	"net"
 	"net/netip"
 	"net/url"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/sockets"
 
 	"github.com/eddiexyang/graphnet/internal/link"
 )

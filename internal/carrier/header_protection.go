@@ -15,7 +15,6 @@ const (
 	udpMaskHeaderLen = 5 // 1-byte kind + 4-byte sequence counter (or handshake prefix)
 	udpSampleLen     = 16
 	udpMinMaskedLen  = udpMaskHeaderLen + udpSampleLen + udpTokenSize
-	dataFrameKind    = 0x45
 )
 
 // HeaderProtectionKey derives a receiver's ChaCha20 header-protection key from

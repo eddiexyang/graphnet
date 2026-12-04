@@ -22,7 +22,6 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/peer"
 	quic "github.com/eddiexyang/quic-go"
 )
 
@@ -403,7 +402,7 @@ func (m *Mesh) accept(conn carrier.Conn, kind model.Transport) {
 		defer cancel()
 		var selected *group
 		actualKind := kind
-		channel, err := peer.Accept(ctx, conn, noise.Carrier(kind), m.identity, &m.replay, func(hello noise.ClientHello) (noise.Config, error) {
+		channel, err := link.AcceptChannel(ctx, conn, noise.Carrier(kind), m.identity, &m.replay, func(hello noise.ClientHello) (noise.Config, error) {
 			resolvedKind := kind
 			if resolvedKind == "" {
 				ws, ok := conn.(*carrier.WebSocket)
@@ -608,7 +607,7 @@ func linkTiming(detection time.Duration, caps linkCaps) (heartbeat, timeout time
 	return heartbeat, timeout
 }
 
-func (g *group) register(channel *peer.Channel, candidate link.Candidate, pathExchange bool, caps linkCaps) {
+func (g *group) register(channel *link.NoiseChannel, candidate link.Candidate, pathExchange bool, caps linkCaps) {
 	g.mu.Lock()
 	if g.ctx.Err() != nil {
 		g.mu.Unlock()
@@ -641,7 +640,7 @@ func (g *group) register(channel *peer.Channel, candidate link.Candidate, pathEx
 			Accept: func(ctx context.Context) (link.Substream, error) {
 				return channel.AcceptSubstream(ctx)
 			},
-			ErrorCode: peer.SubstreamErrorCode,
+			ErrorCode: link.SubstreamErrorCode,
 		}
 	}
 	if caps.linkState {

@@ -5,13 +5,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
-	"github.com/eddiexyang/graphnet/internal/sockets"
 	"net"
 	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/sockets"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"

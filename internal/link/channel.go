@@ -1,5 +1,4 @@
-// Package peer authenticates a configured graph edge over a message transport.
-package peer
+package link
 
 import (
 	"bytes"
@@ -18,20 +17,15 @@ import (
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
-// Message kinds are at least 0x41, so that no datagram transport mistakes
-// them for STUN.
 const (
-	helloKind          = 0x41
-	replyKind          = 0x42
-	dataKind           = 0x45
 	handshakeTimeout   = 10 * time.Second
 	retransmitInterval = 250 * time.Millisecond
 )
 
-// Channel carries authenticated plaintext messages after its handshake. It owns
+// NoiseChannel carries authenticated plaintext messages after its handshake. It owns
 // the transport connection. A single Receive loop must remain active to service
 // retransmitted UDP handshake messages as well as application traffic.
-type Channel struct {
+type NoiseChannel struct {
 	conn           carrier.Conn
 	session        *noise.Session
 	sendMu         sync.Mutex
@@ -44,15 +38,15 @@ type Channel struct {
 	ignore         [][]byte
 }
 
-func (c *Channel) ID() string                          { return c.session.ID() }
-func (c *Channel) NeedsRekey() bool                    { return c.session.NeedsRekey() }
-func (c *Channel) RenewalDue(after time.Duration) bool { return c.session.RenewalDue(after) }
-func (c *Channel) Created() time.Time                  { return c.session.Created() }
-func (c *Channel) Close() error                        { return c.conn.Close() }
+func (c *NoiseChannel) ID() string                          { return c.session.ID() }
+func (c *NoiseChannel) NeedsRekey() bool                    { return c.session.NeedsRekey() }
+func (c *NoiseChannel) RenewalDue(after time.Duration) bool { return c.session.RenewalDue(after) }
+func (c *NoiseChannel) Created() time.Time                  { return c.session.Created() }
+func (c *NoiseChannel) Close() error                        { return c.conn.Close() }
 
 // UseKernelWriteBacklog removes the packet carrier's unsent-byte bound when
 // byte streams share this connection.
-func (c *Channel) UseKernelWriteBacklog() error {
+func (c *NoiseChannel) UseKernelWriteBacklog() error {
 	if native, ok := c.conn.(interface{ UseKernelWriteBacklog() error }); ok {
 		return native.UseKernelWriteBacklog()
 	}
@@ -61,20 +55,20 @@ func (c *Channel) UseKernelWriteBacklog() error {
 
 // ReceiveWindow reports the kernel's receive buffer of the connection, when
 // the transport is a kernel TCP socket.
-func (c *Channel) ReceiveWindow() (int, bool) {
+func (c *NoiseChannel) ReceiveWindow() (int, bool) {
 	if native, ok := c.conn.(interface{ ReceiveWindow() (int, bool) }); ok {
 		return native.ReceiveWindow()
 	}
 	return 0, false
 }
-func (c *Channel) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
-func (c *Channel) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+func (c *NoiseChannel) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
+func (c *NoiseChannel) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
 // Resolve authorizes the exact incoming Network/Edge/Node tuple decrypted from
 // Message 1 and returns its configured identities and cipher suite.
 type Resolve func(noise.ClientHello) (noise.Config, error)
 
-func Dial(parent context.Context, conn carrier.Conn, config noise.Config) (channel *Channel, err error) {
+func DialChannel(parent context.Context, conn carrier.Conn, config noise.Config) (channel *NoiseChannel, err error) {
 	defer func() {
 		if err != nil {
 			conn.Close()
@@ -95,9 +89,9 @@ func Dial(parent context.Context, conn carrier.Conn, config noise.Config) (chann
 	if err != nil {
 		return nil, err
 	}
-	request := append([]byte{helloKind}, first...)
+	request := append([]byte{wire.CarrierHello}, first...)
 	unreliable := isDatagram(conn)
-	reply, err := exchange(ctx, conn, unreliable, request, replyKind, nil)
+	reply, err := exchange(ctx, conn, unreliable, request, wire.CarrierReply, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -109,10 +103,10 @@ func Dial(parent context.Context, conn carrier.Conn, config noise.Config) (chann
 		return nil, errors.New("incomplete peer handshake")
 	}
 	markAuthenticated(conn)
-	return &Channel{conn: conn, session: session, unreliable: unreliable, ignore: [][]byte{reply}}, nil
+	return &NoiseChannel{conn: conn, session: session, unreliable: unreliable, ignore: [][]byte{reply}}, nil
 }
 
-func Accept(parent context.Context, conn carrier.Conn, kind noise.Carrier, identity ed25519.PrivateKey, replay *noise.ReplayFilter, resolve Resolve) (channel *Channel, err error) {
+func AcceptChannel(parent context.Context, conn carrier.Conn, kind noise.Carrier, identity ed25519.PrivateKey, replay *noise.ReplayFilter, resolve Resolve) (channel *NoiseChannel, err error) {
 	defer func() {
 		if err != nil {
 			conn.Close()
@@ -127,7 +121,7 @@ func Accept(parent context.Context, conn carrier.Conn, kind noise.Carrier, ident
 	if err != nil {
 		return nil, err
 	}
-	if len(first) <= 1 || len(first) > noise.MaxHandshake+1 || first[0] != helloKind {
+	if len(first) <= 1 || len(first) > noise.MaxHandshake+1 || first[0] != wire.CarrierHello {
 		return nil, errors.New("invalid peer handshake initiation")
 	}
 	var peerIdentity ed25519.PublicKey
@@ -149,13 +143,13 @@ func Accept(parent context.Context, conn carrier.Conn, kind noise.Carrier, ident
 		return nil, err
 	}
 	setPeerHP(conn, peerIdentity)
-	reply := append([]byte{replyKind}, replyBody...)
+	reply := append([]byte{wire.CarrierReply}, replyBody...)
 	if err := conn.Send(ctx, reply); err != nil {
 		return nil, err
 	}
 	unreliable := isDatagram(conn)
 	markAuthenticated(conn)
-	return &Channel{conn: conn, session: session, unreliable: unreliable, repeatRequest: first, repeatResponse: reply, ignore: [][]byte{first}}, nil
+	return &NoiseChannel{conn: conn, session: session, unreliable: unreliable, repeatRequest: first, repeatResponse: reply, ignore: [][]byte{first}}, nil
 }
 
 func exchange(ctx context.Context, conn carrier.Conn, unreliable bool, out []byte, want byte, duplicate []byte) ([]byte, error) {
@@ -222,14 +216,14 @@ func setPeerHP(conn carrier.Conn, pub ed25519.PublicKey) {
 	}
 }
 
-func (c *Channel) Send(ctx context.Context, payload []byte) error {
+func (c *NoiseChannel) Send(ctx context.Context, payload []byte) error {
 	return c.SendBatch(ctx, [][]byte{payload})
 }
 
 // SendBatch encrypts each message with its own nonce, retaining compatibility
 // with peers that read one message at a time. Transports without batching fall
 // back to individual sends under the same bounded operation context.
-func (c *Channel) SendBatch(ctx context.Context, payloads [][]byte) error {
+func (c *NoiseChannel) SendBatch(ctx context.Context, payloads [][]byte) error {
 	if len(payloads) == 0 || len(payloads) > 128 {
 		return errors.New("invalid peer batch size")
 	}
@@ -262,7 +256,7 @@ func (c *Channel) SendBatch(ctx context.Context, payloads [][]byte) error {
 			binary.BigEndian.PutUint32(c.sendBuffer[offset:], uint32(head))
 			offset += headroom
 		}
-		c.sendBuffer[offset] = dataKind
+		c.sendBuffer[offset] = wire.CarrierData
 		messages[i] = c.sendBuffer[offset : offset+1 : end]
 		offset = end
 	}
@@ -290,7 +284,7 @@ func (c *Channel) SendBatch(ctx context.Context, payloads [][]byte) error {
 	clear(messages)
 	return err
 }
-func (c *Channel) Receive(ctx context.Context) ([]byte, error) {
+func (c *NoiseChannel) Receive(ctx context.Context) ([]byte, error) {
 	for {
 		raw, err := c.conn.Receive(ctx)
 		if err != nil {
@@ -302,7 +296,7 @@ func (c *Channel) Receive(ctx context.Context) ([]byte, error) {
 		}
 	}
 }
-func (c *Channel) ReceiveBatch(ctx context.Context) ([][]byte, error) {
+func (c *NoiseChannel) ReceiveBatch(ctx context.Context) ([][]byte, error) {
 	batch, ok := c.conn.(interface {
 		ReceiveBatch(context.Context) ([][]byte, error)
 	})
@@ -316,7 +310,7 @@ func (c *Channel) ReceiveBatch(ctx context.Context) ([][]byte, error) {
 	return c.decodeBatches(ctx, batch.ReceiveBatch)
 }
 
-func (c *Channel) decodeBatches(ctx context.Context, receive func(context.Context) ([][]byte, error)) ([][]byte, error) {
+func (c *NoiseChannel) decodeBatches(ctx context.Context, receive func(context.Context) ([][]byte, error)) ([][]byte, error) {
 	for {
 		messages, err := receive(ctx)
 		if err != nil {
@@ -375,9 +369,9 @@ func (c *Channel) decodeBatches(ctx context.Context, receive func(context.Contex
 }
 
 // encrypted reports a data message.
-func encrypted(raw []byte) bool { return len(raw) > 1 && raw[0] == dataKind }
+func encrypted(raw []byte) bool { return len(raw) > 1 && raw[0] == wire.CarrierData }
 
-func (c *Channel) decode(ctx context.Context, raw []byte) ([]byte, error) {
+func (c *NoiseChannel) decode(ctx context.Context, raw []byte) ([]byte, error) {
 	if encrypted(raw) {
 		plaintext, err := c.session.OpenInPlace(raw[1:])
 		if err != nil {
@@ -408,7 +402,7 @@ func (c *Channel) decode(ctx context.Context, raw []byte) ([]byte, error) {
 // ReceiveOwnedBatch carries storage ownership through authentication and into
 // forwarding. Rejected/control frames are released here; accepted buffers remain
 // owned by the caller until delivery (or queue drop) completes.
-func (c *Channel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer, error) {
+func (c *NoiseChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer, error) {
 	for {
 		var buffers []*packetbuf.Buffer
 		var err error

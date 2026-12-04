@@ -1,4 +1,3 @@
-// Package link manages an Edge's connection candidates and healthy transports.
 package link
 
 import (

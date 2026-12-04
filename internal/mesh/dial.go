@@ -15,7 +15,6 @@ import (
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/peer"
 )
 
 type introduction struct {
@@ -44,7 +43,7 @@ type introduction struct {
 // maxIntroduction is the limit every Agent version enforces on receipt.
 const maxIntroduction = 256
 
-func receiveIntroduction(ctx context.Context, channel *peer.Channel) (introduction, error) {
+func receiveIntroduction(ctx context.Context, channel *link.NoiseChannel) (introduction, error) {
 	raw, err := channel.Receive(ctx)
 	if err != nil {
 		return introduction{}, err
@@ -271,7 +270,7 @@ func (g *group) dial(ctx context.Context, candidate link.Candidate) error {
 	return nil
 }
 
-func (g *group) connect(ctx context.Context, candidate link.Candidate) (*peer.Channel, linkCaps, error) {
+func (g *group) connect(ctx context.Context, candidate link.Candidate) (*link.NoiseChannel, linkCaps, error) {
 	if err := candidate.Endpoint.Validate(); err != nil {
 		return nil, linkCaps{}, err
 	}
@@ -333,7 +332,7 @@ func (g *group) connect(ctx context.Context, candidate link.Candidate) (*peer.Ch
 		}
 		raw = conn
 	}
-	channel, err := peer.Dial(ctx, raw, g.mesh.secure(g.policy.Load(), candidate.Endpoint.Transport))
+	channel, err := link.DialChannel(ctx, raw, g.mesh.secure(g.policy.Load(), candidate.Endpoint.Transport))
 	if err != nil {
 		return nil, linkCaps{}, err
 	}

@@ -189,7 +189,7 @@ func (d *Datagram) SendBatchParts(ctx context.Context, payloads, tails [][]byte)
 		if tails != nil {
 			size += len(tails[i])
 		}
-		if len(raw) == 0 || raw[0] < udpFirstKind || size > wire.MaxMessage {
+		if len(raw) == 0 || raw[0] < wire.CarrierMinKind || size > wire.MaxMessage {
 			return errors.New("invalid UDP message size")
 		}
 	}

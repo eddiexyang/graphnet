@@ -1,4 +1,4 @@
-package peer
+package link
 
 import (
 	"bytes"
@@ -11,6 +11,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Handshake initiation arrives from anyone who can reach the port.
@@ -35,7 +36,7 @@ func FuzzRespondHandshake(f *testing.F) {
 // forged data messages. None may panic.
 func FuzzChannelDecode(f *testing.F) {
 	_, receiver := channelPair(f)
-	f.Add(append([]byte{dataKind}, make([]byte, 30)...))
+	f.Add(append([]byte{wire.CarrierData}, make([]byte, 30)...))
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		if len(raw) == 0 {
 			return
@@ -45,7 +46,7 @@ func FuzzChannelDecode(f *testing.F) {
 }
 
 // channelPair returns two ends of an established TCP channel.
-func channelPair(tb testing.TB) (*Channel, *Channel) {
+func channelPair(tb testing.TB) (*NoiseChannel, *NoiseChannel) {
 	tb.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -56,12 +57,12 @@ func channelPair(tb testing.TB) (*Channel, *Channel) {
 	b := a
 	b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, keyA.Public().(ed25519.PublicKey)
 	x, y := net.Pipe()
-	accepted := make(chan *Channel, 1)
+	accepted := make(chan *NoiseChannel, 1)
 	go func() {
-		channel, _ := Accept(ctx, carrier.NewStream(y), noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
+		channel, _ := AcceptChannel(ctx, carrier.NewStream(y), noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 		accepted <- channel
 	}()
-	sender, err := Dial(ctx, carrier.NewStream(x), a)
+	sender, err := DialChannel(ctx, carrier.NewStream(x), a)
 	if err != nil {
 		tb.Fatal(err)
 	}
