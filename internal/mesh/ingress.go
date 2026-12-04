@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/transport"
 )
 
 // connIngress receives already-classified connections from the main
@@ -56,12 +56,12 @@ func (c *ingressConn) Close() error {
 func (c *bufferedConn) Read(raw []byte) (int, error) { return c.reader.Read(raw) }
 
 func (c *bufferedConn) UseKernelWriteBacklog() error {
-	return transport.UseKernelTCPBacklog(c.Conn)
+	return carrier.UseKernelTCPBacklog(c.Conn)
 }
 
 // ReceiveWindow reports the kernel's receive buffer of the connection.
 func (c *bufferedConn) ReceiveWindow() (int, bool) {
-	return transport.TCPReceiveWindow(c.Conn)
+	return carrier.TCPReceiveWindow(c.Conn)
 }
 
 // Only the read side has buffered admission bytes. Gather writes can use the
@@ -161,12 +161,12 @@ func (m *Mesh) classify(conn net.Conn) {
 			case <-m.webListener.done:
 			}
 		default:
-			preface, err := reader.Peek(transport.PunchPrefaceSize)
+			preface, err := reader.Peek(carrier.PunchPrefaceSize)
 			if err != nil {
 				return
 			}
-			if _, ok := transport.MatchPunchPreface(m.identity, preface, m.allowedTCPPunchPeers()); ok {
-				session, err := transport.NewPunchMux(ctx, current, m.identity, m.tls, m.allowedTCPPunchPeers, true)
+			if _, ok := carrier.MatchPunchPreface(m.identity, preface, m.allowedTCPPunchPeers()); ok {
+				session, err := carrier.NewPunchMux(ctx, current, m.identity, m.tls, m.allowedTCPPunchPeers, true)
 				if err != nil {
 					return
 				}
@@ -188,7 +188,7 @@ func (m *Mesh) classify(conn net.Conn) {
 			}
 			transferred = true
 			release()
-			m.accept(transport.NewStream(current), model.TCP)
+			m.accept(carrier.NewStream(current), model.TCP)
 		}
 	}()
 }
@@ -203,7 +203,7 @@ func (m *Mesh) allowsEndpoint(kind model.Transport, path string) bool {
 					continue
 				}
 				parsed, _ := url.Parse(endpoint.URL)
-				if transport.WebSocketPath(parsed) == path {
+				if carrier.WebSocketPath(parsed) == path {
 					allowed = true
 					break
 				}

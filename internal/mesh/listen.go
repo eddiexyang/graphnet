@@ -6,13 +6,13 @@ import (
 	"net"
 	"strconv"
 
-	"github.com/eddiexyang/graphnet/internal/transport"
+	"github.com/eddiexyang/graphnet/internal/carrier"
 )
 
 // TCP and UDP have separate ephemeral-port allocators. A randomly selected TCP
 // port may already belong to a UDP listener. Retry the pair, releasing each
 // failed TCP reservation; never change an explicitly requested port.
-func listenTransports(ctx context.Context, identity ed25519.PrivateKey, host string, port uint16, listenTCP func(context.Context, string) (*transport.TCP, error), quicOpts ...transport.QUICOptions) (*transport.TCP, *transport.UDP, *transport.QUICHub, error) {
+func listenTransports(ctx context.Context, identity ed25519.PrivateKey, host string, port uint16, listenTCP func(context.Context, string) (*carrier.TCP, error), quicOpts ...carrier.QUICOptions) (*carrier.TCP, *carrier.UDP, *carrier.QUICHub, error) {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
@@ -21,7 +21,7 @@ func listenTransports(ctx context.Context, identity ed25519.PrivateKey, host str
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		udp, err := transport.ListenUDP(ctx, tcp.Addr().String())
+		udp, err := carrier.ListenUDP(ctx, tcp.Addr().String())
 		if err == nil {
 			udp.EnableHeaderProtection(identity.Public().(ed25519.PublicKey))
 			quic, err := udp.EnableQUIC(identity, quicOpts...)

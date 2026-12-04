@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/testutil"
-	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -440,12 +440,12 @@ func TestWaitForInstalledPunchWakesImmediately(t *testing.T) {
 
 	errCh := make(chan error, 2)
 	go func() {
-		_, err := transport.NewPunchMux(ctx, c2, keyB, mB.tls, func() []ed25519.PublicKey { return []ed25519.PublicKey{keyA.Public().(ed25519.PublicKey)} }, false)
+		_, err := carrier.NewPunchMux(ctx, c2, keyB, mB.tls, func() []ed25519.PublicKey { return []ed25519.PublicKey{keyA.Public().(ed25519.PublicKey)} }, false)
 		errCh <- err
 	}()
 
 	time.AfterFunc(100*time.Millisecond, func() {
-		session, err := transport.NewPunchMux(ctx, c1, keyA, mA.tls, func() []ed25519.PublicKey { return []ed25519.PublicKey{keyB.Public().(ed25519.PublicKey)} }, false)
+		session, err := carrier.NewPunchMux(ctx, c1, keyA, mA.tls, func() []ed25519.PublicKey { return []ed25519.PublicKey{keyB.Public().(ed25519.PublicKey)} }, false)
 		errCh <- err
 		if err != nil {
 			return

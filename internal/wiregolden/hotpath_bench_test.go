@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/peer"
-	"github.com/eddiexyang/graphnet/internal/transport"
 )
 
 // Hot-path benchmarks compared before and after the refactor with benchstat:
@@ -92,20 +92,20 @@ func BenchmarkSessionBatch(b *testing.B) {
 // channelPair returns an established dialer/acceptor Channel pair.
 func channelPair(b *testing.B, kind model.Transport) (*peer.Channel, *peer.Channel, func()) {
 	ctx := context.Background()
-	var dialConn transport.Conn
-	acceptConn := make(chan transport.Conn, 1)
+	var dialConn carrier.Conn
+	acceptConn := make(chan carrier.Conn, 1)
 	var closers []func() error
 	switch kind {
 	case model.TCP:
 		x, y := tcpPair(b)
-		dialConn = transport.NewStream(x)
-		acceptConn <- transport.NewStream(y)
+		dialConn = carrier.NewStream(x)
+		acceptConn <- carrier.NewStream(y)
 	case model.UDP:
-		hubA, err := transport.ListenUDP(ctx, "127.0.0.1:0")
+		hubA, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
 		if err != nil {
 			b.Fatal(err)
 		}
-		hubB, err := transport.ListenUDP(ctx, "127.0.0.1:0")
+		hubB, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
 		if err != nil {
 			b.Fatal(err)
 		}

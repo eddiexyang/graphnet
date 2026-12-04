@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -32,7 +32,7 @@ const (
 // the transport connection. A single Receive loop must remain active to service
 // retransmitted UDP handshake messages as well as application traffic.
 type Channel struct {
-	conn           transport.Conn
+	conn           carrier.Conn
 	session        *noise.Session
 	sendMu         sync.Mutex
 	sendBuffer     []byte
@@ -74,7 +74,7 @@ func (c *Channel) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 // Message 1 and returns its configured identities and cipher suite.
 type Resolve func(noise.ClientHello) (noise.Config, error)
 
-func Dial(parent context.Context, conn transport.Conn, config noise.Config) (channel *Channel, err error) {
+func Dial(parent context.Context, conn carrier.Conn, config noise.Config) (channel *Channel, err error) {
 	defer func() {
 		if err != nil {
 			conn.Close()
@@ -112,7 +112,7 @@ func Dial(parent context.Context, conn transport.Conn, config noise.Config) (cha
 	return &Channel{conn: conn, session: session, unreliable: unreliable, ignore: [][]byte{reply}}, nil
 }
 
-func Accept(parent context.Context, conn transport.Conn, kind noise.Carrier, identity ed25519.PrivateKey, replay *noise.ReplayFilter, resolve Resolve) (channel *Channel, err error) {
+func Accept(parent context.Context, conn carrier.Conn, kind noise.Carrier, identity ed25519.PrivateKey, replay *noise.ReplayFilter, resolve Resolve) (channel *Channel, err error) {
 	defer func() {
 		if err != nil {
 			conn.Close()
@@ -158,7 +158,7 @@ func Accept(parent context.Context, conn transport.Conn, kind noise.Carrier, ide
 	return &Channel{conn: conn, session: session, unreliable: unreliable, repeatRequest: first, repeatResponse: reply, ignore: [][]byte{first}}, nil
 }
 
-func exchange(ctx context.Context, conn transport.Conn, unreliable bool, out []byte, want byte, duplicate []byte) ([]byte, error) {
+func exchange(ctx context.Context, conn carrier.Conn, unreliable bool, out []byte, want byte, duplicate []byte) ([]byte, error) {
 	if err := conn.Send(ctx, out); err != nil {
 		return nil, err
 	}
@@ -197,26 +197,26 @@ func exchange(ctx context.Context, conn transport.Conn, unreliable bool, out []b
 		return nil, errors.New("unexpected peer handshake message")
 	}
 }
-func isDatagram(conn transport.Conn) bool {
+func isDatagram(conn carrier.Conn) bool {
 	d, ok := conn.(interface{ Unreliable() bool })
 	return ok && d.Unreliable()
 }
-func markAuthenticated(conn transport.Conn) {
+func markAuthenticated(conn carrier.Conn) {
 	if d, ok := conn.(interface{ Authenticated() }); ok {
 		d.Authenticated()
 	}
 }
-func markAlive(conn transport.Conn) {
+func markAlive(conn carrier.Conn) {
 	if d, ok := conn.(interface{ Alive() }); ok {
 		d.Alive()
 	}
 }
-func setLocalHP(conn transport.Conn, pub ed25519.PublicKey) {
+func setLocalHP(conn carrier.Conn, pub ed25519.PublicKey) {
 	if hp, ok := conn.(interface{ SetLocalPublicKey(ed25519.PublicKey) }); ok {
 		hp.SetLocalPublicKey(pub)
 	}
 }
-func setPeerHP(conn transport.Conn, pub ed25519.PublicKey) {
+func setPeerHP(conn carrier.Conn, pub ed25519.PublicKey) {
 	if hp, ok := conn.(interface{ SetPeerPublicKey(ed25519.PublicKey) }); ok {
 		hp.SetPeerPublicKey(pub)
 	}

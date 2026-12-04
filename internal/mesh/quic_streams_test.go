@@ -13,16 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/mesh"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/testutil"
-	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
-func newQUICStreamFixture(t *testing.T, seedOffset byte, quicOpts transport.QUICOptions, onPacket func([]byte), onStream mesh.StreamHandler) (*mesh.Mesh, *mesh.Mesh, model.ID, model.ID, model.ID) {
+func newQUICStreamFixture(t *testing.T, seedOffset byte, quicOpts carrier.QUICOptions, onPacket func([]byte), onStream mesh.StreamHandler) (*mesh.Mesh, *mesh.Mesh, model.ID, model.ID, model.ID) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -158,7 +158,7 @@ func TestQUICStreamsBackpressureIsolationAndPackets(t *testing.T) {
 		_ = conn.CloseWrite()
 	}
 
-	quicOpts := transport.QUICOptions{
+	quicOpts := carrier.QUICOptions{
 		InitialStreamReceiveWindow:     64 << 10,
 		MaxStreamReceiveWindow:         128 << 10,
 		InitialConnectionReceiveWindow: 2 << 20,
@@ -282,7 +282,7 @@ func TestQUICStreamHopSessionDeliveryAndAbort(t *testing.T) {
 		}
 	}
 
-	_, meshB, netID, nodeA, _ := newQUICStreamFixture(t, 90, transport.QUICOptions{}, nil, handler)
+	_, meshB, netID, nodeA, _ := newQUICStreamFixture(t, 90, carrier.QUICOptions{}, nil, handler)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

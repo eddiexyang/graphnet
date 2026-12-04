@@ -11,16 +11,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/testutil"
-	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // The receiver exposes only the original single-message transport API.
-type legacyChannelTransport struct{ transport.Conn }
+type legacyChannelTransport struct{ carrier.Conn }
 
 func (l legacyChannelTransport) SetLocalPublicKey(pub ed25519.PublicKey) {
 	if hp, ok := l.Conn.(interface{ SetLocalPublicKey(ed25519.PublicKey) }); ok {
@@ -35,7 +35,7 @@ func (l legacyChannelTransport) SetPeerPublicKey(pub ed25519.PublicKey) {
 }
 
 type framedChannelTransport struct {
-	*transport.Stream
+	*carrier.Stream
 	framed atomic.Int32
 }
 
@@ -216,8 +216,8 @@ func TestPacketChannelBatchWithLegacyReceiver(t *testing.T) {
 				x, y := net.Pipe()
 				defer x.Close()
 				defer y.Close()
-				framed := &framedChannelTransport{Stream: transport.NewStream(x)}
-				var outgoing transport.Conn = framed
+				framed := &framedChannelTransport{Stream: carrier.NewStream(x)}
+				var outgoing carrier.Conn = framed
 				if !contiguous {
 					outgoing = legacyChannelTransport{Conn: framed}
 				}
@@ -227,7 +227,7 @@ func TestPacketChannelBatchWithLegacyReceiver(t *testing.T) {
 				}
 				accepted := make(chan result, 1)
 				go func() {
-					channel, err := Accept(ctx, legacyChannelTransport{Conn: transport.NewStream(y)}, noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
+					channel, err := Accept(ctx, legacyChannelTransport{Conn: carrier.NewStream(y)}, noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 					accepted <- result{channel, err}
 				}()
 				sender, err := Dial(ctx, outgoing, a)
@@ -284,7 +284,7 @@ func TestPacketChannelBatchWithLegacyReceiver(t *testing.T) {
 }
 
 type oversizedBatchTransport struct {
-	transport.Conn
+	carrier.Conn
 	batches chan []*packetbuf.Buffer
 }
 
@@ -327,14 +327,14 @@ func TestReceiveOwnedBatchRejectsForgedOversizedBatchOnUDP(t *testing.T) {
 	batches := make(chan []*packetbuf.Buffer, 2)
 	accepted := make(chan *Channel, 1)
 	go func() {
-		ch, err := Accept(ctx, &oversizedBatchTransport{Conn: transport.NewStream(y), batches: batches}, noise.UDP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
+		ch, err := Accept(ctx, &oversizedBatchTransport{Conn: carrier.NewStream(y), batches: batches}, noise.UDP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 		if err != nil {
 			t.Error(err)
 			return
 		}
 		accepted <- ch
 	}()
-	sx := transport.NewStream(x)
+	sx := carrier.NewStream(x)
 	sx.SetLocalPublicKey(keyA.Public().(ed25519.PublicKey))
 	sender, err := Dial(ctx, sx, a)
 	if err != nil {
@@ -374,7 +374,7 @@ func TestReceiveOwnedBatchRejectsForgedOversizedBatchOnUDP(t *testing.T) {
 }
 
 type captureSendTransport struct {
-	transport.Conn
+	carrier.Conn
 	captured chan []byte
 }
 

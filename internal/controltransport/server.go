@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/eddiexyang/graphnet/internal/transport"
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -102,7 +102,7 @@ func (s *Server) Serve() error {
 		if err != nil {
 			return err
 		}
-		if err := transport.ConfigureTCP(c); err != nil {
+		if err := carrier.ConfigureTCP(c); err != nil {
 			c.Close()
 			return err
 		}

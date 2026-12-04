@@ -12,10 +12,10 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/peer"
-	"github.com/eddiexyang/graphnet/internal/transport"
 )
 
 type introduction struct {
@@ -272,6 +272,9 @@ func (g *group) dial(ctx context.Context, candidate link.Candidate) error {
 }
 
 func (g *group) connect(ctx context.Context, candidate link.Candidate) (*peer.Channel, linkCaps, error) {
+	if err := candidate.Endpoint.Validate(); err != nil {
+		return nil, linkCaps{}, err
+	}
 	parsed, err := url.Parse(candidate.Endpoint.URL)
 	if err != nil {
 		return nil, linkCaps{}, err
@@ -280,11 +283,11 @@ func (g *group) connect(ctx context.Context, candidate link.Candidate) (*peer.Ch
 	if err != nil {
 		return nil, linkCaps{}, err
 	}
-	address, err := transport.EndpointDialAddress(candidate.Endpoint, candidate.Family, target)
+	address, err := carrier.DialAddress(parsed, candidate.Family, target)
 	if err != nil {
 		return nil, linkCaps{}, err
 	}
-	var raw transport.Conn
+	var raw carrier.Conn
 	if candidate.Endpoint.Transport == model.TCP && candidate.Method == link.Punch {
 		conn, err := g.mesh.dialTCPPunch(ctx, candidate, g.policy.Load().peer.PublicKey)
 		if err != nil {
@@ -293,19 +296,19 @@ func (g *group) connect(ctx context.Context, candidate link.Candidate) (*peer.Ch
 		raw = conn
 	} else if candidate.Endpoint.Transport == model.TCP {
 		dialer := net.Dialer{}
-		conn, err := transport.DialTCP(ctx, &dialer, "tcp"+strconv.Itoa(candidate.Family), address)
+		conn, err := carrier.DialTCP(ctx, &dialer, "tcp"+strconv.Itoa(candidate.Family), address)
 		if err != nil {
 			return nil, linkCaps{}, err
 		}
-		raw = transport.NewStream(conn)
+		raw = carrier.NewStream(conn)
 	} else if candidate.Endpoint.Transport == model.WS || candidate.Endpoint.Transport == model.WSS {
-		conn, err := transport.DialWebSocketAt(ctx, candidate.Endpoint, candidate.Family, g.policy.Load().peer.PublicKey, g.mesh.wsRoots, target)
+		conn, err := carrier.DialWebSocketAt(ctx, parsed, candidate.Family, g.policy.Load().peer.PublicKey, g.mesh.wsRoots, target)
 		if err != nil {
 			return nil, linkCaps{}, err
 		}
 		raw = conn
 	} else if candidate.Endpoint.Transport == model.QUIC {
-		conn, err := g.mesh.quic.DialAt(ctx, candidate.Endpoint, candidate.Family, g.policy.Load().peer.PublicKey, target)
+		conn, err := g.mesh.quic.DialAt(ctx, parsed, candidate.Family, g.policy.Load().peer.PublicKey, target)
 		if err != nil {
 			return nil, linkCaps{}, err
 		}

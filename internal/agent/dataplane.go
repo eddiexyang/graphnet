@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/gateway"
 	"github.com/eddiexyang/graphnet/internal/ippkt"
@@ -24,7 +25,6 @@ import (
 	"github.com/eddiexyang/graphnet/internal/mesh"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
 	"github.com/eddiexyang/graphnet/internal/wire"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -212,7 +212,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 			port = 0
 		}
 		next.mesh, err = mesh.NewWithOptions(r.ctx, r.identity, r.options.BindHost, port, r.receiveBatch, headers{r}, mesh.Options{
-			QUIC: transport.QUICOptions{
+			QUIC: carrier.QUICOptions{
 				MaxStreamReceiveWindow:     r.options.QUICStreamReceiveWindow,
 				MaxConnectionReceiveWindow: r.options.QUICConnectionReceiveWindow,
 			},

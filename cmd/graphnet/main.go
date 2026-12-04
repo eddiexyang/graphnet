@@ -17,12 +17,12 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/agent"
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/cluster"
 	"github.com/eddiexyang/graphnet/internal/control"
 	"github.com/eddiexyang/graphnet/internal/controltransport"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/store"
-	"github.com/eddiexyang/graphnet/internal/transport"
 )
 
 var version = "dev"
@@ -167,7 +167,7 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 	var carriers *controltransport.Server
 	var runtime *cluster.Runtime
 	if !insecure {
-		listener, err := transport.ListenTCP(ctx, listen)
+		listener, err := carrier.ListenTCP(ctx, listen)
 		if err != nil {
 			return false, err
 		}

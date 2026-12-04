@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/eddiexyang/graphnet/internal/transport"
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -38,7 +38,7 @@ func DialContext(kind string, roots *x509.CertPool, serverNames ...string) func(
 		}
 		switch kind {
 		case "", "tcp":
-			return transport.DialTCP(ctx, &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, network, addr)
+			return carrier.DialTCP(ctx, &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, network, addr)
 		case "grpc":
 			return dialGRPC(ctx, addr)
 		default:
@@ -67,7 +67,7 @@ func GatewayDialContext(kind string, gatewayRoots *x509.CertPool) func(context.C
 		case "grpc":
 			return dialGRPC(ctx, addr)
 		default:
-			return transport.DialTCP(ctx, &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, network, addr)
+			return carrier.DialTCP(ctx, &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, network, addr)
 		}
 	}
 }
@@ -122,7 +122,7 @@ func dialGRPC(ctx context.Context, addr string) (net.Conn, error) {
 		grpc.WithNoProxy(), grpc.WithDisableServiceConfig(),
 		// grpc-go dials with its own context; carry the caller's socket hooks.
 		grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
-			return transport.DialTCP(sockets.With(dialCtx, hooks), &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, "tcp", addr)
+			return carrier.DialTCP(sockets.With(dialCtx, hooks), &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, "tcp", addr)
 		}),
 		grpc.WithMaxHeaderListSize(8192),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxChunk+4), grpc.MaxCallSendMsgSize(maxChunk+4)))

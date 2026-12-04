@@ -13,9 +13,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/transport"
 )
 
 type punchKey struct {
@@ -152,7 +152,7 @@ func punchAddress(addr net.Addr) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(value.Addr().Unmap(), value.Port()), nil
 }
 
-func (m *Mesh) installPunch(session *transport.PunchMux) bool {
+func (m *Mesh) installPunch(session *carrier.PunchMux) bool {
 	address, err := punchAddress(session.RemoteAddr())
 	if err != nil {
 		return false
@@ -206,7 +206,7 @@ func (m *Mesh) installPunch(session *transport.PunchMux) bool {
 	return true
 }
 
-func (m *Mesh) dialTCPPunch(ctx context.Context, candidate link.Candidate, identity ed25519.PublicKey) (*transport.PunchStream, error) {
+func (m *Mesh) dialTCPPunch(ctx context.Context, candidate link.Candidate, identity ed25519.PublicKey) (*carrier.PunchStream, error) {
 	u, err := url.Parse(candidate.Endpoint.URL)
 	if err != nil || len(identity) != ed25519.PublicKeySize {
 		return nil, errors.New("invalid TCP punch candidate")
@@ -248,7 +248,7 @@ func (m *Mesh) dialTCPPunch(ctx context.Context, candidate link.Candidate, ident
 
 const tcpPunchConnectTimeout = 8 * time.Second
 
-func (m *Mesh) findInstalledPunchLocked(remote netip.AddrPort, identity [32]byte) *transport.PunchMux {
+func (m *Mesh) findInstalledPunchLocked(remote netip.AddrPort, identity [32]byte) *carrier.PunchMux {
 	for existing, session := range m.punches {
 		if existing.remote != remote || existing.identity != identity {
 			continue
@@ -265,7 +265,7 @@ func (m *Mesh) findInstalledPunchLocked(remote netip.AddrPort, identity [32]byte
 
 // waitForInstalledPunch waits briefly for an incoming PunchMux accepted on the
 // same 4-tuple when an outgoing DialTCPPort hits EADDRINUSE during handshake.
-func (m *Mesh) waitForInstalledPunch(ctx context.Context, remote netip.AddrPort, identity [32]byte, wait time.Duration) *transport.PunchMux {
+func (m *Mesh) waitForInstalledPunch(ctx context.Context, remote netip.AddrPort, identity [32]byte, wait time.Duration) *carrier.PunchMux {
 	deadline := time.Now().Add(wait)
 	for {
 		m.mu.Lock()
@@ -298,7 +298,7 @@ func (m *Mesh) waitForInstalledPunch(ctx context.Context, remote netip.AddrPort,
 	}
 }
 
-func (m *Mesh) punchStream(ctx context.Context, remote netip.AddrPort, identity ed25519.PublicKey) (*transport.PunchStream, error) {
+func (m *Mesh) punchStream(ctx context.Context, remote netip.AddrPort, identity ed25519.PublicKey) (*carrier.PunchStream, error) {
 	k := punchKey{remote: remote, identity: [32]byte(identity)}
 	m.mu.Lock()
 	if !m.allowsTCPPunchLocked(identity) {
@@ -328,19 +328,19 @@ func (m *Mesh) punchStream(ctx context.Context, remote netip.AddrPort, identity 
 	pending := &punchDial{done: make(chan struct{})}
 	m.punchDials[k] = pending
 	m.mu.Unlock()
-	var result *transport.PunchStream
+	var result *carrier.PunchStream
 	connectCtx, cancelConnect := context.WithTimeout(ctx, tcpPunchConnectTimeout)
-	conn, err := transport.DialTCPPort(connectCtx, m.listener.Addr().(*net.TCPAddr), remote)
+	conn, err := carrier.DialTCPPort(connectCtx, m.listener.Addr().(*net.TCPAddr), remote)
 	cancelConnect()
-	var reused *transport.PunchMux
+	var reused *carrier.PunchMux
 	if err != nil && addressInUse(err) {
 		reused = m.waitForInstalledPunch(ctx, remote, k.identity, 2*time.Second)
 	}
 	if reused != nil {
 		err = nil
 	} else if err == nil {
-		var session *transport.PunchMux
-		session, err = transport.NewPunchMux(ctx, conn, m.identity, m.tls, func() []ed25519.PublicKey {
+		var session *carrier.PunchMux
+		session, err = carrier.NewPunchMux(ctx, conn, m.identity, m.tls, func() []ed25519.PublicKey {
 			if !m.allowsTCPPunch(identity) {
 				return nil
 			}

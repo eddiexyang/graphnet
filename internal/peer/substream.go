@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -19,7 +19,7 @@ import (
 // zero persistent read/write buffers while idle or backpressured, borrowing
 // pooled packetbuf storage only for the active record in flight.
 type Substream struct {
-	raw        *transport.QUICSubstream
+	raw        *carrier.QUICSubstream
 	cipher     *noise.SubstreamCipher
 	sendMu     sync.Mutex
 	readMu     sync.Mutex
@@ -29,7 +29,7 @@ type Substream struct {
 	pendingOff int
 }
 
-func newSubstream(raw *transport.QUICSubstream, session *noise.Session) (*Substream, error) {
+func newSubstream(raw *carrier.QUICSubstream, session *noise.Session) (*Substream, error) {
 	cipher, err := session.NewSubstreamCipher(raw.StreamID())
 	if err != nil {
 		raw.Close()
@@ -276,19 +276,19 @@ func (s *Substream) ReceiveOwnedRecord() (byte, []byte, *packetbuf.Buffer, error
 
 // SubstreamErrorCode extracts the peer's QUIC stream reset/stop error code.
 func SubstreamErrorCode(err error) (uint64, bool) {
-	return transport.StreamErrorCode(err)
+	return carrier.StreamErrorCode(err)
 }
 
 // SupportsSubstreams reports whether the underlying transport supports native
 // multiplexed substreams.
 func (c *Channel) SupportsSubstreams() bool {
-	_, ok := c.conn.(*transport.QUIC)
+	_, ok := c.conn.(*carrier.QUIC)
 	return ok
 }
 
 // OpenSubstream opens an authenticated, independently encrypted substream.
 func (c *Channel) OpenSubstream(ctx context.Context, urgency int8, incremental bool) (*Substream, error) {
-	q, ok := c.conn.(*transport.QUIC)
+	q, ok := c.conn.(*carrier.QUIC)
 	if !ok {
 		return nil, errors.New("transport does not support substreams")
 	}
@@ -301,7 +301,7 @@ func (c *Channel) OpenSubstream(ctx context.Context, urgency int8, incremental b
 
 // AcceptSubstream accepts a peer-opened authenticated substream.
 func (c *Channel) AcceptSubstream(ctx context.Context) (*Substream, error) {
-	q, ok := c.conn.(*transport.QUIC)
+	q, ok := c.conn.(*carrier.QUIC)
 	if !ok {
 		return nil, errors.New("transport does not support substreams")
 	}

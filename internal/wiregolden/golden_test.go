@@ -21,11 +21,11 @@ import (
 	"testing/cryptotest"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/peer"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
-	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -252,7 +252,7 @@ func TestStreamCarrier(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		accepted := make(chan *peer.Channel, 1)
 		go func() {
-			ch, err := peer.Accept(ctx, transport.NewStream(cb), noise.TCP, responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
+			ch, err := peer.Accept(ctx, carrier.NewStream(cb), noise.TCP, responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
 				return config(model.KEXX25519, suite, model.TCP, false), nil
 			})
 			if err != nil {
@@ -260,7 +260,7 @@ func TestStreamCarrier(t *testing.T) {
 			}
 			accepted <- ch
 		}()
-		dialer, err := peer.Dial(ctx, transport.NewStream(ca), config(model.KEXX25519, suite, model.TCP, true))
+		dialer, err := peer.Dial(ctx, carrier.NewStream(ca), config(model.KEXX25519, suite, model.TCP, true))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -299,12 +299,12 @@ func TestUDPCarrier(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cryptotest.SetGlobalRandom(t, 3)
-	hubA, err := transport.ListenUDP(ctx, "127.0.0.1:0")
+	hubA, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer hubA.Close()
-	hubB, err := transport.ListenUDP(ctx, "127.0.0.1:0")
+	hubB, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

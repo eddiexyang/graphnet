@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/testutil"
-	"github.com/eddiexyang/graphnet/internal/transport"
 )
 
 // Handshake initiation arrives from anyone who can reach the port.
@@ -58,10 +58,10 @@ func channelPair(tb testing.TB) (*Channel, *Channel) {
 	x, y := net.Pipe()
 	accepted := make(chan *Channel, 1)
 	go func() {
-		channel, _ := Accept(ctx, transport.NewStream(y), noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
+		channel, _ := Accept(ctx, carrier.NewStream(y), noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 		accepted <- channel
 	}()
-	sender, err := Dial(ctx, transport.NewStream(x), a)
+	sender, err := Dial(ctx, carrier.NewStream(x), a)
 	if err != nil {
 		tb.Fatal(err)
 	}

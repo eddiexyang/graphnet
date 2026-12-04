@@ -17,12 +17,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/peer"
-	"github.com/eddiexyang/graphnet/internal/transport"
 	quic "github.com/eddiexyang/quic-go"
 )
 
@@ -61,8 +61,8 @@ type Mesh struct {
 	ctx                context.Context
 	cancel             context.CancelFunc
 	listener           net.Listener
-	tcp                *transport.TCP
-	punches            map[punchKey]*transport.PunchMux
+	tcp                *carrier.TCP
+	punches            map[punchKey]*carrier.PunchMux
 	punchDials         map[punchKey]*punchDial
 	punchNotify        chan struct{}
 	webListener        *connIngress
@@ -73,8 +73,8 @@ type Mesh struct {
 	wsRoots            *x509.CertPool
 	sniffSlots         chan struct{}
 	pending            map[net.Conn]bool
-	udp                *transport.UDP
-	quic               *transport.QUICHub
+	udp                *carrier.UDP
+	quic               *carrier.QUICHub
 	receive            Receive
 	mu                 sync.Mutex
 	groups             map[key]*group
@@ -93,7 +93,7 @@ type Mesh struct {
 
 // Options configures transport and mux receive windows for a Mesh.
 type Options struct {
-	QUIC         transport.QUICOptions
+	QUIC         carrier.QUICOptions
 	StreamWindow uint64
 	// OriginClientCAs requires incoming WSS connections to authenticate with
 	// a client certificate signed by one of these CAs (CDN mTLS origin pull).
@@ -114,7 +114,7 @@ func NewWithOptions(parent context.Context, identity ed25519.PrivateKey, host st
 	if len(identity) != ed25519.PrivateKeySize || receive == nil || headers == nil {
 		return nil, errors.New("mesh requires identity, packet receiver and headers")
 	}
-	tlsConfig, err := transport.PeerServerTLS(identity)
+	tlsConfig, err := carrier.PeerServerTLS(identity)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +123,7 @@ func NewWithOptions(parent context.Context, identity ed25519.PrivateKey, host st
 		quicBudget = quic.NewStreamReceiveBudget(opts.StreamWindow)
 		opts.QUIC.StreamReceiveBudget = quicBudget
 	}
-	listener, udp, quicHub, err := listenTransports(parent, identity, host, port, transport.ListenTCP, opts.QUIC)
+	listener, udp, quicHub, err := listenTransports(parent, identity, host, port, carrier.ListenTCP, opts.QUIC)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +133,7 @@ func NewWithOptions(parent context.Context, identity ed25519.PrivateKey, host st
 	m.dns = newEndpointDNS()
 	m.tcp = listener
 	m.quic = quicHub
-	m.punches = map[punchKey]*transport.PunchMux{}
+	m.punches = map[punchKey]*carrier.PunchMux{}
 	m.punchDials = map[punchKey]*punchDial{}
 	m.tls = tlsConfig
 	m.wsRoots = opts.WebSocketRoots
@@ -181,7 +181,7 @@ func (m *Mesh) Close() error {
 	groups := m.groups
 	m.groups = map[key]*group{}
 	punches := m.punches
-	m.punches = map[punchKey]*transport.PunchMux{}
+	m.punches = map[punchKey]*carrier.PunchMux{}
 	pending := make([]net.Conn, 0, len(m.pending))
 	for conn := range m.pending {
 		pending = append(pending, conn)
@@ -266,7 +266,7 @@ func (m *Mesh) Apply(snapshot model.Snapshot) error {
 		}
 	}
 	m.replay.Prune(admittedPeers)
-	stalePunches := []*transport.PunchMux{}
+	stalePunches := []*carrier.PunchMux{}
 	for k, session := range m.punches {
 		if !m.allowsTCPPunchLocked(session.Identity()) {
 			delete(m.punches, k)
@@ -380,7 +380,7 @@ func (m *Mesh) acceptQUIC() {
 		m.accept(conn, model.QUIC)
 	}
 }
-func (m *Mesh) accept(conn transport.Conn, kind model.Transport) {
+func (m *Mesh) accept(conn carrier.Conn, kind model.Transport) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -406,7 +406,7 @@ func (m *Mesh) accept(conn transport.Conn, kind model.Transport) {
 		channel, err := peer.Accept(ctx, conn, noise.Carrier(kind), m.identity, &m.replay, func(hello noise.ClientHello) (noise.Config, error) {
 			resolvedKind := kind
 			if resolvedKind == "" {
-				ws, ok := conn.(*transport.WebSocket)
+				ws, ok := conn.(*carrier.WebSocket)
 				if !ok || !m.allowsEndpoint(model.Transport(hello.Carrier), ws.EndpointPath()) {
 					return noise.Config{}, errors.New("WebSocket endpoint policy denied")
 				}
@@ -709,7 +709,7 @@ func (g *group) register(channel *peer.Channel, candidate link.Candidate, pathEx
 	}()
 }
 
-func candidateIngress(candidate link.Candidate, conn transport.Conn) bool {
+func candidateIngress(candidate link.Candidate, conn carrier.Conn) bool {
 	// A scoped literal belongs to a receiving interface, not merely an address
 	// family. Prevent a link arriving on a different NIC from claiming its ID.
 	if candidate.NeedsScope() {
@@ -734,7 +734,7 @@ func candidateIngress(candidate link.Candidate, conn transport.Conn) bool {
 		if err != nil || candidate.Endpoint.Source != model.Manual {
 			return false
 		}
-		return transport.WebSocketPath(parsed) == path.EndpointPath()
+		return carrier.WebSocketPath(parsed) == path.EndpointPath()
 	}
 	return candidate.Family == addressFamily(conn.RemoteAddr())
 }

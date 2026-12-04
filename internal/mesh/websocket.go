@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/transport"
 )
 
 type wsRawConnKey struct{}
@@ -42,7 +42,7 @@ func (m *Mesh) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
 		return
 	}
-	path := transport.WebSocketPath(r.URL)
+	path := carrier.WebSocketPath(r.URL)
 	tlsState := r.TLS
 	if tlsState == nil {
 		tlsState, _ = r.Context().Value(wsTLSStateKey{}).(*tls.ConnectionState)
@@ -84,7 +84,7 @@ func (m *Mesh) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	accept := transport.WebSocketAcceptKey(clientKey)
+	accept := carrier.WebSocketAcceptKey(clientKey)
 	resp := fmt.Sprintf(
 		"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
 		accept,
@@ -97,5 +97,5 @@ func (m *Mesh) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 	// WSS may terminate at a CDN or reverse proxy (optionally with mTLS origin
 	// pull). No subprotocol is negotiated; the encrypted Noise IK Message 1
 	// specifies WS vs WSS and binds it to the configured endpoint policy.
-	m.accept(transport.NewWebSocket(conn, brw.Reader, rawSock, local, remote, path, false), kind)
+	m.accept(carrier.NewWebSocket(conn, brw.Reader, rawSock, local, remote, path, false), kind)
 }
