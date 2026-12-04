@@ -128,7 +128,7 @@ func (d *kernelTUN) Write(p []byte) (int, error) {
 	d.channels.Lock()
 	udp, icmp := d.udp, d.icmp
 	d.channels.Unlock()
-	if udp != nil && packet.IsUDP(p) {
+	if udp != nil && testutil.IsUDP(p) {
 		select {
 		case udp <- bytes.Clone(p):
 		default:
@@ -197,7 +197,7 @@ func (d *kernelTUN) ReadOwnedOffloadBatch(buffers [][]byte, sizes, segmentSizes 
 	}
 	for i := range n {
 		raw := buffers[i][:sizes[i]]
-		if !packet.IsTCP(raw) || packet.HasExtensionFragment(raw) {
+		if !packet.IsTCP(raw) {
 			continue
 		}
 		p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(raw)})

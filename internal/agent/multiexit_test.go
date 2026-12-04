@@ -16,6 +16,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/routing"
+	"github.com/eddiexyang/graphnet/internal/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -290,7 +291,7 @@ func datagramExit(t *testing.T, devices []*kernelTUN, state model.State, from ui
 
 func checkDatagram(t *testing.T, got []byte, source, destination netip.AddrPort, message []byte, exit int) int {
 	t.Helper()
-	if s, d, payload, ok := packet.UDPDatagram(got); !ok || s != source || d != destination || !bytes.Equal(payload, message) {
+	if s, d, payload, ok := testutil.UDPDatagram(got); !ok || s != source || d != destination || !bytes.Equal(payload, message) {
 		t.Fatalf("exit %d received a changed datagram", exit)
 	}
 	return exit

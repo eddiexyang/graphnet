@@ -33,7 +33,7 @@ func FuzzQUICGate(f *testing.F) {
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		now := time.Now()
 		clear(q.knocks)
-		if q.admit(raw, remote, now) && len(raw) > 5 && raw[0]&0x80 != 0 && raw[0]&0x30 == 0 && (int(raw[5]) != quicIDSize || !q.ids.verify(raw[6:6+quicIDSize])) {
+		if q.admit(raw, remote, now) && len(raw) > 5 && raw[0]&0x80 != 0 && raw[0]&0x30 == 0 && (int(raw[5]) != quicIDSize || !q.verifyID(raw[6:6+quicIDSize])) {
 			t.Fatal("an Initial passed without a knock")
 		}
 		q.knock(raw, remote, now)

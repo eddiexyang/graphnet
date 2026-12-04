@@ -403,13 +403,6 @@ func WebSocketPath(u *url.URL) string {
 	return u.EscapedPath()
 }
 
-// DialWebSocket disables redirects and environment HTTP proxies, and fixes the
-// configured IPv4/IPv6 candidate family at the actual socket dial. RootCAs nil
-// uses system roots for public TLS proxies/CDNs; direct Agents use the identity pin.
-func DialWebSocket(ctx context.Context, endpoint model.Endpoint, family int, identity ed25519.PublicKey, roots *x509.CertPool) (*WebSocket, error) {
-	return DialWebSocketAt(ctx, endpoint, family, identity, roots, netip.Addr{})
-}
-
 func headerContainsToken(h http.Header, key, token string) bool {
 	for _, v := range h.Values(key) {
 		for _, part := range strings.Split(v, ",") {

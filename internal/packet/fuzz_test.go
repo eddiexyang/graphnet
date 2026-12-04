@@ -14,13 +14,7 @@ func FuzzPacketParsers(f *testing.F) {
 	f.Add(make([]byte, HeaderSize+20))
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		ParseView(raw)
-		ReadFrame(bytes.NewReader(raw))
 		IsTCP(raw)
-		IsUDP(raw)
-		HasExtensionFragment(raw)
-		var classifier FragmentClassifier
-		classifier.Classify(bytes.Clone(raw))
-		UDPDatagram(raw)
 		TCPFlow(raw)
 		TCPHeaderLength(raw)
 		if _, err := InspectIP(raw); err != nil {

@@ -216,9 +216,6 @@ type Link struct {
 	// movedLocked.
 	streamSeen      atomic.Int64
 	lastPongNonce   uint64
-	lastTraffic     time.Time
-	sampledRX       uint64
-	sampledTX       uint64
 	rtt             time.Duration
 	sent, lost      uint64
 	rx, tx, dropped atomic.Uint64
@@ -1197,23 +1194,6 @@ func (l *Link) failed() {
 	}
 }
 
-// Sample user-byte counters during maintenance/selection, not on the packet
-// hot path. Control messages and keepalives do not extend the activity window.
-func (l *Link) sampleTrafficLocked(now time.Time) {
-	rx, tx := l.rx.Load(), l.tx.Load()
-	if rx != l.sampledRX || tx != l.sampledTX {
-		l.lastTraffic = now
-		l.sampledRX, l.sampledTX = rx, tx
-	}
-}
-
-func (l *Link) recentlyActive(now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.sampleTrafficLocked(now)
-	return !l.lastTraffic.IsZero() && now.Sub(l.lastTraffic) < 5*time.Second
-}
-
 func (l *Link) keepOnFailure() bool {
 	keep := l.keep.Load()
 	return keep != nil && (*keep)()
@@ -1300,8 +1280,6 @@ func (l *Link) heartbeat(now time.Time) bool {
 			}
 		}
 	}
-	// Keeps lastTraffic current for selection hysteresis (recentlyActive).
-	l.sampleTrafficLocked(now)
 	if !l.lastPing.IsZero() && now.Sub(l.lastPing) < interval {
 		return true
 	}

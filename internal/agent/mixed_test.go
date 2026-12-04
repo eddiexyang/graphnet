@@ -47,7 +47,7 @@ func TestMixedCarriersDeliver(t *testing.T) {
 			to := netip.AddrPortFrom(nodes[2].Address, 5001)
 			message := bytes.Repeat([]byte("across carriers "), 50)
 			got := sendUDP(t, devices[0], devices[2], packet.UDP(from, to, message))
-			if source, destination, payload, ok := packet.UDPDatagram(got); !ok || source != from || destination != to || !bytes.Equal(payload, message) {
+			if source, destination, payload, ok := testutil.UDPDatagram(got); !ok || source != from || destination != to || !bytes.Equal(payload, message) {
 				t.Fatal("the datagram changed")
 			}
 

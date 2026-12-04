@@ -23,7 +23,7 @@ func TestUnreadableCachedSnapshotIsSkipped(t *testing.T) {
 	if got, _, err := cache.Snapshots(); err != nil || got != nil {
 		t.Fatalf("unreadable snapshot restored: %v %v", got, err)
 	}
-	if err := NewReconciler(cache, controllerTestRuntime{}).Restore(t.Context()); err != nil {
+	if err := NewReconciler(cache, controllerTestRuntime{}).restoreCached(t.Context()); err != nil {
 		t.Fatal("restore failed:", err)
 	}
 	next := desired.Clone()

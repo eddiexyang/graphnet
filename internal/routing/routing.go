@@ -110,13 +110,9 @@ func ClientNodes(n model.Network) map[model.ID]bool {
 	return clients
 }
 
-// LocalRoutes computes an Agent's forwarding table over the edges usable
-// reports, with the same metric and tie breaking as the controller.
-func LocalRoutes(config model.NetworkConfig, usable func(model.TopologyEdge) bool) []model.Route {
-	return LocalRoutesFallback(config, usable, nil)
-}
-
-// LocalRoutesFallback keeps routes over usable edges and uses fallback edges
+// LocalRoutesFallback computes an Agent's forwarding table over the edges usable
+// reports, with the same metric and tie breaking as the controller. It keeps
+// routes over usable edges and uses fallback edges
 // to reach destinations that are otherwise unreachable. On a converged graph,
 // a fallback next hop either has a usable path to the destination or is closer
 // to it in the graph including fallback edges.

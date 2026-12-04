@@ -107,9 +107,6 @@ func ListenUDP(ctx context.Context, address string) (*UDP, error) {
 	return newUDP(sockets)
 }
 
-// NewUDP takes ownership of socket, including cleanup if setup fails.
-func NewUDP(socket *net.UDPConn) (*UDP, error) { return newUDP([]*net.UDPConn{socket}) }
-
 func newUDP(sockets []*net.UDPConn) (*UDP, error) {
 	for _, socket := range sockets {
 		// macOS defaults may be smaller than one permitted GraphNet message.

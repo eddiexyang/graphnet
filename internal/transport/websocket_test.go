@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/http"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -73,7 +74,7 @@ func TestWebSocketFramingBatchAndTLS13X25519(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
-			clientWS, err := DialWebSocket(ctx, ep, 4, pub, nil)
+			clientWS, err := DialWebSocketAt(ctx, ep, 4, pub, nil, netip.Addr{})
 			if err != nil {
 				t.Fatal(err)
 			}

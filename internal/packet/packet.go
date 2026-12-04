@@ -5,8 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"fmt"
-	"io"
 
 	"github.com/eddiexyang/graphnet/internal/model"
 )
@@ -138,69 +136,4 @@ func ParseView(frame []byte) (View, error) {
 	p.Sequence = binary.BigEndian.Uint64(frame[72:80])
 	p.Payload = frame[HeaderSize:]
 	return p, nil
-}
-
-// Parse retains the string-ID API for callers that need a materialized Header.
-func Parse(frame []byte) (Packet, error) {
-	v, err := ParseView(frame)
-	if err != nil {
-		return Packet{}, err
-	}
-	return Packet{Header: Header{
-		Kind:        v.Kind,
-		Network:     model.ID(hex.EncodeToString(v.Network[:])),
-		Source:      model.ID(hex.EncodeToString(v.Source[:])),
-		Destination: model.ID(hex.EncodeToString(v.Destination[:])),
-		HopLimit:    v.HopLimit, Epoch: v.Epoch, Flow: v.Flow, Sequence: v.Sequence,
-	}, Payload: v.Payload}, nil
-}
-
-func (p *Packet) Forward() error {
-	if p.Header.HopLimit <= 1 {
-		return ErrHopLimit
-	}
-	p.Header.HopLimit--
-	return nil
-}
-
-// ReadFrame checks the size before allocation, including for malicious peers.
-func ReadFrame(r io.Reader) ([]byte, error) {
-	var size [4]byte
-	if _, err := io.ReadFull(r, size[:]); err != nil {
-		return nil, err
-	}
-	n := binary.BigEndian.Uint32(size[:])
-	if n <= HeaderSize || n > MaxFrame {
-		return nil, fmt.Errorf("invalid stream frame length %d", n)
-	}
-	frame := make([]byte, n)
-	_, err := io.ReadFull(r, frame)
-	return frame, err
-}
-func WriteFrame(w io.Writer, frame []byte) error {
-	if len(frame) <= HeaderSize || len(frame) > MaxFrame {
-		return errors.New("invalid stream frame length")
-	}
-	var size [4]byte
-	binary.BigEndian.PutUint32(size[:], uint32(len(frame)))
-	if err := writeAll(w, size[:]); err != nil {
-		return err
-	}
-	return writeAll(w, frame)
-}
-func writeAll(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := w.Write(data)
-		if n < 0 || n > len(data) {
-			return io.ErrShortWrite
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-		data = data[n:]
-	}
-	return nil
 }

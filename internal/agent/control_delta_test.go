@@ -138,7 +138,7 @@ func TestRenewalSendsSmallAcknowledgement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if err = c.reconcile.Restore(ctx); err != nil {
+	if err = c.reconcile.restoreCached(ctx); err != nil {
 		t.Fatal(err)
 	}
 	updates, acks := make(chan model.Snapshot, 1), make(chan struct{}, 1)

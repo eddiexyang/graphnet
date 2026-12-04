@@ -20,10 +20,6 @@ type InterfaceOptions struct {
 	ExcludeContainerIPs bool
 }
 
-func Interfaces(identity []byte, port uint16) ([]model.Endpoint, error) {
-	return InterfacesWithOptions(identity, port, InterfaceOptions{})
-}
-
 func InterfacesWithOptions(identity []byte, port uint16, options InterfaceOptions) ([]model.Endpoint, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {

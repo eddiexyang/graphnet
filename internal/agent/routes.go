@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 
@@ -122,23 +121,6 @@ func (c *Cache) saveRoutes(update model.RouteUpdate) error {
 	c.mu.Unlock()
 	c.disk.put(id, keyRoutes, raw)
 	return nil
-}
-
-func (r *Reconciler) restoreRoutes(revision uint64) error {
-	r.cache.mu.Lock()
-	raw := bytes.Clone(r.cache.routes)
-	r.cache.mu.Unlock()
-	if raw == nil {
-		return nil
-	}
-	var update model.RouteUpdate
-	if err := json.Unmarshal(raw, &update); err != nil {
-		return err
-	}
-	if update.Revision == 0 || update.Revision != revision {
-		return nil
-	}
-	return r.applyRoutes(update)
 }
 
 func (r *Reconciler) applyRoutes(update model.RouteUpdate) error {

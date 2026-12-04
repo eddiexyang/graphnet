@@ -140,7 +140,7 @@ func TestEqualCostAlternates(t *testing.T) {
 	if !reflect.DeepEqual(toC, want) {
 		t.Fatalf("route to C %+v", toC)
 	}
-	if local := routing.LocalRoutes(config, func(model.TopologyEdge) bool { return true }); !reflect.DeepEqual(local, config.Routes) {
+	if local := routing.LocalRoutesFallback(config, func(model.TopologyEdge) bool { return true }, nil); !reflect.DeepEqual(local, config.Routes) {
 		t.Fatalf("local routes %+v, compiled %+v", local, config.Routes)
 	}
 }

@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"net/netip"
 	"testing"
+
+	"github.com/eddiexyang/graphnet/internal/testutil"
 )
 
 func TestUDPRoundTrip(t *testing.T) {
 	for _, pair := range [][2]string{{"10.0.0.1:18263", "10.0.0.2:18263"}, {"[fd00::1]:18263", "[fd00::2]:18263"}} {
 		source, destination := netip.MustParseAddrPort(pair[0]), netip.MustParseAddrPort(pair[1])
 		raw := UDP(source, destination, []byte("replay"))
-		gotSource, gotDestination, payload, ok := UDPDatagram(raw)
+		gotSource, gotDestination, payload, ok := testutil.UDPDatagram(raw)
 		if !ok || gotSource != source || gotDestination != destination || !bytes.Equal(payload, []byte("replay")) {
 			t.Fatalf("%s: got %v %v %q %v", pair[0], gotSource, gotDestination, payload, ok)
 		}

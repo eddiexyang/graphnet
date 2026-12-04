@@ -778,12 +778,3 @@ func (ids quicIDs) macInto(dst []byte, prefix []byte) []byte {
 	mac.Write(prefix)
 	return mac.Sum(dst)
 }
-
-func (ids quicIDs) verify(id []byte) bool {
-	if len(id) != quicIDSize || id[0] != quicIDPrefix {
-		return false
-	}
-	var sum [sha256.Size]byte
-	ids.macInto(sum[:0], id[:quicIDRandom])
-	return subtle.ConstantTimeCompare(sum[:quicIDSize-quicIDRandom], id[quicIDRandom:]) == 1
-}

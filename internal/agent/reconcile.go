@@ -96,37 +96,6 @@ func (r *Reconciler) failure(err error) {
 	}
 }
 
-// Restore starts the last durable desired configuration without contacting the
-// controller. If it cannot be applied, the last successful snapshot is restored.
-func (r *Reconciler) Restore(ctx context.Context) error {
-	r.applyMu.Lock()
-	defer r.applyMu.Unlock()
-	desired, applied, err := r.cache.Snapshots()
-	if err != nil {
-		return err
-	}
-	if desired == nil {
-		return nil
-	}
-	if err = r.runtime.Apply(ctx, desired.Clone()); err == nil {
-		if err := r.cache.MarkApplied(*desired); err != nil {
-			return err
-		}
-		r.status(desired.Revision, nil)
-		return r.restoreRoutes(desired.Revision)
-	}
-	failure := &ApplyError{Err: err}
-	if applied != nil && applied.Revision != desired.Revision {
-		if err := r.runtime.Apply(ctx, applied.Clone()); err != nil {
-			return errors.Join(failure, fmt.Errorf("restore prior configuration: %w", err))
-		}
-		r.status(applied.Revision, failure)
-		return r.restoreRoutes(applied.Revision)
-	}
-	r.failure(failure)
-	return failure
-}
-
 // Accept provides the ordering boundary: validate -> persist -> apply -> ACK.
 // The report never advances to a revision that failed runtime application.
 func (r *Reconciler) Accept(ctx context.Context, snapshot model.Snapshot) error {

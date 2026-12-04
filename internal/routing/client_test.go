@@ -26,7 +26,7 @@ func TestClientNodesAreNeverTransit(t *testing.T) {
 			t.Fatal(err)
 		}
 		n := snapshot.Networks[0]
-		local := LocalRoutes(n, func(model.TopologyEdge) bool { return true })
+		local := LocalRoutesFallback(n, func(model.TopologyEdge) bool { return true }, nil)
 		for i, r := range n.Routes {
 			if !reflect.DeepEqual(r, local[i]) {
 				t.Fatalf("agent %d: local route %+v, compiled %+v", agent, local[i], r)

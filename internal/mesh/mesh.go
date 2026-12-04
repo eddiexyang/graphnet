@@ -110,10 +110,6 @@ type Options struct {
 	PreferredTransport model.Transport
 }
 
-func New(parent context.Context, identity ed25519.PrivateKey, host string, port uint16, receive Receive, headers link.Headers) (*Mesh, error) {
-	return NewWithOptions(parent, identity, host, port, receive, headers, Options{})
-}
-
 func NewWithOptions(parent context.Context, identity ed25519.PrivateKey, host string, port uint16, receive Receive, headers link.Headers, opts Options) (*Mesh, error) {
 	if len(identity) != ed25519.PrivateKeySize || receive == nil || headers == nil {
 		return nil, errors.New("mesh requires identity, packet receiver and headers")

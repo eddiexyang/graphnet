@@ -19,7 +19,7 @@ func TestLocalRoutesMatchCompileAndReroute(t *testing.T) {
 			if len(n.Topology) != len(state.Networks[0].Edges) {
 				t.Fatalf("topology has %d edges", len(n.Topology))
 			}
-			all := LocalRoutes(n, func(model.TopologyEdge) bool { return true })
+			all := LocalRoutesFallback(n, func(model.TopologyEdge) bool { return true }, nil)
 			if !reflect.DeepEqual(all, n.Routes) {
 				t.Fatalf("agent %s: local routes %v, compiled %v", agent.ID, all, n.Routes)
 			}
@@ -29,7 +29,7 @@ func TestLocalRoutesMatchCompileAndReroute(t *testing.T) {
 	// A-D-C at cost 31.
 	snapshot, _ := Compile(state, state.Agents[0].ID)
 	n := snapshot.Networks[0]
-	routes := LocalRoutes(n, func(e model.TopologyEdge) bool { return e.ID != testutil.ID(40) })
+	routes := LocalRoutesFallback(n, func(e model.TopologyEdge) bool { return e.ID != testutil.ID(40) }, nil)
 	for _, r := range routes {
 		if r.Destination == testutil.ID(22) && (r.NextHop != testutil.ID(23) || r.Cost != 31) {
 			t.Fatalf("route to C: %+v", r)
