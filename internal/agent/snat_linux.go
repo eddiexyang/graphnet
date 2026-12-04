@@ -134,7 +134,7 @@ func ownedTUNNetwork(state *runtimeState, index int) (model.ID, bool) {
 		if dev == nil {
 			continue
 		}
-		if indexed, ok := dev.Device.(interface{ Index() int }); ok {
+		if indexed, ok := dev.Device.(indexedDevice); ok {
 			if indexed.Index() == index {
 				return id, true
 			}
@@ -146,3 +146,6 @@ func ownedTUNNetwork(state *runtimeState, index int) (model.ID, bool) {
 	}
 	return "", false
 }
+
+// indexedDevice is a tunnel device with a kernel interface index.
+type indexedDevice interface{ Index() int }

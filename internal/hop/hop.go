@@ -49,3 +49,14 @@ type Hop interface {
 	Abort()
 	AbortSession()
 }
+
+// ReaderInto is a source that writes what it reads straight into dst, such
+// as a hop's frames, instead of through a buffer of its own.
+type ReaderInto interface {
+	ReadInto(dst io.Writer) (int, error)
+}
+
+// Roomed is a destination that takes at most Room bytes in one write.
+type Roomed interface {
+	Room() int
+}

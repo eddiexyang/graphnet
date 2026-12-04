@@ -1305,7 +1305,7 @@ type muxWriterOnly struct{ io.Writer }
 // ReadFrom lets the access TCP endpoint deliver bytes straight into frames,
 // as peer.Stream does, saving the relay's intermediate copy.
 func (s *muxStream) ReadFrom(src io.Reader) (int64, error) {
-	reader, ok := src.(interface{ ReadInto(io.Writer) (int, error) })
+	reader, ok := src.(hop.ReaderInto)
 	if !ok {
 		return io.CopyBuffer(muxWriterOnly{s}, src, make([]byte, 64*1024))
 	}

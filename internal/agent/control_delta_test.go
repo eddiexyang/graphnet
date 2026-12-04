@@ -164,7 +164,10 @@ func TestRenewalSendsSmallAcknowledgement(t *testing.T) {
 	<-applyDone
 }
 
-type failingRuntime struct{ failRev uint64 }
+type failingRuntime struct {
+	runtimeDefaults
+	failRev uint64
+}
 
 func (f failingRuntime) Apply(_ context.Context, s model.Snapshot) error {
 	if s.Revision == f.failRev {

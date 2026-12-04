@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -85,6 +86,21 @@ type Conn interface {
 	CloseWrite() error
 }
 
+// Optional capabilities of a Conn, checked by these names.
+type (
+	// Aborter resets the connection instead of closing it.
+	Aborter interface{ Abort() }
+	// windowReader waits for received bytes and returns how many a Read may
+	// take.
+	windowReader   interface{ ReadWindow() (int, error) }
+	readDeadliner  interface{ SetReadDeadline(time.Time) error }
+	writeDeadliner interface{ SetWriteDeadline(time.Time) error }
+	// doneNotifier calls fn once the connection finished.
+	doneNotifier   interface{ OnDone(fn func()) }
+	unreadReporter interface{ HasUnread() bool }
+	bufferedReader interface{ Buffered() int }
+)
+
 func During(ctx context.Context, c Conn, operation func() error) error {
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	err := operation()
@@ -104,7 +120,7 @@ func relay(ctx context.Context, a, b Conn, onError func(error)) error {
 	closeBoth := sync.OnceFunc(func() { a.Close(); b.Close() })
 	abortBoth := func() {
 		for _, conn := range []Conn{a, b} {
-			if tcp, ok := conn.(interface{ Abort() }); ok {
+			if tcp, ok := conn.(Aborter); ok {
 				tcp.Abort()
 			}
 		}
@@ -145,7 +161,7 @@ func relayCopy(dst io.Writer, src io.Reader) (int64, error) {
 	if rf, ok := dst.(io.ReaderFrom); ok {
 		return rf.ReadFrom(src)
 	}
-	if rw, ok := src.(interface{ ReadWindow() (int, error) }); ok {
+	if rw, ok := src.(windowReader); ok {
 		var total int64
 		for {
 			avail, err := rw.ReadWindow()

@@ -60,6 +60,7 @@ func (u *recordingUpdater) Start(req model.UpdateRequest, client *http.Client, s
 func (u *recordingUpdater) Poll(func() *http.Client, string) {}
 
 type gatewayTestRuntime struct {
+	runtimeDefaults
 	applied chan model.Snapshot
 }
 

@@ -255,3 +255,7 @@ func TestTCPBackedLinkRefusesTCPPackets(t *testing.T) {
 		}
 	}
 }
+
+func (c *pipeChannel) LocalAddr() net.Addr                 { return nil }
+func (c *pipeChannel) ReceiveWindow() (int, bool)          { return 0, false }
+func (c *pipeChannel) RenewalDue(after time.Duration) bool { return time.Since(c.Created()) >= after }

@@ -60,7 +60,7 @@ type writerOnly struct{ io.Writer }
 // its send-buffer chunk. A bounded read window prevents interactive requests
 // from waiting for a full chunk and retains ordinary socket backpressure.
 func (c *accessConn) ReadFrom(src io.Reader) (int64, error) {
-	window, ok := src.(interface{ ReadWindow() (int, error) })
+	window, ok := src.(windowReader)
 	if !ok {
 		return io.CopyBuffer(writerOnly{c}, src, make([]byte, 64*1024))
 	}

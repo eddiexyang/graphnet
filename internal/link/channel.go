@@ -47,7 +47,7 @@ func (c *NoiseChannel) Close() error                        { return c.conn.Clos
 // UseKernelWriteBacklog removes the packet carrier's unsent-byte bound when
 // byte streams share this connection.
 func (c *NoiseChannel) UseKernelWriteBacklog() error {
-	if native, ok := c.conn.(interface{ UseKernelWriteBacklog() error }); ok {
+	if native, ok := c.conn.(carrier.WriteBacklog); ok {
 		return native.UseKernelWriteBacklog()
 	}
 	return nil
@@ -56,7 +56,7 @@ func (c *NoiseChannel) UseKernelWriteBacklog() error {
 // ReceiveWindow reports the kernel's receive buffer of the connection, when
 // the transport is a kernel TCP socket.
 func (c *NoiseChannel) ReceiveWindow() (int, bool) {
-	if native, ok := c.conn.(interface{ ReceiveWindow() (int, bool) }); ok {
+	if native, ok := c.conn.(carrier.ReceiveWindowed); ok {
 		return native.ReceiveWindow()
 	}
 	return 0, false
@@ -192,26 +192,26 @@ func exchange(ctx context.Context, conn carrier.Conn, unreliable bool, out []byt
 	}
 }
 func isDatagram(conn carrier.Conn) bool {
-	d, ok := conn.(interface{ Unreliable() bool })
+	d, ok := conn.(carrier.Lossy)
 	return ok && d.Unreliable()
 }
 func markAuthenticated(conn carrier.Conn) {
-	if d, ok := conn.(interface{ Authenticated() }); ok {
+	if d, ok := conn.(carrier.Authenticatable); ok {
 		d.Authenticated()
 	}
 }
 func markAlive(conn carrier.Conn) {
-	if d, ok := conn.(interface{ Alive() }); ok {
+	if d, ok := conn.(carrier.Keepalive); ok {
 		d.Alive()
 	}
 }
 func setLocalHP(conn carrier.Conn, pub ed25519.PublicKey) {
-	if hp, ok := conn.(interface{ SetLocalPublicKey(ed25519.PublicKey) }); ok {
+	if hp, ok := conn.(carrier.LocalHeaderKey); ok {
 		hp.SetLocalPublicKey(pub)
 	}
 }
 func setPeerHP(conn carrier.Conn, pub ed25519.PublicKey) {
-	if hp, ok := conn.(interface{ SetPeerPublicKey(ed25519.PublicKey) }); ok {
+	if hp, ok := conn.(carrier.PeerHeaderKey); ok {
 		hp.SetPeerPublicKey(pub)
 	}
 }
@@ -229,9 +229,7 @@ func (c *NoiseChannel) SendBatch(ctx context.Context, payloads [][]byte) error {
 	}
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
-	framed, canFrame := c.conn.(interface {
-		SendFramedBatch(context.Context, []byte) error
-	})
+	framed, canFrame := c.conn.(carrier.FramedBatchSender)
 	headroom := 0
 	if canFrame {
 		headroom = 4 // Existing stream transport length prefix.
@@ -270,9 +268,7 @@ func (c *NoiseChannel) SendBatch(ctx context.Context, payloads [][]byte) error {
 		// Prefixes and independently authenticated records already occupy
 		// one contiguous allocation.
 		err = framed.SendFramedBatch(ctx, c.sendBuffer)
-	} else if batch, ok := c.conn.(interface {
-		SendBatch(context.Context, [][]byte) error
-	}); ok {
+	} else if batch, ok := c.conn.(carrier.BatchSender); ok {
 		err = batch.SendBatch(ctx, messages)
 	} else {
 		for _, message := range messages {
@@ -297,9 +293,7 @@ func (c *NoiseChannel) Receive(ctx context.Context) ([]byte, error) {
 	}
 }
 func (c *NoiseChannel) ReceiveBatch(ctx context.Context) ([][]byte, error) {
-	batch, ok := c.conn.(interface {
-		ReceiveBatch(context.Context) ([][]byte, error)
-	})
+	batch, ok := c.conn.(carrier.BatchReceiver)
 	if !ok {
 		raw, err := c.Receive(ctx)
 		if err != nil {
@@ -406,9 +400,7 @@ func (c *NoiseChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buff
 	for {
 		var buffers []*packetbuf.Buffer
 		var err error
-		if receiver, ok := c.conn.(interface {
-			ReceiveOwnedBatch(context.Context) ([]*packetbuf.Buffer, error)
-		}); ok {
+		if receiver, ok := c.conn.(carrier.OwnedBatchReceiver); ok {
 			buffers, err = receiver.ReceiveOwnedBatch(ctx)
 		} else {
 			var raw []byte

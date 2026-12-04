@@ -15,7 +15,10 @@ import (
 	"github.com/eddiexyang/graphnet/internal/testutil"
 )
 
-type applyRecorder struct{ applied chan model.Snapshot }
+type applyRecorder struct {
+	runtimeDefaults
+	applied chan model.Snapshot
+}
 
 func (r applyRecorder) Apply(_ context.Context, s model.Snapshot) error {
 	select {

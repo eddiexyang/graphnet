@@ -124,11 +124,7 @@ func (c *Cache) saveRoutes(update model.RouteUpdate) error {
 }
 
 func (r *Reconciler) applyRoutes(update model.RouteUpdate) error {
-	runtime, ok := r.runtime.(interface{ ApplyRoutes(model.RouteUpdate) error })
-	if !ok {
-		return errors.New("runtime does not support live routes")
-	}
-	if err := runtime.ApplyRoutes(update); err != nil {
+	if err := r.runtime.ApplyRoutes(update); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -138,7 +134,7 @@ func (r *Reconciler) applyRoutes(update model.RouteUpdate) error {
 }
 
 func (r *Reconciler) AcceptRoutes(update model.RouteUpdate) error {
-	if local, ok := r.runtime.(interface{ LocalRouting() bool }); ok && local.LocalRouting() {
+	if r.runtime.LocalRouting() {
 		return nil // Routes converge from link-state advertisements instead.
 	}
 	r.applyMu.Lock()

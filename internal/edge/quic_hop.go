@@ -667,21 +667,8 @@ func (s *qhopStream) writeChunks(data []byte) (bool, error) {
 	var err error
 	if len(chunks) == 1 {
 		sentAny, err = s.sub.SendRecord(wire.RecordHopData, chunks[0])
-	} else if bs, ok := s.sub.(interface {
-		SendRecordChunks(kind byte, bodies [][]byte) (bool, error)
-	}); ok {
-		sentAny, err = bs.SendRecordChunks(wire.RecordHopData, chunks)
 	} else {
-		for _, chunk := range chunks {
-			sent, werr := s.sub.SendRecord(wire.RecordHopData, chunk)
-			if sent {
-				sentAny = true
-			}
-			if werr != nil {
-				err = werr
-				break
-			}
-		}
+		sentAny, err = s.sub.SendRecordChunks(wire.RecordHopData, chunks)
 	}
 	if err != nil {
 		if keep == nil && !sentAny && errors.Is(err, os.ErrDeadlineExceeded) {
@@ -750,7 +737,7 @@ func (w *qhopSliceWriter) Write(p []byte) (int, error) {
 }
 
 func (s *qhopStream) ReadFrom(src io.Reader) (int64, error) {
-	reader, hasReadInto := src.(interface{ ReadInto(io.Writer) (int, error) })
+	reader, hasReadInto := src.(hop.ReaderInto)
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	bp := qhopBatchPool.Get().(*[]byte)

@@ -17,6 +17,7 @@ import (
 )
 
 type recordingRuntime struct {
+	runtimeDefaults
 	mu      sync.Mutex
 	applied []uint64
 	fail    map[uint64]bool

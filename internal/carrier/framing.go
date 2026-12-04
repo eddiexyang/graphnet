@@ -45,9 +45,7 @@ func NewStream(conn net.Conn) *Stream {
 	s := &Stream{conn: conn, reader: bufio.NewReaderSize(conn, 64*1024)}
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		s.writeBuffers = func(parts net.Buffers) (int64, error) { return parts.WriteTo(tcp) }
-	} else if writer, ok := conn.(interface {
-		WriteBuffers(net.Buffers) (int64, error)
-	}); ok {
+	} else if writer, ok := conn.(buffersWriter); ok {
 		s.writeBuffers = writer.WriteBuffers
 	}
 	return s
@@ -92,14 +90,14 @@ func (s *Stream) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
 func (s *Stream) Close() error         { return s.conn.Close() }
 
 func (s *Stream) UseKernelWriteBacklog() error {
-	if wrapper, ok := s.conn.(interface{ UseKernelWriteBacklog() error }); ok {
+	if wrapper, ok := s.conn.(WriteBacklog); ok {
 		return wrapper.UseKernelWriteBacklog()
 	}
 	return UseKernelTCPBacklog(s.conn)
 }
 
 func (s *Stream) ReceiveWindow() (int, bool) {
-	if wrapper, ok := s.conn.(interface{ ReceiveWindow() (int, bool) }); ok {
+	if wrapper, ok := s.conn.(ReceiveWindowed); ok {
 		return wrapper.ReceiveWindow()
 	}
 	return TCPReceiveWindow(s.conn)

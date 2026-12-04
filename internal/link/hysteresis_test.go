@@ -15,9 +15,14 @@ type selectionTestChannel struct {
 	created time.Time
 }
 
-func (c selectionTestChannel) ID() string           { return c.id }
-func (c selectionTestChannel) Created() time.Time   { return c.created }
-func (c selectionTestChannel) RemoteAddr() net.Addr { return &net.UDPAddr{} }
+func (c selectionTestChannel) ID() string                 { return c.id }
+func (c selectionTestChannel) Created() time.Time         { return c.created }
+func (c selectionTestChannel) RemoteAddr() net.Addr       { return &net.UDPAddr{} }
+func (c selectionTestChannel) LocalAddr() net.Addr        { return nil }
+func (c selectionTestChannel) ReceiveWindow() (int, bool) { return 0, false }
+func (c selectionTestChannel) RenewalDue(after time.Duration) bool {
+	return time.Since(c.created) >= after
+}
 
 func TestBusyPathSelection(t *testing.T) {
 	for _, tc := range []struct {

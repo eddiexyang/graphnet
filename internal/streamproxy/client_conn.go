@@ -30,7 +30,7 @@ func ClientConn(parent context.Context, stream Conn, from, to netip.AddrPort, re
 			app.abortStream()
 		})
 	}
-	if end, ok := stream.(interface{ OnDone(func()) }); ok {
+	if end, ok := stream.(doneNotifier); ok {
 		end.OnDone(func() {
 			if app.stopCancel != nil {
 				app.stopCancel()
@@ -53,17 +53,17 @@ type clientConn struct {
 }
 
 func (c *clientConn) hasUnread() bool {
-	if u, ok := c.stream.(interface{ HasUnread() bool }); ok {
+	if u, ok := c.stream.(unreadReporter); ok {
 		return u.HasUnread()
 	}
-	if b, ok := c.stream.(interface{ Buffered() int }); ok {
+	if b, ok := c.stream.(bufferedReader); ok {
 		return b.Buffered() > 0
 	}
 	return false
 }
 
 func (c *clientConn) abortStream() {
-	if s, ok := c.stream.(interface{ Abort() }); ok {
+	if s, ok := c.stream.(Aborter); ok {
 		s.Abort()
 	} else {
 		_ = c.stream.Close()
@@ -100,7 +100,7 @@ func (c *clientConn) Close() error {
 		}
 		_ = c.stream.CloseWrite()
 		_ = c.stream.Close()
-		if end, hasOnDone := c.stream.(interface{ OnDone(func()) }); !hasOnDone {
+		if end, hasOnDone := c.stream.(doneNotifier); !hasOnDone {
 			c.release()
 		} else if !c.eof.Load() {
 			timer := time.AfterFunc(orphanLifetime, c.abortStream)
@@ -114,14 +114,14 @@ func (c *clientConn) LocalAddr() net.Addr  { return c.local }
 func (c *clientConn) RemoteAddr() net.Addr { return c.remote }
 
 func (c *clientConn) SetReadDeadline(t time.Time) error {
-	if dl, ok := c.stream.(interface{ SetReadDeadline(time.Time) error }); ok {
+	if dl, ok := c.stream.(readDeadliner); ok {
 		return dl.SetReadDeadline(t)
 	}
 	return nil
 }
 
 func (c *clientConn) SetWriteDeadline(t time.Time) error {
-	if dl, ok := c.stream.(interface{ SetWriteDeadline(time.Time) error }); ok {
+	if dl, ok := c.stream.(writeDeadliner); ok {
 		return dl.SetWriteDeadline(t)
 	}
 	return nil

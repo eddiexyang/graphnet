@@ -17,7 +17,16 @@ import (
 // Controller disconnection never invokes Apply or closes the runtime.
 type Runtime interface {
 	Apply(context.Context, model.Snapshot) error
+	// ApplyRoutes installs routes computed by the controller.
+	ApplyRoutes(model.RouteUpdate) error
+	// LocalRouting reports that routes converge from link-state
+	// advertisements, so the controller's routes are ignored.
+	LocalRouting() bool
 	Report() []model.LinkStatus
+	LinkStateReport() *model.LinkStateReport
+	Counters() map[string]uint64
+	// Health reports a runtime failure that the Agent's report carries.
+	Health() error
 }
 
 type ApplyError struct{ Err error }
@@ -55,20 +64,12 @@ func (r *Reconciler) Report(version string) model.AgentReport {
 	r.mu.Unlock()
 	report.Resources = r.resources.Sample()
 	report.Links = r.runtime.Report()
-	if ls, ok := r.runtime.(interface {
-		LinkStateReport() *model.LinkStateReport
-	}); ok {
-		report.LinkState = ls.LinkStateReport()
-	}
-	if counters, ok := r.runtime.(interface{ Counters() map[string]uint64 }); ok {
-		report.Counters = counters.Counters()
-	}
-	if health, ok := r.runtime.(interface{ Health() error }); ok {
-		if err := health.Health(); err != nil {
-			report.RuntimeError = err.Error()
-			if len(report.RuntimeError) > 4096 {
-				report.RuntimeError = report.RuntimeError[:4096]
-			}
+	report.LinkState = r.runtime.LinkStateReport()
+	report.Counters = r.runtime.Counters()
+	if err := r.runtime.Health(); err != nil {
+		report.RuntimeError = err.Error()
+		if len(report.RuntimeError) > 4096 {
+			report.RuntimeError = report.RuntimeError[:4096]
 		}
 	}
 	return report

@@ -15,6 +15,9 @@ type Substream interface {
 	StreamID() uint64
 	SendRecord(kind byte, body []byte) (bool, error)
 	SendRecordBatch(kind byte, bodies [][]byte) error
+	// SendRecordChunks sends one record per body in a single write,
+	// reporting whether any byte was written before an error.
+	SendRecordChunks(kind byte, bodies [][]byte) (bool, error)
 	ReceiveOwnedRecord() (kind byte, body []byte, owner *packetbuf.Buffer, err error)
 	SetPriority(urgency int8, incremental bool)
 	SetReadDeadline(time.Time) error
@@ -36,6 +39,8 @@ type QUICStreamHandler interface {
 	QUICStreamsReady(*Link)
 	AcceptQUICStream(l *Link, sub Substream, firstKind byte, firstBody []byte, firstOwner *packetbuf.Buffer)
 	ReceiveHopDelivered(l *Link, streamID, consumed, delivered uint64, finConsumed, explicit bool)
+	// LinkHealthy reports that a Link carrying QUIC hop streams became healthy.
+	LinkHealthy(*Link)
 }
 
 type hopAckEntry struct {

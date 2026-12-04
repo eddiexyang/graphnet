@@ -1431,3 +1431,7 @@ func TestMuxDoesNotPullBackToRenewingActive(t *testing.T) {
 		t.Fatal("muxA pulled streams back onto renewing active link A")
 	}
 }
+
+func (c *memChannel) LocalAddr() net.Addr                 { return nil }
+func (c *memChannel) ReceiveWindow() (int, bool)          { return 0, false }
+func (c *memChannel) RenewalDue(after time.Duration) bool { return time.Since(c.Created()) >= after }

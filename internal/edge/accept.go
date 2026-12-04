@@ -387,17 +387,17 @@ func candidateIngress(candidate link.Candidate, conn carrier.Conn) bool {
 	}
 
 	if candidate.Endpoint.Transport == model.TCP {
-		_, punched := conn.(interface{ TCPPunch() bool })
+		_, punched := conn.(*carrier.PunchStream)
 		if (candidate.Method == link.Punch) != punched {
 			return false
 		}
 	}
-	if path, ok := conn.(interface{ EndpointPath() string }); ok {
+	if ws, ok := conn.(*carrier.WebSocket); ok {
 		parsed, err := url.Parse(candidate.Endpoint.URL)
 		if err != nil || candidate.Endpoint.Source != model.Manual {
 			return false
 		}
-		return carrier.WebSocketPath(parsed) == path.EndpointPath()
+		return carrier.WebSocketPath(parsed) == ws.EndpointPath()
 	}
 	return candidate.Family == addressFamily(conn.RemoteAddr())
 }

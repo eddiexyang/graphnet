@@ -22,7 +22,9 @@ import (
 	"github.com/eddiexyang/graphnet/internal/testutil"
 )
 
-type controllerTestRuntime struct{}
+type controllerTestRuntime struct {
+	runtimeDefaults
+}
 
 func (controllerTestRuntime) Apply(context.Context, model.Snapshot) error { return nil }
 func (controllerTestRuntime) Report() []model.LinkStatus                  { return nil }

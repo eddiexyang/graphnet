@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
@@ -156,9 +157,7 @@ func (l *Link) takeData() queuedPacket {
 	return data
 }
 func (l *Link) writeLoop() {
-	batch, batching := l.channel.(interface {
-		SendBatch(context.Context, [][]byte) error
-	})
+	batch, batching := l.channel.(carrier.BatchSender)
 	var messages [packetbuf.BatchSize][]byte
 	var owners [packetbuf.BatchSize]*packetbuf.Buffer
 	limit := 1

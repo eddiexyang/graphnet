@@ -360,7 +360,6 @@ func (c *punchConn) Close() error { err := c.Conn.Close(); c.release(); return e
 
 type PunchStream struct{ *Stream }
 
-func (*PunchStream) TCPPunch() bool { return true }
 func (p *PunchMux) wrap(stream *yamux.Stream) *PunchStream {
 	return &PunchStream{NewStream(&punchConn{Conn: stream, release: sync.OnceFunc(p.release)})}
 }

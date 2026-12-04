@@ -1111,7 +1111,7 @@ func (l *localSource) Read(p []byte) (int, error) {
 
 // ReadInto lets a stream take the access stack's bytes into its frames.
 func (l *localSource) ReadInto(dst io.Writer) (int, error) {
-	reader, ok := l.conn.(interface{ ReadInto(io.Writer) (int, error) })
+	reader, ok := l.conn.(hop.ReaderInto)
 	if !ok {
 		buf := packetbuf.Get(RoomOf(dst, 16<<10))
 		defer buf.Release()
@@ -1131,7 +1131,7 @@ func (l *localSource) ReadInto(dst io.Writer) (int, error) {
 // RoomOf bounds a read for a ReadInto destination, which may take fewer bytes
 // than offered: a stream's frames take only what their credit allows.
 func RoomOf(dst io.Writer, limit int) int {
-	if room, ok := dst.(interface{ Room() int }); ok {
+	if room, ok := dst.(hop.Roomed); ok {
 		return max(1, min(limit, room.Room()))
 	}
 	return limit

@@ -346,7 +346,7 @@ func (w *WebSocket) UseKernelWriteBacklog() error {
 	if w.socket == nil {
 		return nil
 	}
-	if wrapper, ok := w.socket.(interface{ UseKernelWriteBacklog() error }); ok {
+	if wrapper, ok := w.socket.(WriteBacklog); ok {
 		return wrapper.UseKernelWriteBacklog()
 	}
 	return UseKernelTCPBacklog(w.socket)

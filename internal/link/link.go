@@ -41,9 +41,16 @@ type Channel interface {
 	// ReceiveOwnedBatch transfers ownership of every returned buffer.
 	ReceiveOwnedBatch(context.Context) ([]*packetbuf.Buffer, error)
 	Close() error
+	LocalAddr() net.Addr
 	RemoteAddr() net.Addr
 	NeedsRekey() bool
 	Created() time.Time
+	// RenewalDue reports that the channel is older than after, or that its
+	// keys need renewing sooner.
+	RenewalDue(after time.Duration) bool
+	// ReceiveWindow reports the kernel's receive buffer of the connection,
+	// when it is a kernel TCP socket.
+	ReceiveWindow() (int, bool)
 }
 type Info struct {
 	NetworkID, EdgeID, PeerID model.ID
@@ -114,6 +121,8 @@ type StreamHandler interface {
 	// buffer (nil when raw is not pooled).
 	ReceiveStream(*Link, []byte, *packetbuf.Buffer) bool
 	PullStream(*Link, [][]byte, []*packetbuf.Buffer) int
+	// LinkHealthy reports that a Link carrying streams became healthy.
+	LinkHealthy(*Link)
 }
 
 func (o Options) defaults() Options {
@@ -345,10 +354,7 @@ func (l *Link) Windows() bool { return l.windows.Load() }
 // ReceiveWindow reports the kernel's receive buffer of this Link's
 // connection, when its transport is a kernel TCP socket.
 func (l *Link) ReceiveWindow() (int, bool) {
-	if c, ok := l.channel.(interface{ ReceiveWindow() (int, bool) }); ok {
-		return c.ReceiveWindow()
-	}
-	return 0, false
+	return l.channel.ReceiveWindow()
 }
 
 func (l *Link) LinkStateReady() bool { return l.linkStateReady.Load() }
@@ -382,10 +388,7 @@ func (l *Link) Info() Info            { return l.info }
 func (l *Link) Done() <-chan struct{} { return l.done }
 func (l *Link) Created() time.Time    { return l.channel.Created() }
 func (l *Link) RenewalDue() bool {
-	if r, ok := l.channel.(interface{ RenewalDue(time.Duration) bool }); ok {
-		return r.RenewalDue(l.options.RenewAfter)
-	}
-	return time.Since(l.channel.Created()) >= l.options.RenewAfter
+	return l.channel.RenewalDue(l.options.RenewAfter)
 }
 func (l *Link) stop() {
 	l.stopOnce.Do(func() { l.queueMu.Lock(); l.cancel(); l.queueMu.Unlock(); l.channel.Close() })
@@ -407,8 +410,8 @@ func (l *Link) Stats() model.LinkStatus {
 		loss = float64(l.lost) / float64(l.sent)
 	}
 	local := ""
-	if channel, ok := l.channel.(interface{ LocalAddr() net.Addr }); ok && channel.LocalAddr() != nil {
-		local = channel.LocalAddr().String()
+	if address := l.channel.LocalAddr(); address != nil {
+		local = address.String()
 	}
 	return model.LinkStatus{NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, LinkID: l.ID(), CandidateID: l.info.CandidateID, Transport: l.info.Transport, Local: local, ObservedLocal: l.observedLocal, Remote: l.channel.RemoteAddr().String(), Healthy: healthy, Unhealthy: !healthy && l.unhealthyLocked(), RTTMillis: float64(l.rtt) / float64(time.Millisecond), Loss: loss, RXBytes: l.rx.Load(), TXBytes: l.tx.Load(), Dropped: l.dropped.Load(), TCPPackets: l.tcpPackets.Load()}
 }

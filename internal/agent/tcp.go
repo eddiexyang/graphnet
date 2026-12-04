@@ -500,7 +500,7 @@ func (r *DataPlane) dialSNAT(ctx context.Context, state *runtimeState, netID mod
 			}
 		}
 		if !allowedSNATLocalAddr(state, netID, local, to.Addr()) {
-			if tcp, ok := conn.(interface{ SetLinger(int) error }); ok {
+			if tcp, ok := conn.(lingerer); ok {
 				_ = tcp.SetLinger(0)
 			}
 			_ = conn.Close()
@@ -516,7 +516,7 @@ type snatConn struct {
 }
 
 func (c *snatConn) Abort() {
-	if tcp, ok := c.Conn.(interface{ SetLinger(int) error }); ok {
+	if tcp, ok := c.Conn.(lingerer); ok {
 		_ = tcp.SetLinger(0)
 	}
 	_ = c.Conn.Close()
@@ -542,7 +542,7 @@ type flowConn struct {
 func (c *flowConn) Close() error {
 	err := c.Conn.Close()
 	// Keep the flow until the stack has sent its last bytes and FIN.
-	if closing, ok := c.Conn.(interface{ WaitClosed(context.Context) }); ok {
+	if closing, ok := c.Conn.(closeWaiter); ok {
 		go func() {
 			closing.WaitClosed(context.Background())
 			c.done()
@@ -553,7 +553,7 @@ func (c *flowConn) Close() error {
 	return err
 }
 func (c *flowConn) Abort() {
-	if conn, ok := c.Conn.(interface{ Abort() }); ok {
+	if conn, ok := c.Conn.(streamproxy.Aborter); ok {
 		conn.Abort()
 	}
 }
@@ -569,7 +569,7 @@ func (c *flowConn) ReadFrom(src io.Reader) (int64, error) {
 }
 
 func (c *flowConn) ReadInto(dst io.Writer) (int, error) {
-	if conn, ok := c.Conn.(interface{ ReadInto(io.Writer) (int, error) }); ok {
+	if conn, ok := c.Conn.(hop.ReaderInto); ok {
 		return conn.ReadInto(dst)
 	}
 	buf := make([]byte, streamproxy.RoomOf(dst, 64<<10))
@@ -631,3 +631,11 @@ func (r *DataPlane) hopLimit(ctx context.Context, state *runtimeState, request s
 	_ = state.router.TCPTimeExceeded(ctx, request.Network, request.From, request.To, request.Seq)
 	return streamproxy.ErrHopLimit
 }
+
+// Optional capabilities of the local stack's connections.
+type (
+	// lingerer sets SO_LINGER, so that a close with unsent data resets.
+	lingerer interface{ SetLinger(seconds int) error }
+	// closeWaiter waits until the connection finished closing.
+	closeWaiter interface{ WaitClosed(context.Context) }
+)

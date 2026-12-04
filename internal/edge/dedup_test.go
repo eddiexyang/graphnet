@@ -222,3 +222,6 @@ func TestDuplicatePathLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func (c *memoryChannel) ReceiveWindow() (int, bool)          { return 0, false }
+func (c *memoryChannel) RenewalDue(after time.Duration) bool { return time.Since(c.Created()) >= after }

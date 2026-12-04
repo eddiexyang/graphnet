@@ -251,7 +251,7 @@ func (e *Engine) forward(request *tcp.ForwarderRequest) {
 	endpoint, tcpErr := request.CreateEndpoint(&queue)
 	request.Complete(tcpErr != nil)
 	if tcpErr != nil {
-		if abort, ok := remote.(interface{ Abort() }); ok {
+		if abort, ok := remote.(Aborter); ok {
 			abort.Abort()
 		}
 		return
@@ -402,7 +402,7 @@ func (c *accessConn) WaitClosed(ctx context.Context) { c.waitClosed(ctx) }
 
 func (c *accessConn) Abort() {
 	c.unhook()
-	if endpoint, ok := c.endpoint.(interface{ Abort() }); ok {
+	if endpoint, ok := c.endpoint.(Aborter); ok {
 		endpoint.Abort()
 	}
 }

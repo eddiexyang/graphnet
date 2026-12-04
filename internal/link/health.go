@@ -284,15 +284,11 @@ func (l *Link) logUp(attrs ...any) {
 
 func (l *Link) notifyStreamsHealthy() {
 	if l.quicStreams.Load() {
-		if sh, ok := l.options.QUICStreamHandler.(interface{ LinkHealthy(*Link) }); ok {
-			sh.LinkHealthy(l)
-		}
+		l.options.QUICStreamHandler.LinkHealthy(l)
 		return
 	}
 	if l.streamsReady.Load() {
-		if sh, ok := l.options.Streams.(interface{ LinkHealthy(*Link) }); ok {
-			sh.LinkHealthy(l)
-		}
+		l.options.Streams.LinkHealthy(l)
 	}
 }
 
