@@ -25,14 +25,11 @@ func takeKind(l *Link, kind byte) []byte {
 }
 
 func TestSizeProbeGatesHealth(t *testing.T) {
-	o := (Options{SizeProbe: true, SizeProbeHello: true}).defaults()
+	o := (Options{SizeProbe: true}).defaults()
 	start := time.Unix(1000, 0)
 	newLink := func() *Link {
 		l := &Link{ctx: context.Background(), options: o, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
 		l.initSizeProbe()
-		if hello := takeKind(l, wire.MsgSizeProbeHello); len(hello) != 2 {
-			t.Fatal("acceptor did not announce size probes")
-		}
 		l.lastPong = start // liveness itself is satisfied
 		return l
 	}
@@ -88,10 +85,10 @@ func TestSizeProbeGatesHealth(t *testing.T) {
 
 func TestHeldLinkRequiresFullSizedReplyAfterSizeProbeFailure(t *testing.T) {
 	now := time.Now()
-	o := (Options{}).defaults()
+	o := (Options{SizeProbe: true}).defaults()
 	l := &Link{
 		ctx: context.Background(), options: o, held: true, sizeFailed: true,
-		lastPong: now, sizeMode: sizeProbeOn, sizeVerified: now.Add(-sizeProbeInterval),
+		lastPong: now, sizeVerified: now.Add(-sizeProbeInterval),
 		control: make(chan []byte, 8), pending: map[uint64]time.Time{},
 	}
 	if !l.heartbeat(now) {
@@ -112,43 +109,8 @@ func TestHeldLinkRequiresFullSizedReplyAfterSizeProbeFailure(t *testing.T) {
 	}
 }
 
-func TestSizeProbeDialerNegotiation(t *testing.T) {
-	o := (Options{SizeProbe: true}).defaults()
-	newLink := func() *Link {
-		l := &Link{ctx: context.Background(), options: o, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
-		l.initSizeProbe()
-		return l
-	}
-	start := time.Unix(1000, 0)
-
-	// An acceptor that answers without the hello predates size probes.
-	l := newLink()
-	if takeKind(l, wire.MsgSizeProbeHello) != nil {
-		t.Fatal("dialer announced size probes")
-	}
-	l.lastPong = start
-	if l.healthyLocked(start) {
-		t.Fatal("dialer healthy before the acceptor answered")
-	}
-	l.sizeProbeUnsupported()
-	if !l.healthyLocked(start) || !l.heartbeat(start) || takeKind(l, wire.MsgSizeProbe) != nil {
-		t.Fatal("link to an older acceptor was held back or probed")
-	}
-	if l.receiveSizeProbeHello([]byte{wire.MsgSizeProbeHello, 1}) {
-		t.Fatal("late size-probe hello accepted after settling")
-	}
-
-	// The hello switches probing on; a second one is a protocol error.
-	l = newLink()
-	if !l.receiveSizeProbeHello([]byte{wire.MsgSizeProbeHello, 1}) || l.receiveSizeProbeHello([]byte{wire.MsgSizeProbeHello, 1}) {
-		t.Fatal("size-probe hello handling")
-	}
-	l.sizeProbeUnsupported() // later hellos and pongs do not undo it
-	l.lastPong = start
-	if !l.heartbeat(start) || takeKind(l, wire.MsgSizeProbe) == nil || l.healthyLocked(start) {
-		t.Fatal("dialer did not probe after the hello")
-	}
-
+func TestSizeProbeAnswer(t *testing.T) {
+	l := &Link{ctx: context.Background(), options: (Options{SizeProbe: true}).defaults(), control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
 	// Probes are answered with a full-size reply; malformed probes are refused.
 	if l.answerSizeProbe(make([]byte, 100)) {
 		t.Fatal("short probe answered")
@@ -206,7 +168,7 @@ func TestSizeProbeEndToEnd(t *testing.T) {
 	}
 	dialerOptions, acceptorOptions := fast, fast
 	dialerOptions.SizeProbe = true
-	acceptorOptions.Accepted, acceptorOptions.SizeProbe, acceptorOptions.SizeProbeHello = true, true, true
+	acceptorOptions.Accepted, acceptorOptions.SizeProbe = true, true
 
 	t.Run("both support probes", func(t *testing.T) {
 		a, b := pipePair()
@@ -220,23 +182,6 @@ func TestSizeProbeEndToEnd(t *testing.T) {
 		}
 		if !dialer.loggedUp.Load() || !acceptor.loggedUp.Load() {
 			t.Fatal("verified links were not logged up")
-		}
-	})
-
-	t.Run("older acceptor", func(t *testing.T) {
-		a, b := pipePair()
-		older := fast
-		older.Accepted = true
-		dialer := newTestLink(t, a, dialerOptions)
-		acceptor := newTestLink(t, b, older)
-		if !healthy(dialer, acceptor) {
-			t.Fatal("link to an older acceptor did not become healthy")
-		}
-		if sentKind(a, wire.MsgSizeProbe) != 0 {
-			t.Fatal("dialer probed an acceptor without support")
-		}
-		if !dialer.loggedUp.Load() || !acceptor.loggedUp.Load() {
-			t.Fatal("unprobed links were not logged up")
 		}
 	})
 
@@ -257,13 +202,12 @@ func TestSizeProbeEndToEnd(t *testing.T) {
 	})
 }
 
-// The dialer probes as soon as the acceptor announces size probes, not on its
-// next heartbeat. Otherwise the Link is healthy at the acceptor, which may
-// propose it for selection, while the dialer still ignores it for up to a
-// heartbeat.
-func TestDialerProbesWhenHelloArrives(t *testing.T) {
+// Both ends probe as soon as the Link starts, not on their next heartbeat.
+// Otherwise one end is healthy, and may propose the Link for selection, while
+// the other still ignores it for up to a heartbeat.
+func TestBothEndsProbeAtOnce(t *testing.T) {
 	defaults := (Options{}).defaults()
-	dialerOptions, acceptorOptions := Options{SizeProbe: true}, Options{Accepted: true, SizeProbe: true, SizeProbeHello: true}
+	dialerOptions, acceptorOptions := Options{SizeProbe: true}, Options{Accepted: true, SizeProbe: true}
 	a, b := pipePair()
 	start := time.Now()
 	dialer := newTestLink(t, a, dialerOptions)

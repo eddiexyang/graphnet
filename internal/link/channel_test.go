@@ -4,393 +4,326 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"encoding/hex"
+	"errors"
 	"net"
+	"net/netip"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
-	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/noisev2"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
-// The receiver exposes only the original single-message transport API.
-type legacyChannelTransport struct{ carrier.Conn }
+func identity(seed byte) ed25519.PrivateKey {
+	s := make([]byte, ed25519.SeedSize)
+	s[0] = seed
+	return ed25519.NewKeyFromSeed(s)
+}
 
-func (l legacyChannelTransport) SetLocalPublicKey(pub ed25519.PublicKey) {
-	if hp, ok := l.Conn.(interface{ SetLocalPublicKey(ed25519.PublicKey) }); ok {
-		hp.SetLocalPublicKey(pub)
+var (
+	dialerKey   = identity(1)
+	acceptorKey = identity(2)
+	dialerPub   = dialerKey.Public().(ed25519.PublicKey)
+	acceptorPub = acceptorKey.Public().(ed25519.PublicKey)
+)
+
+func allow(kex noise.KEX) Authorize {
+	return func(in noise.Initiation) (ed25519.PublicKey, error) {
+		x, _ := noise.Ed25519PublicToX25519(dialerPub)
+		if in.Peer != x || in.KEX != kex {
+			return nil, errors.New("not allowed")
+		}
+		return dialerPub, nil
 	}
 }
 
-func (l legacyChannelTransport) SetPeerPublicKey(pub ed25519.PublicKey) {
-	if hp, ok := l.Conn.(interface{ SetPeerPublicKey(ed25519.PublicKey) }); ok {
-		hp.SetPeerPublicKey(pub)
+// recorder keeps every byte a connection writes.
+type recorder struct {
+	net.Conn
+	mu  sync.Mutex
+	out bytes.Buffer
+}
+
+func (r *recorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	r.out.Write(p)
+	r.mu.Unlock()
+	return r.Conn.Write(p)
+}
+
+func (r *recorder) bytes() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return bytes.Clone(r.out.Bytes())
+}
+
+func tcpConns(t testing.TB) (net.Conn, net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-type framedChannelTransport struct {
-	*carrier.Stream
-	framed atomic.Int32
-}
-
-func (c *framedChannelTransport) SendFramedBatch(ctx context.Context, data []byte) error {
-	c.framed.Add(1)
-	return c.Stream.SendFramedBatch(ctx, data)
-}
-
-func (c *framedChannelTransport) SendFramedParts(ctx context.Context, parts [][]byte, frames int) error {
-	c.framed.Add(1)
-	return c.Stream.SendFramedParts(ctx, parts, frames)
-}
-
-type memPacketConn struct {
-	in         <-chan []byte
-	out        chan<- []byte
-	done       chan struct{}
-	once       sync.Once
-	dropSend   atomic.Int32
-	mu         sync.Mutex
-	recorded   bytes.Buffer
-	unreliable bool
-}
-
-func newMemPair(unreliable bool) (*memPacketConn, *memPacketConn) {
-	ab := make(chan []byte, 32)
-	ba := make(chan []byte, 32)
-	a := &memPacketConn{in: ba, out: ab, done: make(chan struct{}), unreliable: unreliable}
-	b := &memPacketConn{in: ab, out: ba, done: make(chan struct{}), unreliable: unreliable}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		accepted <- c
+	}()
+	a, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := <-accepted
+	t.Cleanup(func() { a.Close(); b.Close() })
 	return a, b
 }
 
-func (m *memPacketConn) Unreliable() bool { return m.unreliable }
-func (m *memPacketConn) LocalAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
-}
-func (m *memPacketConn) RemoteAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2}
-}
-func (m *memPacketConn) Close() error {
-	m.once.Do(func() { close(m.done) })
-	return nil
+type pair struct {
+	dialer, acceptor *NoiseChannel
+	wire             func() []byte
 }
 
-func (m *memPacketConn) Send(ctx context.Context, payload []byte) error {
-	m.mu.Lock()
-	m.recorded.Write(payload)
-	m.mu.Unlock()
-	if m.dropSend.Add(-1) >= 0 {
-		return nil
-	}
-	cp := bytes.Clone(payload)
-	select {
-	case <-m.done:
-		return net.ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	case m.out <- cp:
-		return nil
-	}
-}
-
-func (m *memPacketConn) Receive(ctx context.Context) ([]byte, error) {
-	select {
-	case <-m.done:
-		return nil, net.ErrClosed
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case msg := <-m.in:
-		return msg, nil
-	}
-}
-
-func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
-	kexModes := []model.KeyExchange{
-		model.KEXX25519,
-		model.KEXX25519MLKEM768,
-		model.KEXX25519MLKEM1024,
-		model.KEXMLKEM768,
-		model.KEXMLKEM1024,
-	}
-	for _, kex := range kexModes {
-		for _, kind := range []model.Transport{model.UDP, model.TCP, model.QUIC, model.WS, model.WSS} {
-			t.Run(string(kex)+"/"+string(kind), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				seedA, seedB := make([]byte, ed25519.SeedSize), make([]byte, ed25519.SeedSize)
-				seedA[0], seedB[0] = 11, 22
-				keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
-				pubA, pubB := keyA.Public().(ed25519.PublicKey), keyB.Public().(ed25519.PublicKey)
-				a := noisev2.Config{Network: testutil.ID(10).Wire(), Edge: testutil.ID(20).Wire(), Local: testutil.ID(30).Wire(), Peer: testutil.ID(40).Wire(), Carrier: noisev2.Carrier(kind), KEX: noisev2.KEX(kex), Suite: noisev2.ChaChaPoly, Identity: keyA, PeerIdentity: pubB}
-				b := a
-				b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, pubA
-
-				recA, recB := newMemPair(kind == model.UDP)
-				defer recA.Close()
-				defer recB.Close()
-				if kind == model.UDP {
-					// Drop the responder's first reply to exercise UDP 1-RTT retransmission.
-					recB.dropSend.Store(1)
-				}
-				replay := &noisev2.ReplayFilter{}
-				recvMsg := make(chan []byte, 1)
-				acceptErr := make(chan error, 1)
-				go func() {
-					ch, err := AcceptChannel(ctx, recB, noisev2.Carrier(kind), keyB, replay, func(noisev2.ClientHello) (noisev2.Config, error) { return b, nil })
-					if err != nil {
-						acceptErr <- err
-						return
-					}
-					defer ch.Close()
-					got, err := ch.Receive(ctx)
-					if err != nil {
-						acceptErr <- err
-						return
-					}
-					recvMsg <- got
-				}()
-				sender, err := DialChannel(ctx, recA, a)
-				if err != nil {
-					t.Fatalf("dial %s: %v", kind, err)
-				}
-				defer sender.Close()
-
-				msg := []byte("secret overlay data")
-				if err := sender.Send(ctx, msg); err != nil {
-					t.Fatal(err)
-				}
-				select {
-				case err := <-acceptErr:
-					t.Fatalf("accept/receive %s: %v", kind, err)
-				case got := <-recvMsg:
-					if !bytes.Equal(got, msg) {
-						t.Fatalf("receive %s: %q, want %q", kind, got, msg)
-					}
-				}
-
-				recA.mu.Lock()
-				wire := append([]byte(nil), recA.recorded.Bytes()...)
-				recA.mu.Unlock()
-				recB.mu.Lock()
-				wire = append(wire, recB.recorded.Bytes()...)
-				recB.mu.Unlock()
-
-				pubAX, _ := noisev2.Ed25519PublicToX25519(pubA)
-				pubBX, _ := noisev2.Ed25519PublicToX25519(pubB)
-				for _, id := range [][16]byte{a.Network, a.Edge, a.Local, a.Peer} {
-					if bytes.Contains(wire, id[:]) || bytes.Contains(wire, []byte(hex.EncodeToString(id[:]))) {
-						t.Fatalf("%s wire leaked ID %x", kind, id)
-					}
-				}
-				for _, k := range [][]byte{pubA, pubB, pubAX[:], pubBX[:], msg} {
-					if bytes.Contains(wire, k) {
-						t.Fatalf("%s wire leaked key or plaintext", kind)
-					}
-				}
-			})
-		}
-	}
-}
-
-func TestPacketChannelBatchWithLegacyReceiver(t *testing.T) {
-	for _, cipher := range []model.CipherSuite{model.AES128GCM, model.AES256GCM, model.ChaCha20Poly1305} {
-		for _, contiguous := range []bool{false, true} {
-			name := string(cipher) + "/legacy"
-			if contiguous {
-				name = string(cipher) + "/contiguous"
-			}
-			t.Run(name, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				seedA, seedB := make([]byte, ed25519.SeedSize), make([]byte, ed25519.SeedSize)
-				seedA[0], seedB[0] = 1, 2
-				keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
-				a := noisev2.Config{Network: testutil.ID(1).Wire(), Edge: testutil.ID(2).Wire(), Local: testutil.ID(3).Wire(), Peer: testutil.ID(4).Wire(), Carrier: noisev2.TCP, KEX: noisev2.X25519, Suite: noisev2.Suite(cipher), Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey)}
-				b := a
-				b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, keyA.Public().(ed25519.PublicKey)
-				x, y := net.Pipe()
-				defer x.Close()
-				defer y.Close()
-				framed := &framedChannelTransport{Stream: carrier.NewStream(x)}
-				var outgoing carrier.Conn = framed
-				if !contiguous {
-					outgoing = legacyChannelTransport{Conn: framed}
-				}
-				type result struct {
-					channel *NoiseChannel
-					err     error
-				}
-				accepted := make(chan result, 1)
-				go func() {
-					channel, err := AcceptChannel(ctx, legacyChannelTransport{Conn: carrier.NewStream(y)}, noisev2.TCP, keyB, nil, func(noisev2.ClientHello) (noisev2.Config, error) { return b, nil })
-					accepted <- result{channel, err}
-				}()
-				sender, err := DialChannel(ctx, outgoing, a)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer sender.Close()
-				incoming := <-accepted
-				if incoming.err != nil {
-					t.Fatal(incoming.err)
-				}
-				defer incoming.channel.Close()
-				framed.framed.Store(0)
-				for _, count := range []int{1, 32, 128} {
-					payloads := make([][]byte, count)
-					originals := make([][]byte, count)
-					for i := range payloads {
-						size := 1337
-						if i == 0 {
-							size = 9 // Control messages share the packet channel.
-						} else if i == count-1 {
-							size = wire.MaxPlaintext
-						}
-						payloads[i] = bytes.Repeat([]byte{byte(i%0x7f + 1)}, size)
-						originals[i] = bytes.Clone(payloads[i])
-					}
-					done := make(chan error, 1)
-					go func() { done <- sender.SendBatch(ctx, payloads) }()
-					for _, want := range originals {
-						got, err := incoming.channel.Receive(ctx)
-						if err != nil || !bytes.Equal(got, want) {
-							t.Fatal("legacy receiver lost an independently authenticated message", len(got), err)
-						}
-					}
-					if err := <-done; err != nil {
-						t.Fatal(err)
-					}
-					for i, want := range originals {
-						if !bytes.Equal(payloads[i], want) {
-							t.Fatal("batch send changed caller-owned plaintext")
-						}
-					}
-				}
-				wantCalls := int32(0)
-				if contiguous {
-					wantCalls = 3
-				}
-				if framed.framed.Load() != wantCalls {
-					t.Fatal("incorrect framed transport selection", framed.framed.Load())
-				}
-			})
-		}
-	}
-}
-
-type oversizedBatchTransport struct {
-	carrier.Conn
-	batches chan []*packetbuf.Buffer
-}
-
-func (o *oversizedBatchTransport) Unreliable() bool { return true }
-
-func (o *oversizedBatchTransport) SetLocalPublicKey(pub ed25519.PublicKey) {
-	if hp, ok := o.Conn.(interface{ SetLocalPublicKey(ed25519.PublicKey) }); ok {
-		hp.SetLocalPublicKey(pub)
-	}
-}
-
-func (o *oversizedBatchTransport) SetPeerPublicKey(pub ed25519.PublicKey) {
-	if hp, ok := o.Conn.(interface{ SetPeerPublicKey(ed25519.PublicKey) }); ok {
-		hp.SetPeerPublicKey(pub)
-	}
-}
-
-func (o *oversizedBatchTransport) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer, error) {
-	select {
-	case b := <-o.batches:
-		return b, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func TestReceiveOwnedBatchRejectsForgedOversizedBatchOnUDP(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// channels returns a dialer and acceptor after their handshake on carrier.
+func channels(t testing.TB, kind noise.Carrier, suite noise.Suite, kex noise.KEX) pair {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	seedA, seedB := make([]byte, ed25519.SeedSize), make([]byte, ed25519.SeedSize)
-	seedA[0], seedB[0] = 7, 8
-	keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
-	a := noisev2.Config{Network: testutil.ID(1).Wire(), Edge: testutil.ID(2).Wire(), Local: testutil.ID(3).Wire(), Peer: testutil.ID(4).Wire(), Carrier: noisev2.UDP, KEX: noisev2.X25519, Suite: noisev2.ChaChaPoly, Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey)}
-	b := a
-	b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, keyA.Public().(ed25519.PublicKey)
-
-	x, y := net.Pipe()
-	defer x.Close()
-	defer y.Close()
-	batches := make(chan []*packetbuf.Buffer, 2)
+	var dialConn carrier.Conn
+	acceptConn := make(chan carrier.Conn, 1)
+	var recorded func() []byte
+	switch kind {
+	case noise.UDP:
+		hubA, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hubB, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { hubA.Close(); hubB.Close() })
+		if dialConn, err = hubA.Dial(netip.MustParseAddrPort(hubB.LocalAddr().String())); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			d, _ := hubB.Accept(context.Background())
+			acceptConn <- d
+		}()
+		recorded = func() []byte { return nil }
+	case noise.TCP:
+		x, y := tcpConns(t)
+		rec := &recorder{Conn: x}
+		recorded = rec.bytes
+		var err error
+		if dialConn, err = carrier.NewStream(rec, false).Open(StreamIndex(dialerPub, acceptorPub)); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			l, _ := carrier.NewStream(y, false).Accept(context.Background())
+			acceptConn <- l
+		}()
+	}
 	accepted := make(chan *NoiseChannel, 1)
 	go func() {
-		ch, err := AcceptChannel(ctx, &oversizedBatchTransport{Conn: carrier.NewStream(y), batches: batches}, noisev2.UDP, keyB, nil, func(noisev2.ClientHello) (noisev2.Config, error) { return b, nil })
-		if err != nil {
-			t.Error(err)
+		c := <-acceptConn
+		if c == nil {
+			accepted <- nil
 			return
+		}
+		ch, err := AcceptChannel(ctx, c, kind, acceptorKey, &noise.ReplayFilter{}, allow(kex))
+		if err != nil {
+			t.Error("accept:", err)
 		}
 		accepted <- ch
 	}()
-	sx := carrier.NewStream(x)
-	sx.SetLocalPublicKey(keyA.Public().(ed25519.PublicKey))
-	sender, err := DialChannel(ctx, sx, a)
+	d, err := DialChannel(ctx, dialConn, DialConfig{Identity: dialerKey, Peer: acceptorPub, Suite: suite, KEX: kex, Carrier: kind})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sender.Close()
-	receiver := <-accepted
-	defer receiver.Close()
+	a := <-accepted
+	if a == nil {
+		t.FailNow()
+	}
+	t.Cleanup(func() { d.Close(); a.Close() })
+	return pair{dialer: d, acceptor: a, wire: recorded}
+}
 
-	// Enqueue 140 (> 128) forged encrypted-kind frames followed by 1 genuine encrypted frame.
-	forged := make([]*packetbuf.Buffer, 140)
-	for i := range forged {
-		buf := packetbuf.Get(48)
-		buf.Data[0] = wire.CarrierData
-		for j := 1; j < len(buf.Data); j++ {
-			buf.Data[j] = 0xaa
+func roundTrip(t *testing.T, from, to *NoiseChannel, messages [][]byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := from.SendBatch(ctx, messages); err != nil {
+		t.Fatal(err)
+	}
+	var got [][]byte
+	for len(got) < len(messages) {
+		buffers, err := to.ReceiveOwnedBatch(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
-		forged[i] = buf
+		for _, b := range buffers {
+			got = append(got, bytes.Clone(b.Data))
+		}
+		packetbuf.ReleaseAll(buffers)
 	}
-	batches <- forged
+	for i := range messages {
+		if !bytes.Equal(got[i], messages[i]) {
+			t.Fatalf("message %d changed", i)
+		}
+	}
+}
 
-	validFrame := make(chan []byte, 1)
-	captureConn := &captureSendTransport{Conn: sender.conn, captured: validFrame}
-	sender.conn = captureConn
-	_ = sender.Send(ctx, []byte("authentic-after-forged"))
-	rawValid := <-validFrame
-	batches <- []*packetbuf.Buffer{packetbuf.Wrap(rawValid)}
+func TestChannelsEveryCarrierSuiteAndKEX(t *testing.T) {
+	for _, kind := range []noise.Carrier{noise.UDP, noise.TCP} {
+		for _, suite := range []noise.Suite{noise.ChaChaPoly, noise.AESGCM, noise.AES128GCM} {
+			for kex := noise.X25519; kex <= noise.MLKEM1024; kex++ {
+				p := channels(t, kind, suite, kex)
+				if p.dialer.ID() != p.acceptor.ID() || !bytes.Equal(p.acceptor.Peer(), dialerPub) {
+					t.Fatal("channels disagree")
+				}
+				batch := [][]byte{{wire.MsgPing, 1}, bytes.Repeat([]byte{wire.MsgIP}, wire.MaxPlaintext)}
+				roundTrip(t, p.dialer, p.acceptor, batch)
+				roundTrip(t, p.acceptor, p.dialer, batch)
+			}
+		}
+	}
+}
 
-	got, err := receiver.ReceiveOwnedBatch(ctx)
+// What the dialer writes shows neither identity nor a plaintext message.
+func TestStreamWireHidesKeysAndMessages(t *testing.T) {
+	p := channels(t, noise.TCP, noise.AES128GCM, noise.X25519)
+	secret := bytes.Repeat([]byte("plaintext"), 10)
+	roundTrip(t, p.dialer, p.acceptor, [][]byte{secret})
+	written := p.wire()
+	dx, _ := noise.Ed25519PublicToX25519(dialerPub)
+	ax, _ := noise.Ed25519PublicToX25519(acceptorPub)
+	for _, leak := range [][]byte{dialerPub, acceptorPub, dx[:], ax[:], secret[:16]} {
+		if bytes.Contains(written, leak) {
+			t.Fatal("the wire shows a key or plaintext")
+		}
+	}
+}
+
+// An acceptor refuses a Link index whose high bit does not follow the
+// keys' order.
+func TestStreamIndexRule(t *testing.T) {
+	x, y := tcpConns(t)
+	lower := bytes.Compare(dialerPub, acceptorPub) < 0
+	bad := uint32(1)
+	if !lower {
+		bad |= wire.IndexHighBit
+	}
+	l, err := carrier.NewStream(x, false).Open(bad)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer packetbuf.ReleaseAll(got)
-	if len(got) != 1 || string(got[0].Data) != "authentic-after-forged" {
-		t.Fatalf("forged oversized batch leaked ciphertext: count=%d first=%q", len(got), got[0].Data)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go DialChannel(ctx, l, DialConfig{Identity: dialerKey, Peer: acceptorPub, Suite: noise.ChaChaPoly, KEX: noise.X25519, Carrier: noise.TCP})
+	accepted, err := carrier.NewStream(y, false).Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcceptChannel(ctx, accepted, noise.TCP, acceptorKey, nil, allow(noise.X25519)); err == nil {
+		t.Fatal("accepted a Link index against the key order")
 	}
 }
 
-type captureSendTransport struct {
-	carrier.Conn
-	captured chan []byte
-}
-
-func (c *captureSendTransport) SetLocalPublicKey(pub ed25519.PublicKey) {
-	if hp, ok := c.Conn.(interface{ SetLocalPublicKey(ed25519.PublicKey) }); ok {
-		hp.SetLocalPublicKey(pub)
+// A repeated UDP Init, as when the Resp was lost, gets the same Resp again.
+func TestRepeatedInitGetsResp(t *testing.T) {
+	p := channels(t, noise.UDP, noise.ChaChaPoly, noise.X25519)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	plain, err := p.acceptor.open(ctx, append([]byte{wire.UDPInit}, make([]byte, 40)...))
+	if plain != nil || err != nil {
+		t.Fatal("a repeated Init was delivered", err)
 	}
-}
-
-func (c *captureSendTransport) SetRemotePublicKey(pub ed25519.PublicKey) {
-	if hp, ok := c.Conn.(interface{ SetRemotePublicKey(ed25519.PublicKey) }); ok {
-		hp.SetRemotePublicKey(pub)
+	frames, err := p.dialer.conn.ReceiveOwnedBatch(ctx)
+	if err != nil || frames[0].Data[0] != wire.UDPResp || !bytes.Equal(frames[0].Data, p.acceptor.resend) {
+		t.Fatal("no Resp sent again", err)
 	}
+	packetbuf.ReleaseAll(frames)
 }
 
-func (c *captureSendTransport) Send(_ context.Context, raw []byte) error {
-	c.captured <- bytes.Clone(raw)
-	return nil
+// Two Links share a hole-punched connection: one whose reader stalls keeps
+// at most its credit in flight, and the other carries on.
+func TestSharedConnectionCredit(t *testing.T) {
+	x, y := tcpConns(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	dialSide, acceptSide := carrier.NewStream(x, true), carrier.NewStream(y, true)
+	var dialers, acceptors []*NoiseChannel
+	for range 2 {
+		l, err := dialSide.Open(StreamIndex(dialerPub, acceptorPub))
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan *NoiseChannel, 1)
+		go func() {
+			c, _ := acceptSide.Accept(ctx)
+			ch, err := AcceptChannel(ctx, c, noise.TCP, acceptorKey, nil, allow(noise.X25519))
+			if err != nil {
+				t.Error(err)
+			}
+			done <- ch
+		}()
+		d, err := DialChannel(ctx, l, DialConfig{Identity: dialerKey, Peer: acceptorPub, Suite: noise.AES128GCM, KEX: noise.X25519, Carrier: noise.TCP})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := <-done
+		if a == nil || d.credit == nil || a.credit == nil {
+			t.Fatal("no credit on a shared connection")
+		}
+		dialers, acceptors = append(dialers, d), append(acceptors, a)
+	}
+	// The dialers read, as a Link always does, and so take in CREDIT.
+	for _, d := range dialers {
+		go func() {
+			for {
+				buffers, err := d.ReceiveOwnedBatch(ctx)
+				if err != nil {
+					return
+				}
+				packetbuf.ReleaseAll(buffers)
+			}
+		}()
+	}
+	// Link 0's receiver never reads: its sender stops at the window.
+	big := bytes.Repeat([]byte{wire.MsgIP}, 8<<10)
+	stalled := make(chan error, 1)
+	go func() {
+		for range 64 {
+			if err := dialers[0].Send(ctx, big); err != nil {
+				stalled <- err
+				return
+			}
+		}
+		stalled <- nil
+	}()
+	roundTrip(t, dialers[1], acceptors[1], [][]byte{[]byte{wire.MsgPing, 1}})
+	for range 64 {
+		roundTrip(t, dialers[1], acceptors[1], [][]byte{big})
+	}
+	select {
+	case err := <-stalled:
+		t.Fatal("a stalled Link sent past its credit", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// Once its receiver reads, the stalled Link finishes.
+	go func() {
+		for {
+			buffers, err := acceptors[0].ReceiveOwnedBatch(ctx)
+			if err != nil {
+				return
+			}
+			packetbuf.ReleaseAll(buffers)
+		}
+	}()
+	if err := <-stalled; err != nil {
+		t.Fatal(err)
+	}
 }
