@@ -99,14 +99,14 @@ const legacyHeartbeat = 2 * time.Second
 // sessions. An acceptor also allows three of the dialer's heartbeats, so a
 // dialer with a slower setting is not taken for failed. A TCP-backed Link
 // stretches the timeout to its RTT; see Link.timeoutLocked.
-func linkTiming(detection time.Duration, caps linkCaps) (heartbeat, timeout time.Duration) {
-	timeout = detection / 2
+func linkTiming(failover time.Duration, caps linkCaps) (heartbeat, timeout time.Duration) {
+	timeout = failover / 2
 	if caps.accepted {
 		peer := caps.peerHeartbeat
 		if peer <= 0 {
 			peer = legacyHeartbeat
 		}
-		timeout = max(timeout, 3*min(peer, model.MaxFailureDetection*time.Millisecond/3))
+		timeout = max(timeout, 3*min(peer, model.MaxFailoverTime*time.Millisecond/3))
 	}
 	heartbeat = timeout / 3
 	if !caps.accepted && caps.heartbeat > 0 && caps.heartbeat < heartbeat {
@@ -135,7 +135,7 @@ func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, pa
 	}
 	options := g.manager.linkOptions
 	if options.Heartbeat == 0 {
-		options.Heartbeat, options.Timeout = linkTiming(cfg.detection, caps)
+		options.Heartbeat, options.Timeout = linkTiming(cfg.failover, caps)
 	}
 	options.PathExchange = pathExchange
 	options.Accepted = caps.accepted

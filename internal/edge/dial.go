@@ -136,7 +136,7 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate) (*link.Noi
 	streams := g.manager.streamsEnabled() && streamTransport(candidate.Endpoint.Transport)
 	quicStreams := streams && candidate.Endpoint.Transport == model.QUIC
 	offered := linkCaps{streams: streams, quicStreams: quicStreams, resume: g.manager.resumeEnabled(), windows: streams && g.manager.resumeEnabled(), linkState: g.manager.linkStateEnabled(), sizeProbe: streamTransport(candidate.Endpoint.Transport)}
-	heartbeat, _ := linkTiming(g.policy.Load().detection, offered)
+	heartbeat, _ := linkTiming(g.policy.Load().failover, offered)
 	intro := introduction{Candidate: candidate.ID, Endpoint: endpointFingerprint(candidate.Endpoint), Scope: link.ScopeIdentity(candidate.Scope), PathExchange: true, TCPStreams: offered.streams, QUICStreams: offered.quicStreams, LinkState: offered.linkState, SizeProbe: offered.sizeProbe, TCPResume: offered.resume, Windows: offered.windows, Heartbeat: uint32(heartbeat.Milliseconds())}
 	if candidate.Target.IsValid() {
 		intro.Target = candidate.Target.String()

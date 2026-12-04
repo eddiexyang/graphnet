@@ -162,27 +162,27 @@ const (
 	XChaCha20Poly1305 CipherSuite = "xchacha20-poly1305"
 )
 
-// FailureDetection bounds, in milliseconds. A Network's FailureDetection is
+// FailoverTime bounds, in milliseconds. A Network's FailoverTime is
 // the time within which traffic leaves a failed Link: detection and the move
 // to the next route together.
 const (
-	MinFailureDetection = 1000
-	MaxFailureDetection = 120_000
+	MinFailoverTime = 1000
+	MaxFailoverTime = 120_000
 )
 
-// DefaultFailureDetection is the failover time of Networks without one.
-const DefaultFailureDetection = 6 * time.Second
+// DefaultFailoverTime is the failover time of Networks without one.
+const DefaultFailoverTime = 6 * time.Second
 
-// FailureDetectionTime converts a FailureDetection setting.
-func FailureDetectionTime(ms uint32) time.Duration {
+// FailoverDuration converts a FailoverTime setting.
+func FailoverDuration(ms uint32) time.Duration {
 	if ms == 0 {
-		return DefaultFailureDetection
+		return DefaultFailoverTime
 	}
 	return time.Duration(ms) * time.Millisecond
 }
 
-func validFailureDetection(ms uint32) bool {
-	return ms == 0 || ms >= MinFailureDetection && ms <= MaxFailureDetection
+func validFailoverTime(ms uint32) bool {
+	return ms == 0 || ms >= MinFailoverTime && ms <= MaxFailoverTime
 }
 
 // EqualCostPaths chooses among equal-cost next hops and exits: the lowest
@@ -223,9 +223,10 @@ type Network struct {
 	LastIndex uint16 `json:"last_index,omitempty"`
 	// EqualCostPaths applies to next hops and to advertisers of one prefix.
 	EqualCostPaths EqualCostPaths `json:"equal_cost_paths,omitempty"`
-	// FailureDetection is the Link health timeout in milliseconds, 0 for the
-	// default; Links send a heartbeat every third of it.
-	FailureDetection uint32 `json:"failure_detection_ms,omitempty"`
+	// FailoverTime bounds, in milliseconds (0 for the default), the time in
+	// which traffic leaves a failed Link: a Link times out after half of it,
+	// heartbeats every third of that, and the rest is left to reroute.
+	FailoverTime uint32 `json:"failure_detection_ms,omitempty"`
 }
 
 type State struct {

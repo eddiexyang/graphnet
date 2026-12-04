@@ -51,7 +51,7 @@ func (l *Link) sawStream(now time.Time) { l.streamSeen.Store(now.UnixNano()) }
 // plus at least tcpRTOMin later. The exchange a deadline waits for takes a
 // round trip plus up to one of the dialer's heartbeats, so one retransmission
 // on top of it must not fail the Link, even when that exceeds the Network's
-// failure detection.
+// failover time.
 // SetTiming changes the heartbeat and timeout of a live Link.
 func (l *Link) SetTiming(heartbeat, timeout time.Duration) error {
 	if err := validTiming(heartbeat, timeout); err != nil {

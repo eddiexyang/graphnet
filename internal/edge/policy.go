@@ -113,11 +113,11 @@ func (g *Edge) updatePolicy(cfg *policy) []*link.Link {
 	defer g.mu.Unlock()
 	previous := g.policy.Load()
 	g.policy.Store(cfg)
-	if previous != nil && previous.detection != cfg.detection && g.manager.linkOptions.Heartbeat == 0 {
+	if previous != nil && previous.failover != cfg.failover && g.manager.linkOptions.Heartbeat == 0 {
 		// A new failover time applies to the live Links in place: rebuilding
 		// them would cut every session they carry.
 		for id, l := range g.links {
-			l.SetTiming(linkTiming(cfg.detection, g.linkCaps[id]))
+			l.SetTiming(linkTiming(cfg.failover, g.linkCaps[id]))
 		}
 	}
 	g.selector.SetPreferred(cfg.peer.Edge.PreferredCandidate)

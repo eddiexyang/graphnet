@@ -19,7 +19,7 @@ import (
 // reported up for dampStable. The first up after the Agent starts is not
 // held, so a restart does not cost a hold.
 const (
-	dampGrace  = model.DefaultFailureDetection
+	dampGrace  = model.DefaultFailoverTime
 	dampHold   = 30 * time.Second
 	dampMax    = 10 * time.Minute
 	dampStable = 10 * time.Minute

@@ -43,7 +43,7 @@ func (r *DataPlane) newLinkState() *linkstate.Engine {
 					}
 				}
 				for _, n := range state.snapshot.Networks {
-					grace[n.ID] = model.FailureDetectionTime(n.FailureDetection)
+					grace[n.ID] = model.FailoverDuration(n.FailoverTime)
 				}
 			}
 			reported := r.damper.Filter(up, grace, time.Now())

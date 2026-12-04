@@ -35,8 +35,8 @@ type policy struct {
 	cipher      model.CipherSuite
 	peer        model.Peer
 	endpoints   []model.Endpoint
-	// detection is the Network's Link health timeout.
-	detection time.Duration
+	// failover is the Network's failover time; see linkTiming.
+	failover time.Duration
 }
 type Manager struct {
 	// muxResent counts stream frames sent again after a Link change;
@@ -238,7 +238,7 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 	for _, network := range snapshot.Networks {
 		for _, p := range network.Peers {
 			k := key{network.ID, p.Node.ID}
-			cfg := &policy{network: network.ID, self: network.Self.ID, keyExchange: network.KeyExchange.Effective(), cipher: network.Cipher, peer: p, endpoints: snapshot.Endpoints, detection: model.FailureDetectionTime(network.FailureDetection)}
+			cfg := &policy{network: network.ID, self: network.Self.ID, keyExchange: network.KeyExchange.Effective(), cipher: network.Cipher, peer: p, endpoints: snapshot.Endpoints, failover: model.FailoverDuration(network.FailoverTime)}
 			if existing := old[k]; existing != nil && compatible(existing.policy.Load(), cfg) {
 				retiredLinks = append(retiredLinks, existing.updatePolicy(cfg)...)
 				next[k] = existing

@@ -15,7 +15,7 @@ import (
 
 // Exercise real probe/liveness state transitions with a clock supplied by the
 // test; no sockets, goroutines, sleeps or deployed peers are needed.
-func TestProbesAndFailureDetection(t *testing.T) {
+func TestProbesAndFailover(t *testing.T) {
 	o := (Options{}).defaults()
 	h := o.Heartbeat
 	newLink := func() *Link {

@@ -74,7 +74,7 @@ func TestLinkStateRoutesWithoutController(t *testing.T) {
 	t.Logf("rerouted %v after B failed", time.Since(failed).Round(10*time.Millisecond))
 	// C's report that B-C failed can move the route before A's own Link to B
 	// times out; A-B follows within the failover time.
-	waitFor(t, model.FailureDetectionTime(0), "A-B to become unusable", func() bool {
+	waitFor(t, model.FailoverDuration(0), "A-B to become unusable", func() bool {
 		for _, e := range agents[0].LinkState().Networks[0].Edges {
 			if e.A == a && e.B == b || e.A == b && e.B == a {
 				return !e.Usable

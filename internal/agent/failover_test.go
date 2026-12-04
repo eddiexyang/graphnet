@@ -28,7 +28,7 @@ func nextHopToC(agent *DataPlane, state model.State) model.ID {
 func failover(t *testing.T, detection uint32, limit time.Duration) (time.Duration, bool) {
 	t.Helper()
 	agents, _, state := graphAgents(t, model.UDP, streamOptions{}, 4, 4, func(s *model.State) {
-		s.Networks[0].FailureDetection = detection
+		s.Networks[0].FailoverTime = detection
 	})
 	b, d := state.Networks[0].Nodes[1].ID, state.Networks[0].Nodes[3].ID
 	ab := state.Networks[0].Edges[0].ID
@@ -65,7 +65,7 @@ func failover(t *testing.T, detection uint32, limit time.Duration) (time.Duratio
 
 // A Network's failover time bounds how long traffic keeps going to a silent
 // neighbor: it is rerouted within that time.
-func TestFailureDetectionTime(t *testing.T) {
+func TestFailoverTimeTime(t *testing.T) {
 	elapsed, moved := failover(t, 1000, 3*time.Second)
 	t.Logf("1 s: rerouted after %v", elapsed.Round(time.Millisecond))
 	if !moved || elapsed > time.Second {
@@ -156,7 +156,7 @@ func idleBytes(t *testing.T, detection uint32) float64 {
 	t.Helper()
 	var relays []*countingRelay
 	agents, _, _ := graphAgents(t, model.UDP, streamOptions{}, 2, 1, func(s *model.State) {
-		s.Networks[0].FailureDetection = detection
+		s.Networks[0].FailoverTime = detection
 		// A dials B through the relay. B, never an embedded client, accepts
 		// on its configured port.
 		relay := newCountingRelay(t, int(s.Agents[1].ListenPort))
@@ -188,7 +188,7 @@ func idleBytes(t *testing.T, detection uint32) float64 {
 
 // Heartbeats every third of the detection time; the test reports the bytes
 // an idle Edge carries in UDP payloads.
-func TestFailureDetectionHeartbeatBytes(t *testing.T) {
+func TestFailoverTimeHeartbeatBytes(t *testing.T) {
 	// Each measurement runs in its own subtest, so its Agents are gone
 	// before the next one starts.
 	var fast, slow float64
@@ -207,14 +207,14 @@ func TestFailureDetectionHeartbeatBytes(t *testing.T) {
 // Networks have different detection times keep their Links up. A has no
 // endpoint, so its only Link is A's, at the default detection time, to B with
 // 1 s. B, never an embedded client, accepts on its configured port.
-func TestFailureDetectionMixedSettings(t *testing.T) {
+func TestFailoverTimeMixedSettings(t *testing.T) {
 	agents, _, state := graphAgents(t, model.UDP, streamOptions{}, 2, 1, func(s *model.State) {
 		s.Agents[0].Endpoints = []model.Endpoint{}
 	})
 	fast := state
 	fast.Revision++
 	fast.Networks = append([]model.Network(nil), state.Networks...)
-	fast.Networks[0].FailureDetection = 1000
+	fast.Networks[0].FailoverTime = 1000
 	snapshot, err := routing.Compile(fast, fast.Agents[1].ID)
 	if err != nil {
 		t.Fatal(err)
@@ -243,9 +243,9 @@ func TestFailureDetectionMixedSettings(t *testing.T) {
 
 // A new failover time applies to the live Links: they stay up, whichever
 // Agent hears of it first, so no session they carry is cut.
-func TestFailureDetectionChangeKeepsLinks(t *testing.T) {
+func TestFailoverTimeChangeKeepsLinks(t *testing.T) {
 	agents, _, state := graphAgents(t, model.UDP, streamOptions{}, 2, 1, func(s *model.State) {
-		s.Networks[0].FailureDetection = 1000
+		s.Networks[0].FailoverTime = 1000
 	})
 	active := func(agent *DataPlane) string {
 		for _, l := range agent.Report() {
@@ -276,7 +276,7 @@ func TestFailureDetectionChangeKeepsLinks(t *testing.T) {
 		revision++
 		next.Revision = revision
 		next.Networks = append([]model.Network(nil), state.Networks...)
-		next.Networks[0].FailureDetection = detection
+		next.Networks[0].FailoverTime = detection
 		snapshot, err := routing.Compile(next, next.Agents[i].ID)
 		if err != nil {
 			t.Fatal(err)
@@ -286,7 +286,7 @@ func TestFailureDetectionChangeKeepsLinks(t *testing.T) {
 		}
 	}
 	hold("before", time.Second)
-	for _, detection := range []uint32{model.MaxFailureDetection, 1000} {
+	for _, detection := range []uint32{model.MaxFailoverTime, 1000} {
 		for _, i := range []int{0, 1} {
 			apply(i, detection)
 			hold(fmt.Sprintf("%d ms on agent %d", detection, i), 3*time.Second)
