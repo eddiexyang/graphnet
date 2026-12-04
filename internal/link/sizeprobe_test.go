@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"testing"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // takeKind drains the control queue and returns the first message of kind.
@@ -28,7 +30,7 @@ func TestSizeProbeGatesHealth(t *testing.T) {
 	newLink := func() *Link {
 		l := &Link{ctx: context.Background(), options: o, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
 		l.initSizeProbe()
-		if hello := takeKind(l, sizeProbeHelloMessage); len(hello) != 2 {
+		if hello := takeKind(l, wire.MsgSizeProbeHello); len(hello) != 2 {
 			t.Fatal("acceptor did not announce size probes")
 		}
 		l.lastPong = start // liveness itself is satisfied
@@ -40,12 +42,12 @@ func TestSizeProbeGatesHealth(t *testing.T) {
 	if !l.heartbeat(start) || l.healthyLocked(start) {
 		t.Fatal("link healthy before its size probe was answered")
 	}
-	probe := takeKind(l, sizeProbeMessage)
+	probe := takeKind(l, wire.MsgSizeProbe)
 	if len(probe) != sizeProbeBytes {
 		t.Fatalf("probe length = %d, want %d", len(probe), sizeProbeBytes)
 	}
 	reply := append([]byte{}, probe...)
-	reply[0] = sizeProbeReplyMessage
+	reply[0] = wire.MsgSizeProbeReply
 	stale := append([]byte{}, reply...)
 	binary.BigEndian.PutUint64(stale[1:9], 999)
 	if !l.receiveSizeProbeReply(stale, start) || l.healthyLocked(start) {
@@ -62,11 +64,11 @@ func TestSizeProbeGatesHealth(t *testing.T) {
 		return l.heartbeat(now)
 	}
 	now := start.Add(time.Millisecond + sizeProbeInterval - time.Second)
-	if !beat(now) || takeKind(l, sizeProbeMessage) != nil {
+	if !beat(now) || takeKind(l, wire.MsgSizeProbe) != nil {
 		t.Fatal("re-probed before the interval")
 	}
 	now = start.Add(time.Millisecond + sizeProbeInterval)
-	if !beat(now) || takeKind(l, sizeProbeMessage) == nil {
+	if !beat(now) || takeKind(l, wire.MsgSizeProbe) == nil {
 		t.Fatal("verified link was not re-probed")
 	}
 	if !beat(now.Add(o.Timeout - time.Millisecond)) {
@@ -95,7 +97,7 @@ func TestHeldLinkRequiresFullSizedReplyAfterSizeProbeFailure(t *testing.T) {
 	if !l.heartbeat(now) {
 		t.Fatal("held link stopped probing")
 	}
-	probe := takeKind(l, sizeProbeMessage)
+	probe := takeKind(l, wire.MsgSizeProbe)
 	if len(probe) != sizeProbeBytes {
 		t.Fatal("held link did not retry the failed size probe")
 	}
@@ -104,7 +106,7 @@ func TestHeldLinkRequiresFullSizedReplyAfterSizeProbeFailure(t *testing.T) {
 		t.Fatal("a small pong cleared the size-probe failure")
 	}
 
-	probe[0] = sizeProbeReplyMessage
+	probe[0] = wire.MsgSizeProbeReply
 	if !l.receiveSizeProbeReply(probe, now.Add(2*time.Millisecond)) || l.Held() || !l.Healthy() {
 		t.Fatal("a valid size probe reply did not restore the link")
 	}
@@ -121,7 +123,7 @@ func TestSizeProbeDialerNegotiation(t *testing.T) {
 
 	// An acceptor that answers without the hello predates size probes.
 	l := newLink()
-	if takeKind(l, sizeProbeHelloMessage) != nil {
+	if takeKind(l, wire.MsgSizeProbeHello) != nil {
 		t.Fatal("dialer announced size probes")
 	}
 	l.lastPong = start
@@ -129,21 +131,21 @@ func TestSizeProbeDialerNegotiation(t *testing.T) {
 		t.Fatal("dialer healthy before the acceptor answered")
 	}
 	l.sizeProbeUnsupported()
-	if !l.healthyLocked(start) || !l.heartbeat(start) || takeKind(l, sizeProbeMessage) != nil {
+	if !l.healthyLocked(start) || !l.heartbeat(start) || takeKind(l, wire.MsgSizeProbe) != nil {
 		t.Fatal("link to an older acceptor was held back or probed")
 	}
-	if l.receiveSizeProbeHello([]byte{sizeProbeHelloMessage, 1}) {
+	if l.receiveSizeProbeHello([]byte{wire.MsgSizeProbeHello, 1}) {
 		t.Fatal("late size-probe hello accepted after settling")
 	}
 
 	// The hello switches probing on; a second one is a protocol error.
 	l = newLink()
-	if !l.receiveSizeProbeHello([]byte{sizeProbeHelloMessage, 1}) || l.receiveSizeProbeHello([]byte{sizeProbeHelloMessage, 1}) {
+	if !l.receiveSizeProbeHello([]byte{wire.MsgSizeProbeHello, 1}) || l.receiveSizeProbeHello([]byte{wire.MsgSizeProbeHello, 1}) {
 		t.Fatal("size-probe hello handling")
 	}
 	l.sizeProbeUnsupported() // later hellos and pongs do not undo it
 	l.lastPong = start
-	if !l.heartbeat(start) || takeKind(l, sizeProbeMessage) == nil || l.healthyLocked(start) {
+	if !l.heartbeat(start) || takeKind(l, wire.MsgSizeProbe) == nil || l.healthyLocked(start) {
 		t.Fatal("dialer did not probe after the hello")
 	}
 
@@ -152,11 +154,11 @@ func TestSizeProbeDialerNegotiation(t *testing.T) {
 		t.Fatal("short probe answered")
 	}
 	probe := make([]byte, sizeProbeBytes)
-	probe[0] = sizeProbeMessage
+	probe[0] = wire.MsgSizeProbe
 	if !l.answerSizeProbe(probe) {
 		t.Fatal("probe not answered")
 	}
-	if reply := takeKind(l, sizeProbeReplyMessage); len(reply) != sizeProbeBytes {
+	if reply := takeKind(l, wire.MsgSizeProbeReply); len(reply) != sizeProbeBytes {
 		t.Fatal("probe reply is not full size")
 	}
 }
@@ -213,7 +215,7 @@ func TestSizeProbeEndToEnd(t *testing.T) {
 		if !healthy(dialer, acceptor) {
 			t.Fatal("verified links did not become healthy")
 		}
-		if sentKind(a, sizeProbeMessage) == 0 || sentKind(b, sizeProbeMessage) == 0 {
+		if sentKind(a, wire.MsgSizeProbe) == 0 || sentKind(b, wire.MsgSizeProbe) == 0 {
 			t.Fatal("each side must probe on its own")
 		}
 		if !dialer.loggedUp.Load() || !acceptor.loggedUp.Load() {
@@ -230,7 +232,7 @@ func TestSizeProbeEndToEnd(t *testing.T) {
 		if !healthy(dialer, acceptor) {
 			t.Fatal("link to an older acceptor did not become healthy")
 		}
-		if sentKind(a, sizeProbeMessage) != 0 {
+		if sentKind(a, wire.MsgSizeProbe) != 0 {
 			t.Fatal("dialer probed an acceptor without support")
 		}
 		if !dialer.loggedUp.Load() || !acceptor.loggedUp.Load() {

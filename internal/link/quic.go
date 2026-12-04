@@ -9,25 +9,6 @@ import (
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
-const (
-	// Stream 0 capability announcement confirming native QUIC substreams.
-	quicStreamHelloMessage = 25
-	// Stream 0 coalesced session delivery progress for a native QUIC hop stream:
-	// [kind][flags][8B streamID][8B consumed][8B delivered].
-	hopDeliveredMessage = 26
-	hopDeliveredSize    = 26
-
-	hopFlagFin      = 1 << 0
-	hopFlagExplicit = 1 << 1
-
-	// Substream record kinds: packet substream uses 1..2; hop streams use 10..11.
-	qsubKindPackets     = 1
-	qsubKindPacketFrame = 2
-
-	QHopRecordData = 10
-	QHopRecordFin  = 11
-)
-
 // Substream is one ordered, AEAD-authenticated bidirectional stream multiplexed
 // alongside Stream 0 on the same Link connection.
 type Substream interface {
@@ -138,14 +119,14 @@ func (l *Link) pullHopAcks(dst [][]byte) int {
 		if !ok {
 			continue
 		}
-		raw := make([]byte, hopDeliveredSize)
-		raw[0] = hopDeliveredMessage
+		raw := make([]byte, wire.HopDeliveredSize)
+		raw[0] = wire.MsgHopDelivered
 		var flags byte
 		if entry.finConsumed {
-			flags |= hopFlagFin
+			flags |= wire.HopFlagFin
 		}
 		if entry.explicit {
-			flags |= hopFlagExplicit
+			flags |= wire.HopFlagExplicit
 		}
 		raw[1] = flags
 		binary.BigEndian.PutUint64(raw[2:10], id)
@@ -178,7 +159,7 @@ func (l *Link) openPacketSubstream() {
 	if err != nil {
 		return
 	}
-	if _, err := sub.SendRecord(qsubKindPackets, nil); err != nil {
+	if _, err := sub.SendRecord(wire.RecordPackets, nil); err != nil {
 		sub.Close()
 		return
 	}
@@ -208,7 +189,7 @@ func (l *Link) acceptSubstreamsLoop() {
 				return
 			}
 			switch kind {
-			case qsubKindPackets:
+			case wire.RecordPackets:
 				owner.Release()
 				if len(body) != 0 || !l.options.Accepted {
 					sub.Close()
@@ -216,7 +197,7 @@ func (l *Link) acceptSubstreamsLoop() {
 				}
 				sub.SetPriority(1, false)
 				l.attachPacketSubstream(sub)
-			case QHopRecordData, QHopRecordFin:
+			case wire.RecordHopData, wire.RecordHopFin:
 				sub.SetPriority(3, true)
 				if l.options.QUICStreamHandler == nil {
 					owner.Release()
@@ -282,13 +263,13 @@ func (l *Link) packetWriteLoop(sub Substream) {
 			if count == 0 {
 				break
 			}
-			err := sub.SendRecordBatch(qsubKindPacketFrame, messages[:count])
+			err := sub.SendRecordBatch(wire.RecordPacketFrame, messages[:count])
 			for i, raw := range messages[:count] {
 				if err == nil {
 					switch {
-					case raw[0] == dataMessage:
+					case raw[0] == wire.MsgData:
 						l.tx.Add(uint64(len(raw) - 1))
-					case raw[0] == ipMessage:
+					case raw[0] == wire.MsgIP:
 						l.tx.Add(uint64(len(raw) - 2 + wire.OverlayHeaderSize))
 					}
 				}
@@ -332,14 +313,14 @@ func (l *Link) packetReadLoop(sub Substream) {
 			}
 			return
 		}
-		if kind != qsubKindPacketFrame || len(body) == 0 {
+		if kind != wire.RecordPacketFrame || len(body) == 0 {
 			owner.Release()
 			flush()
 			l.stop()
 			return
 		}
 		switch body[0] {
-		case dataMessage:
+		case wire.MsgData:
 			if len(body) <= wire.OverlayHeaderSize+1 || len(body) > wire.MaxOverlayFrame+1 || body[1+6] == wire.OverlayIP {
 				owner.Release()
 				flush()
@@ -347,11 +328,11 @@ func (l *Link) packetReadLoop(sub Substream) {
 				return
 			}
 			l.rx.Add(uint64(len(body) - 1))
-			// owner.Data holds [kind (1B)][dataMessage (1B)][overlay frame...].
+			// owner.Data holds [kind (1B)][wire.MsgData (1B)][overlay frame...].
 			owner.Advance(2)
 			ready[count] = owner
 			count++
-		case ipMessage:
+		case wire.MsgIP:
 			if len(body) <= 2 || len(body)-2 > wire.MaxIPPacket {
 				owner.Release()
 				flush()

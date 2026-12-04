@@ -20,6 +20,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 var memChannelID atomic.Uint64
@@ -48,7 +49,7 @@ func memChannelPair() (*memChannel, *memChannel) {
 func (c *memChannel) ID() string { return c.id }
 func (c *memChannel) Send(ctx context.Context, raw []byte) error {
 	c.sent.Add(1)
-	if len(raw) > 0 && (raw[0] == streamMessageKind || raw[0] == streamMessageKind-1) {
+	if len(raw) > 0 && (raw[0] == wire.MsgStream || raw[0] == wire.MsgStream-1) {
 		c.streamKinds.Add(1)
 	}
 	select {
@@ -406,14 +407,14 @@ func (r *sparseMuxReader) ReadInto(w io.Writer) (int, error) {
 func TestMuxSparseBatchStorage(t *testing.T) {
 	p := newMuxPair(t)
 	s := p.a.newStreamLocked(2, false)
-	for _, size := range []int{1, 31, muxMaxData - 1, muxMaxData, muxMaxData + 7, 64 << 10, muxBurst * muxMaxData} {
-		b := newFrameBuilder(s.id, s.sendNext, muxBurst*muxMaxData)
+	for _, size := range []int{1, 31, wire.MuxMaxData - 1, wire.MuxMaxData, wire.MuxMaxData + 7, 64 << 10, muxBurst * wire.MuxMaxData} {
+		b := newFrameBuilder(s.id, s.sendNext, muxBurst*wire.MuxMaxData)
 		payload := bytes.Repeat([]byte("x"), size)
 		b.Write(payload)
 		if err := s.publish(b); err != nil {
 			t.Fatal(err)
 		}
-		if want := (size + muxMaxData - 1) / muxMaxData; len(b.frames) != want {
+		if want := (size + wire.MuxMaxData - 1) / wire.MuxMaxData; len(b.frames) != want {
 			t.Errorf("%d bytes took %d frames, want %d", size, len(b.frames), want)
 		}
 		var got []byte
@@ -421,7 +422,7 @@ func TestMuxSparseBatchStorage(t *testing.T) {
 			if f.buf == nil || &f.raw[0] != &f.buf.Data[0] {
 				t.Fatal("frame not in its pooled buffer")
 			}
-			got = append(got, f.raw[muxDataHeader:]...)
+			got = append(got, f.raw[wire.MuxDataHeader:]...)
 		}
 		if !bytes.Equal(got, payload) {
 			t.Fatal("payload changed")
@@ -491,7 +492,7 @@ func TestMuxSparseACKAndCredit(t *testing.T) {
 }
 
 func BenchmarkMuxBatchPublish(b *testing.B) {
-	for _, size := range []int{31, 64 << 10, muxBurst * muxMaxData} {
+	for _, size := range []int{31, 64 << 10, muxBurst * wire.MuxMaxData} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -501,7 +502,7 @@ func BenchmarkMuxBatchPublish(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(size))
 			for b.Loop() {
-				batch := newFrameBuilder(s.id, s.sendNext, muxBurst*muxMaxData)
+				batch := newFrameBuilder(s.id, s.sendNext, muxBurst*wire.MuxMaxData)
 				batch.Write(payload)
 				if err := s.publish(batch); err != nil {
 					b.Fatal(err)
@@ -575,7 +576,7 @@ func TestMuxFrameBufferOwners(t *testing.T) {
 	s.Begin(0)
 	keep := streamproxy.NewKeep()
 	s.SetRetention(keep)
-	if _, err := s.Write(bytes.Repeat([]byte("x"), 3*muxMaxData)); err != nil {
+	if _, err := s.Write(bytes.Repeat([]byte("x"), 3*wire.MuxMaxData)); err != nil {
 		t.Fatal(err)
 	}
 	frames := append([]muxFrame(nil), s.frames...)
@@ -592,7 +593,7 @@ func TestMuxFrameBufferOwners(t *testing.T) {
 		return count
 	}
 	p.a.receiveAck(s.id, s.sendNext, muxWindow, 0, false) // the stream lets go
-	keep.Release(uint64(3 * muxMaxData))                  // delivered
+	keep.Release(uint64(3 * wire.MuxMaxData))             // delivered
 	if freed() != 0 {
 		t.Fatal("a buffer returned while the Link still sent it")
 	}
@@ -605,7 +606,7 @@ func TestMuxFrameBufferOwners(t *testing.T) {
 // Frames built in reused pooled storage carry no stale header bytes.
 func TestMuxFrameHeaderInReusedStorage(t *testing.T) {
 	for range 64 {
-		b := packetbuf.Get(muxDataHeader + muxMaxData)
+		b := packetbuf.Get(wire.MuxDataHeader + wire.MuxMaxData)
 		for i := range b.Data {
 			b.Data[i] = 0xff
 		}
@@ -614,11 +615,11 @@ func TestMuxFrameHeaderInReusedStorage(t *testing.T) {
 	builder := newFrameBuilder(7, 100, 3)
 	builder.Write([]byte("abc"))
 	frame := builder.finish()[0]
-	want := make([]byte, muxDataHeader)
-	frameHeader(want, muxData, 7)
+	want := make([]byte, wire.MuxDataHeader)
+	frameHeader(want, wire.MuxData, 7)
 	binary.BigEndian.PutUint64(want[10:18], 100)
-	if !bytes.Equal(frame.raw[:muxDataHeader], want) {
-		t.Fatalf("header %x, want %x", frame.raw[:muxDataHeader], want)
+	if !bytes.Equal(frame.raw[:wire.MuxDataHeader], want) {
+		t.Fatalf("header %x, want %x", frame.raw[:wire.MuxDataHeader], want)
 	}
 	builder.release()
 }
@@ -661,7 +662,7 @@ func TestMuxResendsKeptBuffers(t *testing.T) {
 	old.Begin(0)
 	keep := streamproxy.NewKeep()
 	old.SetRetention(keep)
-	payload := bytes.Repeat([]byte("kept"), muxMaxData/4)
+	payload := bytes.Repeat([]byte("kept"), wire.MuxMaxData/4)
 	if _, err := old.Write(payload); err != nil {
 		t.Fatal(err)
 	}
@@ -699,7 +700,7 @@ func TestMuxResendsKeptBuffers(t *testing.T) {
 	}
 	chunks[0].Owner.Release()
 	frame := next.frames[0]
-	if frame.buf != original.buf || &frame.raw[muxDataHeader] != &original.raw[muxDataHeader] {
+	if frame.buf != original.buf || &frame.raw[wire.MuxDataHeader] != &original.raw[wire.MuxDataHeader] {
 		t.Fatal("kept bytes were copied")
 	}
 	if id := binary.BigEndian.Uint64(frame.raw[2:10]); id != next.id {
@@ -740,7 +741,7 @@ func TestMuxWritersWaitForTheLink(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	p.a.mu.Lock()
-	if p.a.queued > muxQueue+muxBurst*(muxDataHeader+muxMaxData) {
+	if p.a.queued > muxQueue+muxBurst*(wire.MuxDataHeader+wire.MuxMaxData) {
 		t.Errorf("%d bytes queued, want about %d", p.a.queued, muxQueue)
 	}
 	p.a.mu.Unlock()
@@ -800,10 +801,10 @@ func TestMuxLaterStreamIsNotQueuedBehindABacklog(t *testing.T) {
 	}
 	p.a.mu.Lock()
 	defer p.a.mu.Unlock()
-	if p.a.queued > 2*muxQueue+muxBurst*(muxDataHeader+muxMaxData) {
+	if p.a.queued > 2*muxQueue+muxBurst*(wire.MuxDataHeader+wire.MuxMaxData) {
 		t.Errorf("%d bytes queued, want at most about %d", p.a.queued, 2*muxQueue)
 	}
-	if first.queued > muxQueue+muxBurst*(muxDataHeader+muxMaxData) {
+	if first.queued > muxQueue+muxBurst*(wire.MuxDataHeader+wire.MuxMaxData) {
 		t.Errorf("the first stream queued %d bytes, want about %d", first.queued, muxQueue)
 	}
 }
@@ -903,10 +904,10 @@ func TestMuxRelayForwardsReceivedBuffers(t *testing.T) {
 	q.a.mu.Lock()
 	frame := down.frames[0]
 	q.a.mu.Unlock()
-	if frame.buf != received || &frame.raw[muxDataHeader] != &received.Data[muxDataHeader] {
+	if frame.buf != received || &frame.raw[wire.MuxDataHeader] != &received.Data[wire.MuxDataHeader] {
 		t.Fatal("the relay copied the frame")
 	}
-	if id, offset := binary.BigEndian.Uint64(frame.raw[2:10]), binary.BigEndian.Uint64(frame.raw[10:18]); id != down.id || offset != 0 || !bytes.Equal(frame.raw[muxDataHeader:], payload) {
+	if id, offset := binary.BigEndian.Uint64(frame.raw[2:10]), binary.BigEndian.Uint64(frame.raw[10:18]); id != down.id || offset != 0 || !bytes.Equal(frame.raw[wire.MuxDataHeader:], payload) {
 		t.Fatalf("frame for stream %d at %d", id, offset)
 	}
 	waitFor(t, "the relay to read what it queued", func() bool {
@@ -932,8 +933,8 @@ func TestMuxRelayForwardsReceivedBuffers(t *testing.T) {
 	next.writeMu.Lock()
 	defer next.writeMu.Unlock()
 	allocs := testing.AllocsPerRun(100, func() {
-		buf := packetbuf.Get(muxDataHeader + 1000)
-		if err := next.forward(buf.Data[muxDataHeader:], buf); err != nil {
+		buf := packetbuf.Get(wire.MuxDataHeader + 1000)
+		if err := next.forward(buf.Data[wire.MuxDataHeader:], buf); err != nil {
 			t.Fatal(err)
 		}
 		// The peer acknowledges it, and its buffer returns to the pool.

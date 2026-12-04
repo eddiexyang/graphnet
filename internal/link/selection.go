@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Selection is an authenticated control message received on the proposed Link.
@@ -49,7 +50,7 @@ func (e *Edge) Tick() {
 }
 
 func (l *Link) sendSelection(kind byte, term [16]byte, sequence uint64) {
-	raw := make([]byte, 25)
+	raw := make([]byte, wire.SelectionSize)
 	raw[0] = kind
 	copy(raw[1:17], term[:])
 	binary.BigEndian.PutUint64(raw[17:], sequence)
@@ -87,9 +88,9 @@ func (e *Edge) advanceLocked(now time.Time) {
 	if s.confirmed || now.Before(s.retry) {
 		return
 	}
-	kind := byte(prepareMessage)
+	kind := byte(wire.MsgPrepare)
 	if s.accepted {
-		kind = commitMessage
+		kind = wire.MsgCommit
 	}
 	best.sendSelection(kind, s.term, s.sequence)
 	s.retry = now.Add(100 * time.Millisecond)
@@ -110,21 +111,21 @@ func (e *Edge) HandleSelection(l *Link, message Selection) {
 			return
 		}
 		switch message.kind {
-		case acceptMessage:
+		case wire.MsgAccept:
 			if !s.accepted {
 				s.accepted = true
 				e.activateLocked(l, now)
 			}
-			l.sendSelection(commitMessage, s.term, s.sequence)
+			l.sendSelection(wire.MsgCommit, s.term, s.sequence)
 			s.retry = now.Add(100 * time.Millisecond)
-		case confirmMessage:
+		case wire.MsgConfirm:
 			if s.accepted {
 				s.confirmed = true
 			}
 		}
 		return
 	}
-	if message.kind != prepareMessage && message.kind != commitMessage {
+	if message.kind != wire.MsgPrepare && message.kind != wire.MsgCommit {
 		return
 	}
 	if term, ok := s.terms[l.ID()]; ok && term != message.term {
@@ -132,7 +133,7 @@ func (e *Edge) HandleSelection(l *Link, message Selection) {
 	}
 	s.terms[l.ID()] = message.term
 	if message.term != s.term {
-		if message.kind != prepareMessage {
+		if message.kind != wire.MsgPrepare {
 			return
 		}
 		// Restarted/reconfigured leaders establish fresh authenticated channels.
@@ -154,7 +155,7 @@ func (e *Edge) HandleSelection(l *Link, message Selection) {
 		return
 	}
 	switch message.kind {
-	case prepareMessage:
+	case wire.MsgPrepare:
 		if message.sequence > s.sequence {
 			// Quiesce the previous sender BEFORE granting the new Link. The leader
 			// continues on the old Link until this acceptance arrives, then switches
@@ -162,14 +163,14 @@ func (e *Edge) HandleSelection(l *Link, message Selection) {
 			e.activateLocked(nil, now)
 			s.sequence, s.target, s.accepted, s.confirmed = message.sequence, l.ID(), true, false
 		}
-		l.sendSelection(acceptMessage, s.term, s.sequence)
-	case commitMessage:
+		l.sendSelection(wire.MsgAccept, s.term, s.sequence)
+	case wire.MsgCommit:
 		if message.sequence != s.sequence || !s.accepted {
 			return
 		}
 		e.activateLocked(l, now)
 		s.confirmed = true
-		l.sendSelection(confirmMessage, s.term, s.sequence)
+		l.sendSelection(wire.MsgConfirm, s.term, s.sequence)
 	}
 }
 

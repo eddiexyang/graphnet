@@ -18,33 +18,7 @@ import (
 )
 
 const (
-	dataMessage    = 1
-	pingMessage    = 2
-	pongMessage    = 3
-	prepareMessage = 4
-	acceptMessage  = 5
-	commitMessage  = 6
-	confirmMessage = 7
-	pathMessage    = 8
-	retireMessage  = 9
-	retiredMessage = 10
-	// Stream messages are sent only after the accepting side confirms support:
-	// a Link without the capability closes on any message kind it does not know.
-	streamHelloMessage = 11
-	streamMessage      = 12
-	// Link-state advertisements follow the same in-band confirmation.
-	linkStateHelloMessage = 13
-	linkStateMessage      = 14
-	linkStateQueue        = 256
-	// IP data: [ipMessage][hop limit][IP packet]. The receiver rebuilds the
-	// packet header from its forwarding table; see Headers.
-	ipMessage = 16
-	// The acceptor confirms resumable TCP sessions offered in the
-	// introduction; see Options.Resume.
-	resumeHelloMessage = 20
-	// The acceptor confirms stream windows taken from the kernel's receive
-	// buffer, offered in the introduction; see Options.Windows.
-	windowHelloMessage = 24
+	linkStateQueue = 256
 	// Leave room for multiple kernel GSO bursts while writers process bounded
 	// batches. The queue is still finite; control messages use a separate queue.
 	queueSize = 512
@@ -54,9 +28,6 @@ const (
 	acceptedProbe = 30 * time.Second
 	// tcpRTOMin is Linux's minimum TCP retransmission timeout.
 	tcpRTOMin = 200 * time.Millisecond
-	// pingSize is a ping: its nonce, then the last pong nonce its sender
-	// received.
-	pingSize = 17
 )
 
 var ErrQueueFull = errors.New("link packet queue is full")
@@ -282,26 +253,26 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	if options.Windows && options.Accepted {
 		// Before the streams' announcement: the dialer knows the windows'
 		// format before it sends a stream frame.
-		l.control <- []byte{windowHelloMessage, 1}
+		l.control <- []byte{wire.MsgWindowHello, 1}
 		l.windows.Store(true)
 	}
 	if options.Resume && options.Accepted {
 		// Before the streams' announcement: the dialer knows resumable
 		// sessions are supported before StreamsReady exposes the Link.
-		l.control <- []byte{resumeHelloMessage, 1}
+		l.control <- []byte{wire.MsgResumeHello, 1}
 		l.resume.Store(true)
 	}
 	if options.QUICStreams && options.QUICStreamHello && l.info.Transport == model.QUIC && options.Substreams != nil && options.QUICStreamHandler != nil {
-		l.control <- []byte{quicStreamHelloMessage, 1}
+		l.control <- []byte{wire.MsgQUICStreamHello, 1}
 		l.quicStreams.Store(true)
 		l.streamsReady.Store(true)
 	} else if options.Streams != nil && options.StreamHello && l.tcpBacked() {
 		// Prior capability hellos precede streamHello, which precedes every stream frame.
-		l.control <- []byte{streamHelloMessage, 1}
+		l.control <- []byte{wire.MsgStreamHello, 1}
 		l.streamsReady.Store(true)
 	}
 	if options.LinkState != nil && options.LinkStateHello {
-		l.control <- []byte{linkStateHelloMessage, 1}
+		l.control <- []byte{wire.MsgLinkStateHello, 1}
 		l.linkStateReady.Store(true)
 	}
 	if _, err := hex.Decode(l.networkWire[:], []byte(info.NetworkID)); err != nil {
@@ -394,7 +365,7 @@ func (l *Link) SendLinkState(payload []byte) bool {
 		return false
 	}
 	select {
-	case l.linkStateOut <- append([]byte{linkStateMessage}, payload...):
+	case l.linkStateOut <- append([]byte{wire.MsgLinkState}, payload...):
 		return true
 	default:
 		l.linkStateLost.Add(1)
@@ -502,11 +473,11 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 		var buffer *packetbuf.Buffer
 		if frame[6] == wire.OverlayIP {
 			buffer = ipFrame(frame, owners, i)
-		} else if owners != nil && owners[i].PrependByte(dataMessage) {
+		} else if owners != nil && owners[i].PrependByte(wire.MsgData) {
 			buffer = owners[i]
 		} else {
 			buffer = packetbuf.Get(len(frame) + 1)
-			buffer.Data[0] = dataMessage
+			buffer.Data[0] = wire.MsgData
 			copy(buffer.Data[1:], frame)
 			if owners != nil {
 				owners[i].Release()
@@ -535,13 +506,13 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 func ipFrame(frame []byte, owners []*packetbuf.Buffer, i int) *packetbuf.Buffer {
 	if owners != nil {
 		buffer := owners[i]
-		buffer.Data[wire.OverlayHeaderSize-2] = ipMessage
+		buffer.Data[wire.OverlayHeaderSize-2] = wire.MsgIP
 		buffer.Data[wire.OverlayHeaderSize-1] = frame[3]
 		buffer.Data = buffer.Data[wire.OverlayHeaderSize-2:]
 		return buffer
 	}
 	buffer := packetbuf.Get(len(frame) - wire.OverlayHeaderSize + 2)
-	buffer.Data[0], buffer.Data[1] = ipMessage, frame[3]
+	buffer.Data[0], buffer.Data[1] = wire.MsgIP, frame[3]
 	copy(buffer.Data[2:], frame[wire.OverlayHeaderSize:])
 	return buffer
 }
@@ -728,12 +699,12 @@ func (l *Link) readLoop() {
 			return
 		}
 		switch raw[0] {
-		case pathMessage, retireMessage, retiredMessage:
+		case wire.MsgPath, wire.MsgRetire, wire.MsgRetired:
 			if !l.handlePathControl(raw) {
 				return
 			}
-		case dataMessage:
-			// IP packets only arrive as ipMessage.
+		case wire.MsgData:
+			// IP packets only arrive as wire.MsgIP.
 			if len(raw) <= wire.OverlayHeaderSize+1 || len(raw) > wire.MaxOverlayFrame+1 || raw[1+6] == wire.OverlayIP {
 				return
 			}
@@ -744,7 +715,7 @@ func (l *Link) readLoop() {
 			if count == len(ready) {
 				flush()
 			}
-		case ipMessage:
+		case wire.MsgIP:
 			if len(raw) <= 2 || len(raw)-2 > wire.MaxIPPacket {
 				return
 			}
@@ -761,8 +732,8 @@ func (l *Link) readLoop() {
 			if count == len(ready) {
 				flush()
 			}
-		case quicStreamHelloMessage:
-			if len(raw) != 2 || l.streamsReady.Load() || !l.options.QUICStreams || l.options.QUICStreamHello || l.info.Transport != model.QUIC || l.options.Substreams == nil || l.options.QUICStreamHandler == nil {
+		case wire.MsgQUICStreamHello:
+			if len(raw) != wire.HelloSize || l.streamsReady.Load() || !l.options.QUICStreams || l.options.QUICStreamHello || l.info.Transport != model.QUIC || l.options.Substreams == nil || l.options.QUICStreamHandler == nil {
 				return
 			}
 			l.sizeProbeUnsupported()
@@ -771,50 +742,50 @@ func (l *Link) readLoop() {
 				l.startQUICSubstreams(true)
 				l.options.QUICStreamHandler.QUICStreamsReady(l)
 			}
-		case hopDeliveredMessage:
-			if !l.quicStreams.Load() || len(raw) != hopDeliveredSize {
+		case wire.MsgHopDelivered:
+			if !l.quicStreams.Load() || len(raw) != wire.HopDeliveredSize {
 				return
 			}
 			flags := raw[1]
 			streamID := binary.BigEndian.Uint64(raw[2:10])
 			consumed := binary.BigEndian.Uint64(raw[10:18])
 			delivered := binary.BigEndian.Uint64(raw[18:26])
-			l.options.QUICStreamHandler.ReceiveHopDelivered(l, streamID, consumed, delivered, flags&hopFlagFin != 0, flags&hopFlagExplicit != 0)
+			l.options.QUICStreamHandler.ReceiveHopDelivered(l, streamID, consumed, delivered, flags&wire.HopFlagFin != 0, flags&wire.HopFlagExplicit != 0)
 			l.sawStream(time.Now())
-		case streamHelloMessage:
-			if len(raw) != 2 || l.options.Streams == nil || l.options.StreamHello || !l.tcpBacked() {
+		case wire.MsgStreamHello:
+			if len(raw) != wire.HelloSize || l.options.Streams == nil || l.options.StreamHello || !l.tcpBacked() {
 				return
 			}
 			l.sizeProbeUnsupported()
 			if !l.quicStreams.Load() && !l.streamsReady.Swap(true) {
 				l.options.Streams.StreamsReady(l)
 			}
-		case resumeHelloMessage:
-			if len(raw) != 2 || !l.options.Resume || l.options.Accepted {
+		case wire.MsgResumeHello:
+			if len(raw) != wire.HelloSize || !l.options.Resume || l.options.Accepted {
 				return
 			}
 			l.sizeProbeUnsupported()
 			l.resume.Store(true)
-		case windowHelloMessage:
-			if len(raw) != 2 || !l.options.Windows || l.options.Accepted {
+		case wire.MsgWindowHello:
+			if len(raw) != wire.HelloSize || !l.options.Windows || l.options.Accepted {
 				return
 			}
 			l.sizeProbeUnsupported()
 			l.windows.Store(true)
-		case linkStateHelloMessage:
-			if len(raw) != 2 || l.options.LinkState == nil || l.options.LinkStateHello {
+		case wire.MsgLinkStateHello:
+			if len(raw) != wire.HelloSize || l.options.LinkState == nil || l.options.LinkStateHello {
 				return
 			}
 			l.sizeProbeUnsupported()
 			if !l.linkStateReady.Swap(true) {
 				l.options.LinkState.LinkStateReady(l)
 			}
-		case linkStateMessage:
+		case wire.MsgLinkState:
 			if !l.linkStateReady.Load() || len(raw) < 2 {
 				return
 			}
 			l.options.LinkState.ReceiveLinkState(l, raw[1:])
-		case streamMessage:
+		case wire.MsgStream:
 			if !l.streamsReady.Load() {
 				return
 			}
@@ -823,23 +794,23 @@ func (l *Link) readLoop() {
 				return
 			}
 			l.sawStream(time.Now())
-		case pingMessage:
-			if len(raw) != pingSize {
+		case wire.MsgPing:
+			if len(raw) != wire.PingSize {
 				return
 			}
 			if !l.receivePing(binary.BigEndian.Uint64(raw[1:9]), binary.BigEndian.Uint64(raw[9:]), time.Now()) {
 				continue
 			}
-			response := append([]byte{}, raw[:9]...)
-			response[0] = pongMessage
+			response := append([]byte{}, raw[:wire.PongSize]...)
+			response[0] = wire.MsgPong
 			select {
 			case l.control <- response:
 			case <-l.ctx.Done():
 				return
 			default:
 			}
-		case prepareMessage, acceptMessage, commitMessage, confirmMessage:
-			if len(raw) != 25 {
+		case wire.MsgPrepare, wire.MsgAccept, wire.MsgCommit, wire.MsgConfirm:
+			if len(raw) != wire.SelectionSize {
 				return
 			}
 			message := Selection{kind: raw[0], sequence: binary.BigEndian.Uint64(raw[17:])}
@@ -851,22 +822,22 @@ func (l *Link) readLoop() {
 			case l.selection <- message:
 			default:
 			}
-		case pongMessage:
-			if len(raw) != 9 {
+		case wire.MsgPong:
+			if len(raw) != wire.PongSize {
 				return
 			}
 			nonce := binary.BigEndian.Uint64(raw[1:])
 			l.sizeProbeUnsupported()
 			l.recordPong(nonce, time.Now())
-		case sizeProbeHelloMessage:
+		case wire.MsgSizeProbeHello:
 			if !l.receiveSizeProbeHello(raw) {
 				return
 			}
-		case sizeProbeMessage:
+		case wire.MsgSizeProbe:
 			if !l.answerSizeProbe(raw) {
 				return
 			}
-		case sizeProbeReplyMessage:
+		case wire.MsgSizeProbeReply:
 			if !l.receiveSizeProbeReply(raw, time.Now()) {
 				return
 			}
@@ -963,7 +934,7 @@ func (l *Link) writeLoop() {
 		if count == 0 {
 			continue
 		}
-		preferStreams = len(messages[0]) == 0 || messages[0][0] != streamMessage
+		preferStreams = len(messages[0]) == 0 || messages[0][0] != wire.MsgStream
 		ctx, cancel := context.WithTimeout(l.ctx, l.options.WriteTimeout)
 		var err error
 		if batching {
@@ -977,9 +948,9 @@ func (l *Link) writeLoop() {
 		}
 		for i, raw := range messages[:count] {
 			switch {
-			case raw[0] == dataMessage, raw[0] == streamMessage:
+			case raw[0] == wire.MsgData, raw[0] == wire.MsgStream:
 				l.tx.Add(uint64(len(raw) - 1))
-			case raw[0] == ipMessage:
+			case raw[0] == wire.MsgIP:
 				l.tx.Add(uint64(len(raw) - 2 + wire.OverlayHeaderSize))
 			}
 			messages[i] = nil
@@ -1285,8 +1256,8 @@ func (l *Link) heartbeat(now time.Time) bool {
 		return true
 	}
 	l.nextPing++
-	raw := make([]byte, pingSize)
-	raw[0] = pingMessage
+	raw := make([]byte, wire.PingSize)
+	raw[0] = wire.MsgPing
 	binary.BigEndian.PutUint64(raw[1:], l.nextPing)
 	binary.BigEndian.PutUint64(raw[9:], l.lastPongNonce)
 	select {

@@ -25,35 +25,6 @@ import (
 // acknowledges contiguous bytes, and unacknowledged frames are sent again when
 // the Edge moves streams to another Link (failure, renewal or rekey).
 const (
-	muxData      = 1
-	muxAck       = 2
-	muxReset     = 3
-	muxWindowAck = 4
-
-	muxFin = 1
-	// With muxFin on a TCP session hop: the session's direction ended. Session
-	// hops are torn down by resets, so their FINs always carry it.
-	muxEnd = 2
-	// On every data frame of a stream whose windows follow the kernel's
-	// receive buffer: its receiver starts it so, and both ends acknowledge
-	// with muxWindowAck.
-	muxWindowed = 4
-
-	// link kind + frame type + stream ID
-	muxHeader     = 1 + 1 + 8
-	muxDataHeader = muxHeader + 8 + 1
-	muxAckSize    = muxHeader + 8 + 8
-	muxMaxData    = wire.MaxPlaintext - muxDataHeader
-	// A TCP session relay's acknowledgements add the far end's delivered
-	// offset; a session reset adds whether it resets the connection.
-	muxSessionAckSize = muxAckSize + 8
-	// A windowed stream's acknowledgement also states what the receiver
-	// consumed, since its window varies: [received][limit][consumed], and a
-	// session relay's adds [delivered].
-	muxWindowAckSize        = muxAckSize + 8
-	muxWindowSessionAckSize = muxWindowAckSize + 8
-	muxAbortSize            = muxHeader + 1
-
 	// The receive window of a stream without windowed acknowledgements, or on
 	// a Link whose kernel receive buffer is unknown: one stream at 3 Gbit/s
 	// over 80 ms.
@@ -76,9 +47,6 @@ const (
 	muxTombstoneLifetime = 10 * time.Minute
 	muxMaxTombstones     = 1 << 16
 )
-
-// streamMessageKind mirrors the Link message kind that prefixes every frame.
-const streamMessageKind = 12
 
 var errStreamReset = &streamError{syscall.ECONNRESET}
 
@@ -144,7 +112,7 @@ const muxQueue = 2 << 20
 func newMux(g *group, even bool, handler func(*muxStream)) *mux {
 	defWin := uint64(muxWindow)
 	if g != nil && g.mesh != nil && g.mesh.streamWindow > 0 {
-		defWin = max(muxMaxData, g.mesh.streamWindow)
+		defWin = max(wire.MuxMaxData, g.mesh.streamWindow)
 	}
 	m := &mux{g: g, even: even, handler: handler, ready: map[*link.Link]bool{}, streams: map[uint64]*muxStream{}, queuedStreams: map[*muxStream]bool{}, ended: map[uint64]time.Time{}, drained: make(chan struct{}), defaultWindow: defWin, share: defWin}
 	// The peer's mux can outlive this Agent, retaining live stream IDs and
@@ -526,7 +494,7 @@ func (m *mux) shareLocked() {
 			avail -= totalStalled
 		}
 	}
-	share := max(muxMaxData, avail/uint64(divisor))
+	share := max(wire.MuxMaxData, avail/uint64(divisor))
 	if defWin < uint64(muxWindow) {
 		share = max(uint64(muxInitialWindow), avail/uint64(divisor))
 	}
@@ -621,7 +589,7 @@ func (m *mux) resetKindLocked(id uint64, abort bool) {
 }
 
 func frameHeader(raw []byte, kind byte, id uint64) {
-	raw[0] = streamMessageKind
+	raw[0] = wire.MsgStream
 	raw[1] = kind
 	binary.BigEndian.PutUint64(raw[2:10], id)
 }
@@ -638,8 +606,8 @@ func (m *mux) PullStream(l *link.Link, dst [][]byte, owners []*packetbuf.Buffer)
 	n := 0
 	for n < len(dst) && len(m.resets) > 0 {
 		reset := m.resets[0]
-		raw := make([]byte, muxHeader, muxAbortSize)
-		frameHeader(raw, muxReset, reset.id)
+		raw := make([]byte, wire.MuxHeader, wire.MuxResetSize)
+		frameHeader(raw, wire.MuxReset, reset.id)
 		if reset.abort {
 			raw = append(raw, 1)
 		}
@@ -678,7 +646,7 @@ func (m *mux) PullStream(l *link.Link, dst [][]byte, owners []*packetbuf.Buffer)
 // ReceiveStream keeps received data in the Link's buffer as one of its owners,
 // or copies it when raw is not pooled: the Link reuses raw after returning.
 func (m *mux) ReceiveStream(l *link.Link, raw []byte, owner *packetbuf.Buffer) bool {
-	if len(raw) < muxHeader-1 {
+	if len(raw) < wire.MuxHeader-1 {
 		return false
 	}
 	kind, id := raw[0], binary.BigEndian.Uint64(raw[1:9])
@@ -686,38 +654,38 @@ func (m *mux) ReceiveStream(l *link.Link, raw []byte, owner *packetbuf.Buffer) b
 		return false
 	}
 	switch kind {
-	case muxData:
-		if len(raw) < muxDataHeader-1 {
+	case wire.MuxData:
+		if len(raw) < wire.MuxDataHeader-1 {
 			return false
 		}
 		return m.receiveData(id, binary.BigEndian.Uint64(raw[9:17]), raw[17], raw[18:], owner)
-	case muxAck:
+	case wire.MuxAck:
 		switch len(raw) {
-		case muxAckSize - 1:
+		case wire.MuxAckSize - 1:
 			m.receiveAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), 0, false)
-		case muxSessionAckSize - 1:
+		case wire.MuxSessionAckSize - 1:
 			m.receiveAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), binary.BigEndian.Uint64(raw[25:33]), true)
 		default:
 			return false
 		}
 		return true
-	case muxWindowAck:
+	case wire.MuxWindowAck:
 		switch len(raw) {
-		case muxWindowAckSize - 1:
+		case wire.MuxWindowAckSize - 1:
 			m.receiveWindowAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), binary.BigEndian.Uint64(raw[25:33]), 0, false)
-		case muxWindowSessionAckSize - 1:
+		case wire.MuxWindowSessionAckSize - 1:
 			m.receiveWindowAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), binary.BigEndian.Uint64(raw[25:33]), binary.BigEndian.Uint64(raw[33:41]), true)
 		default:
 			return false
 		}
 		return true
-	case muxReset:
-		if len(raw) != muxHeader-1 && (len(raw) != muxAbortSize-1 || raw[9] != 1) {
+	case wire.MuxReset:
+		if len(raw) != wire.MuxHeader-1 && (len(raw) != wire.MuxResetSize-1 || raw[9] != 1) {
 			return false
 		}
 		m.mu.Lock()
 		if s := m.streams[id]; s != nil {
-			s.peerAborted = len(raw) == muxAbortSize-1
+			s.peerAborted = len(raw) == wire.MuxResetSize-1
 			s.failLocked(errStreamReset)
 		}
 		m.mu.Unlock()
@@ -730,7 +698,7 @@ func (m *mux) ReceiveStream(l *link.Link, raw []byte, owner *packetbuf.Buffer) b
 // receiveData keeps received bytes in the Link's buffer when owner is not nil,
 // as an owner until they are read, and copies them otherwise.
 func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *packetbuf.Buffer) bool {
-	if flags&^(muxFin|muxEnd|muxWindowed) != 0 || flags&muxEnd != 0 && flags&muxFin == 0 || flags&muxFin != 0 && len(data) != 0 {
+	if flags&^(wire.MuxFin|wire.MuxEnd|wire.MuxWindowed) != 0 || flags&wire.MuxEnd != 0 && flags&wire.MuxFin == 0 || flags&wire.MuxFin != 0 && len(data) != 0 {
 		return false
 	}
 	m.mu.Lock()
@@ -753,7 +721,7 @@ func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *pac
 			}
 			return true
 		}
-		s = m.newStreamLocked(id, flags&muxWindowed != 0)
+		s = m.newStreamLocked(id, flags&wire.MuxWindowed != 0)
 		accepted = true
 	}
 	if s.err != nil {
@@ -783,8 +751,8 @@ func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *pac
 		s.rx.Add(uint64(len(chunk)))
 		signal(s.readWake)
 	}
-	if flags&muxFin != 0 && offset == s.received && !s.finRecv {
-		s.finRecv, s.finAt, s.peerEnd = true, offset, flags&muxEnd != 0
+	if flags&wire.MuxFin != 0 && offset == s.received && !s.finRecv {
+		s.finRecv, s.finAt, s.peerEnd = true, offset, flags&wire.MuxEnd != 0
 		s.ackDue = true
 		m.enqueueLocked(s)
 		signal(s.readWake)
@@ -953,15 +921,15 @@ func (s *muxStream) windowLocked() uint64 {
 // dataFlags marks a windowed stream's data frames.
 func (s *muxStream) dataFlags() byte {
 	if s.windowed {
-		return muxWindowed
+		return wire.MuxWindowed
 	}
 	return 0
 }
 
 func (s *muxStream) ackFrameLocked() []byte {
-	kind, size := byte(muxAck), muxAckSize
+	kind, size := byte(wire.MuxAck), wire.MuxAckSize
 	if s.windowed {
-		kind, size = muxWindowAck, muxWindowAckSize
+		kind, size = wire.MuxWindowAck, wire.MuxWindowAckSize
 	}
 	relay := s.session && !s.local
 	if relay {
@@ -1006,7 +974,7 @@ type frameBuilder struct {
 }
 
 func newFrameBuilder(id, offset uint64, limit int) *frameBuilder {
-	return &frameBuilder{id: id, offset: offset, limit: limit, frames: make([]muxFrame, 0, (limit+muxMaxData-1)/muxMaxData)}
+	return &frameBuilder{id: id, offset: offset, limit: limit, frames: make([]muxFrame, 0, (limit+wire.MuxMaxData-1)/wire.MuxMaxData)}
 }
 
 // newBuilder returns a builder for s's data frames.
@@ -1020,15 +988,15 @@ func (s *muxStream) newBuilder(offset uint64, limit int) *frameBuilder {
 // when the last one is full, or nil when the credit is used up.
 func (b *frameBuilder) space() *muxFrame {
 	last := len(b.frames) - 1
-	if last < 0 || len(b.frames[last].raw)-muxDataHeader == muxMaxData {
+	if last < 0 || len(b.frames[last].raw)-wire.MuxDataHeader == wire.MuxMaxData {
 		if b.bytes >= b.limit {
 			return nil
 		}
-		buf := packetbuf.Get(muxDataHeader + muxMaxData)
+		buf := packetbuf.Get(wire.MuxDataHeader + wire.MuxMaxData)
 		// Pooled storage is not cleared: every header byte is written.
-		raw := buf.Data[:muxDataHeader]
-		frameHeader(raw, muxData, b.id)
-		raw[0] = streamMessageKind
+		raw := buf.Data[:wire.MuxDataHeader]
+		frameHeader(raw, wire.MuxData, b.id)
+		raw[0] = wire.MsgStream
 		binary.BigEndian.PutUint64(raw[10:18], b.offset+uint64(b.bytes))
 		raw[18] = b.flags
 		b.frames = append(b.frames, muxFrame{raw: raw, buf: buf})
@@ -1044,7 +1012,7 @@ func (b *frameBuilder) Write(data []byte) (int, error) {
 		if frame == nil {
 			break
 		}
-		n := min(len(data), b.limit-b.bytes, muxMaxData-(len(frame.raw)-muxDataHeader))
+		n := min(len(data), b.limit-b.bytes, wire.MuxMaxData-(len(frame.raw)-wire.MuxDataHeader))
 		frame.raw = append(frame.raw, data[:n]...)
 		b.bytes += n
 		written += n
@@ -1064,7 +1032,7 @@ func (b *frameBuilder) finish() []muxFrame {
 	offset := b.offset
 	for i := range b.frames {
 		raw := b.frames[i].raw
-		offset += uint64(len(raw) - muxDataHeader)
+		offset += uint64(len(raw) - wire.MuxDataHeader)
 		b.frames[i].end, b.frames[i].raw = offset, raw[:len(raw):len(raw)]
 	}
 	return b.frames
@@ -1185,7 +1153,7 @@ func (s *muxStream) reserve() (uint64, int, error) {
 				return 0, 0, os.ErrDeadlineExceeded
 			default:
 			}
-			return start, int(min(available, muxBurst*muxMaxData)), nil
+			return start, int(min(available, muxBurst*wire.MuxMaxData)), nil
 		}
 		wExp, wChg := s.writeDeadlineChans()
 		select {
@@ -1223,7 +1191,7 @@ func (s *muxStream) publish(b *frameBuilder) error {
 		// far end delivered them. Under the lock, a reset of this hop either
 		// follows the bytes into the keep or fails this publish.
 		for _, frame := range frames {
-			s.keep.Add(frame.raw[muxDataHeader:], frame.buf, frame.at+muxDataHeader)
+			s.keep.Add(frame.raw[wire.MuxDataHeader:], frame.buf, frame.at+wire.MuxDataHeader)
 		}
 	}
 	m.enqueueLocked(s)
@@ -1240,7 +1208,7 @@ func (s *muxStream) publish(b *frameBuilder) error {
 func (b *frameBuilder) payload() []byte {
 	out := make([]byte, 0, b.bytes)
 	for _, frame := range b.frames {
-		out = append(out, frame.raw[muxDataHeader:]...)
+		out = append(out, frame.raw[wire.MuxDataHeader:]...)
 	}
 	return out
 }
@@ -1254,7 +1222,7 @@ const keptExclusive = time.Second
 // stream once only the keep and the caller own the buffer. It reports false
 // when it cannot, and the caller copies the bytes.
 func (s *muxStream) WriteKept(kept streamproxy.Kept) (bool, error) {
-	if kept.Owner == nil || kept.At < muxDataHeader || len(kept.Data) == 0 || len(kept.Data) > muxMaxData || kept.At+len(kept.Data) > len(kept.Owner.Data) {
+	if kept.Owner == nil || kept.At < wire.MuxDataHeader || len(kept.Data) == 0 || len(kept.Data) > wire.MuxMaxData || kept.At+len(kept.Data) > len(kept.Owner.Data) {
 		return false, nil
 	}
 	for deadline := time.Now().Add(keptExclusive); kept.Owner.Owners() > 2; time.Sleep(100 * time.Microsecond) {
@@ -1268,9 +1236,9 @@ func (s *muxStream) WriteKept(kept streamproxy.Kept) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	at := kept.At - muxDataHeader
+	at := kept.At - wire.MuxDataHeader
 	raw := kept.Owner.Data[at : kept.At+len(kept.Data) : kept.At+len(kept.Data)]
-	frameHeader(raw, muxData, s.id)
+	frameHeader(raw, wire.MuxData, s.id)
 	binary.BigEndian.PutUint64(raw[10:18], start)
 	raw[18] = s.dataFlags()
 	kept.Owner.Retain()
@@ -1389,12 +1357,12 @@ func (s *muxStream) CloseWrite() error {
 		return err
 	}
 	s.writeClosed, s.finOffset = true, s.sendNext
-	raw := make([]byte, muxDataHeader)
-	frameHeader(raw, muxData, s.id)
+	raw := make([]byte, wire.MuxDataHeader)
+	frameHeader(raw, wire.MuxData, s.id)
 	binary.BigEndian.PutUint64(raw[10:18], s.sendNext)
-	raw[18] = muxFin | s.dataFlags()
+	raw[18] = wire.MuxFin | s.dataFlags()
 	if s.session {
-		raw[18] |= muxEnd
+		raw[18] |= wire.MuxEnd
 	}
 	if len(s.frames) == 0 {
 		s.progress = time.Now()
@@ -1596,11 +1564,11 @@ func (s *muxStream) RelayTo(hop streamproxy.Hop) (int64, error) {
 
 // forward queues data, whose owner passes to it, as the stream's next bytes:
 // in its own buffer under a header written in front of it when the buffer
-// holds the muxDataHeader bytes before data, and copied otherwise. Callers
+// holds the wire.MuxDataHeader bytes before data, and copied otherwise. Callers
 // hold writeMu.
 func (s *muxStream) forward(data []byte, owner *packetbuf.Buffer) error {
 	at, inPlace := bufferOffset(data, owner)
-	if !inPlace || at < muxDataHeader || len(data) > muxMaxData {
+	if !inPlace || at < wire.MuxDataHeader || len(data) > wire.MuxMaxData {
 		defer owner.Release()
 		if m := s.m; m.g != nil && m.g.mesh != nil {
 			m.g.mesh.relayCopied.Add(uint64(len(data)))
@@ -1626,11 +1594,11 @@ func (s *muxStream) forward(data []byte, owner *packetbuf.Buffer) error {
 		return err
 	}
 	end := at + len(data)
-	raw := owner.Data[at-muxDataHeader : end : end]
-	frameHeader(raw, muxData, s.id)
+	raw := owner.Data[at-wire.MuxDataHeader : end : end]
+	frameHeader(raw, wire.MuxData, s.id)
 	binary.BigEndian.PutUint64(raw[10:18], start)
 	raw[18] = s.dataFlags()
-	frames := [1]muxFrame{{raw: raw, buf: owner, at: at - muxDataHeader}}
+	frames := [1]muxFrame{{raw: raw, buf: owner, at: at - wire.MuxDataHeader}}
 	b := frameBuilder{id: s.id, offset: start, limit: len(data), bytes: len(data), frames: frames[:]}
 	if err := s.publish(&b); err != nil {
 		owner.Release()

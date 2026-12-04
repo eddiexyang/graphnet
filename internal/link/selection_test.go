@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Reporting status leaves coordinated selection untouched: no new sequence,
@@ -44,7 +45,7 @@ func TestPrepareWhenLinkBecomesHealthy(t *testing.T) {
 	prepared := func(l *Link) bool {
 		select {
 		case raw := <-l.control:
-			return raw[0] == prepareMessage
+			return raw[0] == wire.MsgPrepare
 		default:
 			return false
 		}
@@ -146,11 +147,11 @@ func TestSelectedLinkStaysUsableThroughFailureAndReplacement(t *testing.T) {
 	if e.Active() != current || !current.keepOnFailure() {
 		t.Fatal("old link was released before accepting its replacement")
 	}
-	e.HandleSelection(replacement, Selection{kind: acceptMessage, term: s.term, sequence: s.sequence})
+	e.HandleSelection(replacement, Selection{kind: wire.MsgAccept, term: s.term, sequence: s.sequence})
 	if e.Active() != replacement || !current.keepOnFailure() {
 		t.Fatal("old link was released before confirming the replacement")
 	}
-	e.HandleSelection(replacement, Selection{kind: confirmMessage, term: s.term, sequence: s.sequence})
+	e.HandleSelection(replacement, Selection{kind: wire.MsgConfirm, term: s.term, sequence: s.sequence})
 	if e.Active() != replacement || current.keepOnFailure() {
 		t.Fatal("old link could not be released after the replacement was confirmed")
 	}

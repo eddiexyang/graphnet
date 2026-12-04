@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Exercise real probe/liveness state transitions with a clock supplied by the
@@ -190,9 +191,9 @@ func TestLinkClosesAtHealthDeadline(t *testing.T) {
 			mute.Lock()
 			silent := muted
 			mute.Unlock()
-			if raw[0] == pingMessage && !silent {
+			if raw[0] == wire.MsgPing && !silent {
 				reply := append([]byte{}, raw[:9]...)
-				reply[0] = pongMessage
+				reply[0] = wire.MsgPong
 				b.Send(context.Background(), reply)
 			}
 		}
@@ -241,14 +242,14 @@ func TestOnlySelectedLinkForwardsWhenHeartbeatsTimeOut(t *testing.T) {
 				return
 			}
 			switch raw[0] {
-			case pingMessage:
+			case wire.MsgPing:
 				if !mute.Load() {
-					reply := append([]byte{pongMessage}, raw[1:9]...)
+					reply := append([]byte{wire.MsgPong}, raw[1:9]...)
 					if b.Send(ctx, reply) != nil {
 						return
 					}
 				}
-			case ipMessage:
+			case wire.MsgIP:
 				received <- raw
 			}
 		}
@@ -281,7 +282,7 @@ func TestOnlySelectedLinkForwardsWhenHeartbeatsTimeOut(t *testing.T) {
 	}
 	select {
 	case got := <-received:
-		if want := append([]byte{ipMessage, frame[3]}, payload...); !bytes.Equal(got, want) {
+		if want := append([]byte{wire.MsgIP, frame[3]}, payload...); !bytes.Equal(got, want) {
 			t.Fatalf("received message %x, want %x", got, want)
 		}
 	case <-ctx.Done():

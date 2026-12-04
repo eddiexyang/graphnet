@@ -5,6 +5,7 @@ import (
 	"net/netip"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Path identifies endpoint IPs as observed by the other end. Ports are excluded;
@@ -43,9 +44,9 @@ func (l *Link) SendRetirement(id string, ack bool) {
 	if err != nil || len(raw) != 32 {
 		return
 	}
-	kind := byte(retireMessage)
+	kind := byte(wire.MsgRetire)
 	if ack {
-		kind = retiredMessage
+		kind = wire.MsgRetired
 	}
 	l.enqueueControl(append([]byte{kind}, raw...))
 }
@@ -66,15 +67,15 @@ func (l *Link) sendPathLocked() {
 	if l.observedLocal != "" {
 		ack = 1
 	}
-	l.enqueueControl(append([]byte{pathMessage, ack}, remote.String()...))
+	l.enqueueControl(append([]byte{wire.MsgPath, ack}, remote.String()...))
 }
 
 func (l *Link) handlePathControl(raw []byte) bool {
 	if len(raw) == 0 {
 		return false
 	}
-	if raw[0] == pathMessage {
-		if len(raw) < 3 || len(raw) > 130 || raw[1] > 1 {
+	if raw[0] == wire.MsgPath {
+		if len(raw) < 3 || len(raw) > wire.MaxPathSize || raw[1] > 1 {
 			return false
 		}
 		observed, ok := endpointAddress(string(raw[2:]))
@@ -94,14 +95,14 @@ func (l *Link) handlePathControl(raw []byte) bool {
 		}
 		return true
 	}
-	if (raw[0] != retireMessage && raw[0] != retiredMessage) || len(raw) != 33 {
+	if (raw[0] != wire.MsgRetire && raw[0] != wire.MsgRetired) || len(raw) != wire.RetireSize {
 		return false
 	}
 	if _, ready := l.Path(); !ready {
 		return true
 	}
 	select {
-	case l.retirements <- Retirement{ID: hex.EncodeToString(raw[1:]), Ack: raw[0] == retiredMessage}:
+	case l.retirements <- Retirement{ID: hex.EncodeToString(raw[1:]), Ack: raw[0] == wire.MsgRetired}:
 	default:
 	}
 	return true

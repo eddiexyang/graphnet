@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"log/slog"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Size probes keep a stream Link from carrying traffic until full-size
@@ -15,9 +17,6 @@ import (
 // acceptor announces it with a hello sent before any other message, so a
 // dialer that hears anything else first knows the acceptor predates probes.
 const (
-	sizeProbeHelloMessage = 17
-	sizeProbeMessage      = 18
-	sizeProbeReplyMessage = 19
 	// sizeProbeBytes spans more than one full TCP segment on common paths.
 	sizeProbeBytes = 2048
 	// sizeProbeInterval re-verifies a Link that is already in use.
@@ -39,7 +38,7 @@ func (l *Link) initSizeProbe() {
 	}
 	l.unverified = true
 	if l.options.SizeProbeHello {
-		l.control <- []byte{sizeProbeHelloMessage, 1}
+		l.control <- []byte{wire.MsgSizeProbeHello, 1}
 		l.sizeMode = sizeProbeOn
 		return
 	}
@@ -59,7 +58,7 @@ func (l *Link) sizeProbeUnsupported() {
 func (l *Link) receiveSizeProbeHello(raw []byte) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(raw) != 2 || l.sizeMode != sizeProbeAwaiting {
+	if len(raw) != wire.HelloSize || l.sizeMode != sizeProbeAwaiting {
 		return false
 	}
 	l.sizeMode = sizeProbeOn
@@ -78,7 +77,7 @@ func (l *Link) answerSizeProbe(raw []byte) bool {
 		return false
 	}
 	reply := append([]byte{}, raw...)
-	reply[0] = sizeProbeReplyMessage
+	reply[0] = wire.MsgSizeProbeReply
 	select {
 	case l.control <- reply:
 		return true
@@ -140,7 +139,7 @@ func (l *Link) sizeProbeLocked(now time.Time) bool {
 		return true
 	}
 	raw := make([]byte, sizeProbeBytes)
-	raw[0] = sizeProbeMessage
+	raw[0] = wire.MsgSizeProbe
 	binary.BigEndian.PutUint64(raw[1:9], l.sizeNonce+1)
 	select {
 	case l.control <- raw:

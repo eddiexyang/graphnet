@@ -14,10 +14,11 @@ import (
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 const (
-	qhopMaxChunk     = muxMaxData
+	qhopMaxChunk     = wire.MuxMaxData
 	qhopMaxBatch     = 64 << 10
 	qhopAckThreshold = 64 << 10
 	qhopFinEnd       = 1 << 0
@@ -185,7 +186,7 @@ func (g *group) openQUICStream(ctx context.Context, l *link.Link) (*qhopStream, 
 func (g *group) AcceptQUICStream(l *link.Link, sub link.Substream, firstKind byte, firstBody []byte, firstOwner *packetbuf.Buffer) {
 	s := newQHopStream(g, l, sub)
 	switch firstKind {
-	case link.QHopRecordData:
+	case wire.RecordHopData:
 		if len(firstBody) > 0 {
 			s.curBuf = firstOwner
 			s.curData = firstBody
@@ -195,7 +196,7 @@ func (g *group) AcceptQUICStream(l *link.Link, sub link.Substream, firstKind byt
 		} else {
 			firstOwner.Release()
 		}
-	case link.QHopRecordFin:
+	case wire.RecordHopFin:
 		peerEnd := len(firstBody) > 0 && firstBody[0]&qhopFinEnd != 0
 		firstOwner.Release()
 		s.finRecv = true
@@ -435,7 +436,7 @@ func (s *qhopStream) fillLocked() (int, error) {
 		}
 		s.l.SawStream(time.Now())
 		switch kind {
-		case link.QHopRecordData:
+		case wire.RecordHopData:
 			if len(body) == 0 {
 				owner.Release()
 				continue
@@ -454,7 +455,7 @@ func (s *qhopStream) fillLocked() (int, error) {
 			n := len(body)
 			s.mu.Unlock()
 			return n, nil
-		case link.QHopRecordFin:
+		case wire.RecordHopFin:
 			peerEnd := len(body) > 0 && body[0]&qhopFinEnd != 0
 			owner.Release()
 			s.mu.Lock()
@@ -626,8 +627,8 @@ func (s *qhopStream) writeChunks(data []byte) (bool, error) {
 		var bufsBuf [8]*packetbuf.Buffer
 		bufs := bufsBuf[:0]
 		for _, chunk := range chunks {
-			buf := packetbuf.Get(muxDataHeader + len(chunk))
-			copy(buf.Data[muxDataHeader:muxDataHeader+len(chunk)], chunk)
+			buf := packetbuf.Get(wire.MuxDataHeader + len(chunk))
+			copy(buf.Data[wire.MuxDataHeader:wire.MuxDataHeader+len(chunk)], chunk)
 			bufs = append(bufs, buf)
 		}
 		s.mu.Lock()
@@ -641,7 +642,7 @@ func (s *qhopStream) writeChunks(data []byte) (bool, error) {
 		}
 		for i, chunk := range chunks {
 			buf := bufs[i]
-			keep.Add(buf.Data[muxDataHeader:muxDataHeader+len(chunk)], buf, muxDataHeader)
+			keep.Add(buf.Data[wire.MuxDataHeader:wire.MuxDataHeader+len(chunk)], buf, wire.MuxDataHeader)
 		}
 		s.sendNext += uint64(len(data))
 		s.mu.Unlock()
@@ -663,14 +664,14 @@ func (s *qhopStream) writeChunks(data []byte) (bool, error) {
 	var sentAny bool
 	var err error
 	if len(chunks) == 1 {
-		sentAny, err = s.sub.SendRecord(link.QHopRecordData, chunks[0])
+		sentAny, err = s.sub.SendRecord(wire.RecordHopData, chunks[0])
 	} else if bs, ok := s.sub.(interface {
 		SendRecordChunks(kind byte, bodies [][]byte) (bool, error)
 	}); ok {
-		sentAny, err = bs.SendRecordChunks(link.QHopRecordData, chunks)
+		sentAny, err = bs.SendRecordChunks(wire.RecordHopData, chunks)
 	} else {
 		for _, chunk := range chunks {
-			sent, werr := s.sub.SendRecord(link.QHopRecordData, chunk)
+			sent, werr := s.sub.SendRecord(wire.RecordHopData, chunk)
 			if sent {
 				sentAny = true
 			}
@@ -811,7 +812,7 @@ func (s *qhopStream) CloseWrite() error {
 
 	var finBody [1]byte
 	finBody[0] = flags
-	if _, err := s.sub.SendRecord(link.QHopRecordFin, finBody[:]); err != nil {
+	if _, err := s.sub.SendRecord(wire.RecordHopFin, finBody[:]); err != nil {
 		code, hasCode := s.l.SubstreamErrorCode(err)
 		s.mu.Lock()
 		if hasCode && code == qerrSessionAbort {

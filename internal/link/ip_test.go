@@ -71,9 +71,9 @@ func (c *pipeChannel) dataSent() (full, ip [][]byte) {
 	defer c.mu.Unlock()
 	for _, b := range c.sent {
 		switch b[0] {
-		case dataMessage:
+		case wire.MsgData:
 			full = append(full, b)
-		case ipMessage:
+		case wire.MsgIP:
 			ip = append(ip, b)
 		}
 	}
@@ -164,7 +164,7 @@ func TestIPFraming(t *testing.T) {
 		}
 		for name, end := range map[string]*pipeChannel{"dialer": dialerEnd, "acceptor": acceptorEnd} {
 			full, ip := end.dataSent()
-			if len(full) != 0 || len(ip) != 1 || !bytes.Equal(ip[0], append([]byte{ipMessage, 9}, payload...)) {
+			if len(full) != 0 || len(ip) != 1 || !bytes.Equal(ip[0], append([]byte{wire.MsgIP, 9}, payload...)) {
 				t.Fatalf("%s sent full=%x ip=%x", name, full, ip)
 			}
 		}
@@ -182,8 +182,8 @@ func TestIPFraming(t *testing.T) {
 	t.Run("unroutable", func(t *testing.T) {
 		local, remote := pipePair()
 		l := newTestLink(t, local, Options{})
-		remote.Send(context.Background(), append([]byte{ipMessage, 9, 0xff}, payload...))
-		remote.Send(context.Background(), append([]byte{ipMessage, 9}, payload...))
+		remote.Send(context.Background(), append([]byte{wire.MsgIP, 9, 0xff}, payload...))
+		remote.Send(context.Background(), append([]byte{wire.MsgIP, 9}, payload...))
 		if got := receiveFrame(t, l); !bytes.Equal(got, wantRebuilt(frame)) {
 			t.Fatalf("received %x", got)
 		}
@@ -197,7 +197,7 @@ func TestIPFraming(t *testing.T) {
 	t.Run("full header IP", func(t *testing.T) {
 		local, remote := pipePair()
 		l := newTestLink(t, local, Options{})
-		remote.Send(context.Background(), append([]byte{dataMessage}, frame...))
+		remote.Send(context.Background(), append([]byte{wire.MsgData}, frame...))
 		select {
 		case <-l.Done():
 		case <-time.After(5 * time.Second):
@@ -219,7 +219,7 @@ func TestIPOwnedFramesInPlace(t *testing.T) {
 	if err := l.SendOwnedBatch(context.Background(), []*packetbuf.Buffer{headroom, plain}); err != nil {
 		t.Fatal(err)
 	}
-	want := append([]byte{ipMessage, 9}, payload...)
+	want := append([]byte{wire.MsgIP, 9}, payload...)
 	for i := range 2 {
 		queued := l.takeData()
 		if !bytes.Equal(queued.raw, want) || &queued.raw[2] != storage[i] {
