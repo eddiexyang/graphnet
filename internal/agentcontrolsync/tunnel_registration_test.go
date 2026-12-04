@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/control"
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/pki"
 	"github.com/eddiexyang/graphnet/internal/store"
@@ -58,7 +58,7 @@ func TestAgentRegistersByKeyThroughAControllerTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tunnel := controltransport.NewServer(listener, server, tlsConfig)
+	tunnel := controlcarrier.NewServer(listener, server, tlsConfig)
 	go tunnel.Serve()
 	defer tunnel.Close()
 

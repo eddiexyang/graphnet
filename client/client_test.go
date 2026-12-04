@@ -20,7 +20,7 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/agent"
 	"github.com/eddiexyang/graphnet/internal/control"
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/pki"
 	"github.com/eddiexyang/graphnet/internal/routing"
@@ -117,7 +117,7 @@ func startClientNetwork(t *testing.T, ctx context.Context, clientKey ed25519.Pri
 		t.Fatal(err)
 	}
 	cn.accepted = new(atomic.Int64)
-	tunnel := controltransport.NewServer(countingListener{rawListener, cn.accepted}, server, tlsConfig)
+	tunnel := controlcarrier.NewServer(countingListener{rawListener, cn.accepted}, server, tlsConfig)
 	go tunnel.Serve()
 	var stopped sync.Once
 	cn.stopController = func() {

@@ -1,4 +1,4 @@
-package controltransport_test
+package controlcarrier_test
 
 import (
 	"net"
@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 )
 
 func TestPlainHTTPReachesNoApplicationHandler(t *testing.T) {
@@ -25,12 +25,12 @@ func TestPlainHTTPReachesNoApplicationHandler(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusTeapot)
 	})
-	server := controltransport.NewServer(listener, handler, certificateServer.TLS)
+	server := controlcarrier.NewServer(listener, handler, certificateServer.TLS)
 	done := make(chan error, 1)
 	go func() { done <- server.Serve() }()
 	t.Cleanup(func() {
 		server.Close()
-		if err := <-done; !controltransport.Closed(err) {
+		if err := <-done; !controlcarrier.Closed(err) {
 			t.Error(err)
 		}
 		server.Wait()

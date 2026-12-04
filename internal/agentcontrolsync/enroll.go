@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
@@ -45,7 +45,7 @@ func Enroll(ctx context.Context, cache *Cache, invite model.AgentInvitation, nam
 			return nil, err
 		}
 		tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: target.tlsName, MinVersion: tls.VersionTLS13},
-			DialContext: controltransport.DialContext(target.transport, roots, target.tlsName), TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 5 * time.Second}
+			DialContext: controlcarrier.DialContext(target.transport, roots, target.tlsName), TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 5 * time.Second}
 		c := &Client{cache: cache, server: target.origin, enrollmentDirectory: &invite.Directory,
 			options: Options{Name: name, EnrollmentToken: invite.Token, ServerTransport: target.transport, Roots: roots, Logger: slog.Default()},
 			http:    &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, transport: tr}

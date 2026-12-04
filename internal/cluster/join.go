@@ -16,7 +16,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/pki"
 	"github.com/eddiexyang/graphnet/internal/store"
@@ -226,7 +226,7 @@ func (r *Runtime) PrepareJoin(ctx context.Context, encoded string) error {
 		}
 		for _, ep := range peer.Endpoints {
 			attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
-			tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: peer.TLSName(), MinVersion: tls.VersionTLS13}, DialContext: controltransport.DialContext(ep.Transport, roots, peer.TLSName()), TLSHandshakeTimeout: 3 * time.Second}
+			tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: peer.TLSName(), MinVersion: tls.VersionTLS13}, DialContext: controlcarrier.DialContext(ep.Transport, roots, peer.TLSName()), TLSHandshakeTimeout: 3 * time.Second}
 			client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 			req, _ := http.NewRequestWithContext(attempt, "POST", ep.Origin()+"/api/v1/cluster/enroll", bytes.NewReader(raw))
 			req.Header.Set("Content-Type", "application/json")

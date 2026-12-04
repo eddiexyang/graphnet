@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	bolt "go.etcd.io/bbolt"
 )
@@ -448,7 +448,7 @@ func validateDiskRegistration(reg Registration, expectedID model.ID, pub ed25519
 	if _, err := serverURL(reg.Server); err != nil {
 		return err
 	}
-	if err := controltransport.Validate(reg.Transport); err != nil {
+	if err := controlcarrier.Validate(reg.Transport); err != nil {
 		return err
 	}
 	if len(reg.CA) > 0 && !x509.NewCertPool().AppendCertsFromPEM(reg.CA) {

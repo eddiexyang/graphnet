@@ -24,7 +24,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/discovery"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/sockets"
@@ -137,7 +137,7 @@ func NewClient(cache *Cache, runtime Runtime, options Options) (*Client, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := controltransport.Validate(options.ServerTransport); err != nil {
+	if err := controlcarrier.Validate(options.ServerTransport); err != nil {
 		return nil, err
 	}
 	if options.Logger == nil {
@@ -147,7 +147,7 @@ func NewClient(cache *Cache, runtime Runtime, options Options) (*Client, error) 
 		return nil, errors.New("version too long")
 	}
 	tlsConfig := &tls.Config{RootCAs: options.Roots, MinVersion: tls.VersionTLS13}
-	dial := controltransport.DialContext(options.ServerTransport, options.Roots)
+	dial := controlcarrier.DialContext(options.ServerTransport, options.Roots)
 	var spare *spareDialer
 	if tunnelTransport(options.ServerTransport) {
 		// Registration happens before the directory can name the controller's
@@ -155,7 +155,7 @@ func NewClient(cache *Cache, runtime Runtime, options Options) (*Client, error) 
 		// controller by chain, not by the entrance hostname. The gateway hop,
 		// where one exists, is authenticated separately by GatewayDialContext.
 		tlsConfig = pinnedTLSConfig(options.Roots, "")
-		spare = newSpareDialer(controltransport.GatewayDialContext(options.ServerTransport, options.GatewayRoots))
+		spare = newSpareDialer(controlcarrier.GatewayDialContext(options.ServerTransport, options.GatewayRoots))
 		dial = spare.DialContext
 	}
 	transport := &http.Transport{TLSClientConfig: tlsConfig, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 15 * time.Second, MaxIdleConnsPerHost: 2}
@@ -802,12 +802,12 @@ func (c *Client) selectTarget() (controlTarget, error) {
 		c.spare = nil
 	}
 	c.transportKey = key
-	dial := controltransport.DialContext(selected.transport, roots, selected.tlsName)
+	dial := controlcarrier.DialContext(selected.transport, roots, selected.tlsName)
 	if gateway {
 		// The configured entrance is a gateway: the outer TLS is the
 		// gateway's own certificate, and the controller is verified above
 		// the tunnel by its pinned CA below.
-		c.spare = newSpareDialer(controltransport.GatewayDialContext(selected.transport, c.options.GatewayRoots))
+		c.spare = newSpareDialer(controlcarrier.GatewayDialContext(selected.transport, c.options.GatewayRoots))
 		dial = c.spare.DialContext
 	}
 	if selected.network {

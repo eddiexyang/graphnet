@@ -23,7 +23,7 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/agent"
 	"github.com/eddiexyang/graphnet/internal/control"
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/pki"
 	"github.com/eddiexyang/graphnet/internal/routing"
@@ -349,7 +349,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	srv := controltransport.NewServer(rawLn, ctrlSrv, tlsCfg)
+	srv := controlcarrier.NewServer(rawLn, ctrlSrv, tlsCfg)
 	go srv.Serve()
 	defer func() {
 		srv.Close()

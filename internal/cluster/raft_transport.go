@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/store"
 	"github.com/hashicorp/raft"
@@ -42,7 +42,7 @@ func newStreamLayer(r *Runtime) *streamLayer {
 			ws.CloseNow()
 			return nil, err
 		}
-		conn, _ := controltransport.WebSocketStream(ws, l.Addr(), address(id))
+		conn, _ := controlcarrier.WebSocketStream(ws, l.Addr(), address(id))
 		return conn, nil
 	}, l.acceptStream)
 	return l
@@ -71,7 +71,7 @@ func (l *streamLayer) Dial(id raft.ServerAddress, timeout time.Duration) (net.Co
 	if err != nil {
 		return nil, err
 	}
-	conn, _ = controltransport.WebSocketStream(ws, l.Addr(), address(id))
+	conn, _ = controlcarrier.WebSocketStream(ws, l.Addr(), address(id))
 	return conn, nil
 }
 func (r *Runtime) Authenticate(req *http.Request) bool {
@@ -102,7 +102,7 @@ func (r *Runtime) Register(mux *http.ServeMux) {
 		if err != nil {
 			return
 		}
-		conn, done := controltransport.WebSocketStream(ws, r.layer.Addr(), address(req.TLS.PeerCertificates[0].Subject.CommonName))
+		conn, done := controlcarrier.WebSocketStream(ws, r.layer.Addr(), address(req.TLS.PeerCertificates[0].Subject.CommonName))
 		defer conn.Close()
 		if ws.Subprotocol() == channelProtocol {
 			if _, err := r.peer(model.ID(req.TLS.PeerCertificates[0].Subject.CommonName)); err != nil {

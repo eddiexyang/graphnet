@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/pki"
 	"github.com/eddiexyang/graphnet/internal/store"
@@ -82,7 +82,7 @@ func (c *clients) client(server model.Server, ep model.ServerEndpoint) *http.Cli
 			}
 			clear(c.transports)
 		}
-		tr = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: c.roots, GetClientCertificate: c.certificate, ServerName: server.TLSName(), MinVersion: tls.VersionTLS13}, DialContext: controltransport.DialContext(ep.Transport, c.roots, server.TLSName()), TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 6 * time.Second, MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second}
+		tr = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: c.roots, GetClientCertificate: c.certificate, ServerName: server.TLSName(), MinVersion: tls.VersionTLS13}, DialContext: controlcarrier.DialContext(ep.Transport, c.roots, server.TLSName()), TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 6 * time.Second, MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second}
 		c.transports[key] = tr
 	}
 	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

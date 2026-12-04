@@ -20,7 +20,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/cluster"
 	"github.com/eddiexyang/graphnet/internal/control"
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/store"
 )
@@ -164,7 +164,7 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 		return false, err
 	}
 	server := &http.Server{Addr: listen, Handler: app, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
-	var carriers *controltransport.Server
+	var carriers *controlcarrier.Server
 	var runtime *cluster.Runtime
 	if !insecure {
 		listener, err := carrier.ListenTCP(ctx, listen)
@@ -189,7 +189,7 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 		if err != nil {
 			return false, err
 		}
-		carriers = controltransport.NewServer(listener, app, server.TLSConfig)
+		carriers = controlcarrier.NewServer(listener, app, server.TLSConfig)
 		defer carriers.Close()
 		go func() {
 			for {
@@ -218,7 +218,7 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 	reload := false
 	select {
 	case err := <-done:
-		if controltransport.Closed(err) {
+		if controlcarrier.Closed(err) {
 			return false, nil
 		}
 		return false, err
@@ -243,7 +243,7 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 		}
 		err = <-done
 	}
-	if controltransport.Closed(err) {
+	if controlcarrier.Closed(err) {
 		return reload, nil
 	}
 	return false, err

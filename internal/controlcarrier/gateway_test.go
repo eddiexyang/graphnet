@@ -1,4 +1,4 @@
-package controltransport_test
+package controlcarrier_test
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 )
 
 // echoTunnel serves the WebSocket tunnel protocol on a TLS listener whose
@@ -17,8 +17,8 @@ import (
 func echoTunnel(t *testing.T) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
-	mux.HandleFunc(controltransport.WebSocketPath, func(w http.ResponseWriter, r *http.Request) {
-		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{controltransport.WebSocketProtocol}, CompressionMode: websocket.CompressionDisabled})
+	mux.HandleFunc(controlcarrier.WebSocketPath, func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{controlcarrier.WebSocketProtocol}, CompressionMode: websocket.CompressionDisabled})
 		if err != nil {
 			return
 		}
@@ -49,7 +49,7 @@ func TestGatewayDialContextAuthenticatesTheOuterHop(t *testing.T) {
 	defer cancel()
 
 	for _, kind := range []string{"wss", "https"} {
-		conn, err := controltransport.GatewayDialContext(kind, roots)(ctx, "tcp", addr)
+		conn, err := controlcarrier.GatewayDialContext(kind, roots)(ctx, "tcp", addr)
 		if err != nil {
 			t.Fatalf("%s gateway dial: %v", kind, err)
 		}
@@ -69,7 +69,7 @@ func TestGatewayDialContextAuthenticatesTheOuterHop(t *testing.T) {
 	}
 
 	// A plain dialer verifies the entrance with server roots and fails here.
-	if _, err := controltransport.DialContext("wss", x509.NewCertPool(), "controller.test")(ctx, "tcp", addr); err == nil {
+	if _, err := controlcarrier.DialContext("wss", x509.NewCertPool(), "controller.test")(ctx, "tcp", addr); err == nil {
 		t.Fatal("wss entrance accepted controller-only roots")
 	}
 }

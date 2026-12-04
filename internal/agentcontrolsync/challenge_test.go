@@ -25,7 +25,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/eddiexyang/graphnet/internal/control"
-	"github.com/eddiexyang/graphnet/internal/controltransport"
+	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/pki"
 	"github.com/eddiexyang/graphnet/internal/store"
@@ -146,7 +146,7 @@ func TestHTTPSGatewayLearnsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrlServer := controltransport.NewServer(ctrlListener, ctrl, tlsConfig)
+	ctrlServer := controlcarrier.NewServer(ctrlListener, ctrl, tlsConfig)
 	go ctrlServer.Serve()
 	defer func() {
 		ctrlServer.Close()
@@ -203,13 +203,13 @@ func TestHTTPSGatewayLearnsNothing(t *testing.T) {
 				record([]byte(k + ": " + v + "\n"))
 			}
 		}
-		if r.URL.Path != controltransport.WebSocketPath {
+		if r.URL.Path != controlcarrier.WebSocketPath {
 			http.Error(w, "gateway forwards only the tunnel path", http.StatusBadGateway)
 			return
 		}
-		backendURL := "ws://" + ctrlListener.Addr().String() + controltransport.WebSocketPath
+		backendURL := "ws://" + ctrlListener.Addr().String() + controlcarrier.WebSocketPath
 		up, resp, err := websocket.Dial(r.Context(), backendURL, &websocket.DialOptions{
-			Subprotocols:    []string{controltransport.WebSocketProtocol},
+			Subprotocols:    []string{controlcarrier.WebSocketProtocol},
 			CompressionMode: websocket.CompressionDisabled,
 		})
 		if err != nil {
@@ -221,7 +221,7 @@ func TestHTTPSGatewayLearnsNothing(t *testing.T) {
 		}
 		defer up.CloseNow()
 		down, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-			Subprotocols:    []string{controltransport.WebSocketProtocol},
+			Subprotocols:    []string{controlcarrier.WebSocketProtocol},
 			CompressionMode: websocket.CompressionDisabled,
 		})
 		if err != nil {
