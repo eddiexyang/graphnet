@@ -219,12 +219,12 @@ func (r *Router) Configure(snapshot model.Snapshot) error {
 	for _, config := range snapshot.Networks {
 		n := &network{id: config.ID, self: config.Self, mtu: config.MTU, byAddress: map[netip.Addr]*node{}, byNode: map[[16]byte]*node{}, byIndex: map[uint16]*node{}, peers: map[model.ID]bool{}, routes: map[model.ID][]model.ID{}, costs: map[model.ID]uint64{}, ecmp: config.EqualCostPaths == model.EqualCostECMP}
 		// Snapshot validation above is the sole place where IDs need checking.
-		header, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: config.ID.Wire(), Source: config.Self.ID.Wire(), Destination: config.Self.ID.Wire(), HopLimit: wire.DefaultHopLimit, Epoch: snapshot.Revision}, []byte{0})
+		header, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: config.ID.Wire(), Source: config.Self.ID.Wire(), Destination: config.Self.ID.Wire(), HopLimit: wire.DefaultHopLimit}, []byte{0})
 		if err != nil {
 			return err
 		}
 		copy(n.header[:], header)
-		next.byWire[[16]byte(header[8:24])] = n
+		next.byWire[wire.OverlayNetwork(header)] = n
 		n.overlay = config.CIDR
 		n.subnets = map[netip.Prefix][]exit{}
 		lengths := map[int]bool{}
@@ -358,10 +358,8 @@ func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*pack
 	buffer := packetbuf.GetHeadroom(wire.OverlayHeaderSize+len(raw), 2)
 	frame := buffer.Data[:wire.OverlayHeaderSize+len(raw)]
 	copy(frame, n.header[:])
-	copy(frame[40:56], destination.wire[:])
-	binary.BigEndian.PutUint64(frame[64:72], info.Flow)
+	wire.SetOverlayDestination(frame, destination.wire)
 	copy(frame[wire.OverlayHeaderSize:], raw)
-	binary.BigEndian.PutUint16(frame[4:6], uint16(len(frame)-wire.OverlayHeaderSize))
 	buffer.Data = frame
 	return buffer, nextHop, nil
 }
@@ -488,7 +486,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 		if nextHop == peerID {
 			return fmt.Errorf("route would return packet to ingress neighbor")
 		}
-		frame[3]--
+		wire.DecrementOverlayHop(frame)
 		forward(n.id, nextHop)
 		return nil
 	}
@@ -525,7 +523,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 	if ippkt.IsTCP(raw) && r.carriesTCP(n.id, nextHop) {
 		return r.refuseTCP(ctx, n, raw, source, destination)
 	}
-	frame[3]--
+	wire.DecrementOverlayHop(frame)
 	ippkt.DecrementIPHopLimit(frame[wire.OverlayHeaderSize:])
 	forward(n.id, nextHop)
 	return nil
@@ -561,7 +559,7 @@ func (r *Router) RebuildHeader(header []byte, networkWire [16]byte, hopLimit uin
 	if source == nil || err != nil {
 		return false
 	}
-	wire.PutOverlayHeader(header, networkWire, source.wire, destination.wire, hopLimit, len(payload))
+	wire.PutOverlayHeader(header, wire.OverlayHeader{Kind: wire.OverlayIP, HopLimit: hopLimit, Network: networkWire, Source: source.wire, Destination: destination.wire})
 	return true
 }
 

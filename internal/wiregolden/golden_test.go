@@ -399,7 +399,7 @@ func TestUDPCarrier(t *testing.T) {
 // TestEncoders pins pure encoders above the Link.
 func TestEncoders(t *testing.T) {
 	var s samples
-	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Kind: wire.OverlaySessionReplay, Network: networkID.Wire(), Source: initiatorID.Wire(), Destination: responderID.Wire(), HopLimit: 32, Epoch: 1, Flow: 2, Sequence: 3}, []byte("0123456789abcdef0123"))
+	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Kind: wire.OverlaySessionReplay, Network: networkID.Wire(), Source: initiatorID.Wire(), Destination: responderID.Wire(), HopLimit: 32}, []byte("0123456789abcdef0123"))
 	if err != nil {
 		t.Fatal(err)
 	}

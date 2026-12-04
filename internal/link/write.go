@@ -67,7 +67,7 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 	limit := min(len(frames), len(l.data)-l.dataCount)
 	tcpBacked := l.tcpBacked()
 	for i, frame := range frames[:limit] {
-		if tcpBacked && frame[6] == wire.OverlayIP && ippkt.IsTCP(frame[wire.OverlayHeaderSize:]) {
+		if tcpBacked && wire.OverlayKind(frame) == wire.OverlayIP && ippkt.IsTCP(frame[wire.OverlayHeaderSize:]) {
 			l.tcpPackets.Add(1)
 			if owners != nil {
 				owners[i].Release()
@@ -76,14 +76,14 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 			continue
 		}
 		size := len(frame) + 1
-		if frame[6] == wire.OverlayIP {
+		if wire.OverlayKind(frame) == wire.OverlayIP {
 			size = len(frame) - wire.OverlayHeaderSize + 2
 		}
 		if tcpBacked && l.dataBytes+size > tcpQueueBytes {
 			break
 		}
 		var buffer *packetbuf.Buffer
-		if frame[6] == wire.OverlayIP {
+		if wire.OverlayKind(frame) == wire.OverlayIP {
 			buffer = ipFrame(frame, owners, i)
 		} else if owners != nil && owners[i].PrependByte(wire.MsgData) {
 			buffer = owners[i]
@@ -114,17 +114,17 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 }
 
 // ipFrame replaces the packet header with the two-byte IP message prefix, in
-// place for an owned buffer; frame[3] is the overlay hop limit.
+// place for an owned buffer.
 func ipFrame(frame []byte, owners []*packetbuf.Buffer, i int) *packetbuf.Buffer {
 	if owners != nil {
 		buffer := owners[i]
 		buffer.Data[wire.OverlayHeaderSize-2] = wire.MsgIP
-		buffer.Data[wire.OverlayHeaderSize-1] = frame[3]
+		buffer.Data[wire.OverlayHeaderSize-1] = wire.OverlayHopLimit(frame)
 		buffer.Data = buffer.Data[wire.OverlayHeaderSize-2:]
 		return buffer
 	}
 	buffer := packetbuf.Get(len(frame) - wire.OverlayHeaderSize + 2)
-	buffer.Data[0], buffer.Data[1] = wire.MsgIP, frame[3]
+	buffer.Data[0], buffer.Data[1] = wire.MsgIP, wire.OverlayHopLimit(frame)
 	copy(buffer.Data[2:], frame[wire.OverlayHeaderSize:])
 	return buffer
 }

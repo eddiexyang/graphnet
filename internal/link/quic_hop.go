@@ -326,7 +326,7 @@ func (l *Link) packetReadLoop(sub Substream) {
 		}
 		switch body[0] {
 		case wire.MsgData:
-			if len(body) <= wire.OverlayHeaderSize+1 || len(body) > wire.MaxOverlayFrame+1 || body[1+6] == wire.OverlayIP {
+			if len(body) <= wire.OverlayHeaderSize+1 || len(body) > wire.MaxOverlayFrame+1 || wire.OverlayKind(body[1:]) == wire.OverlayIP {
 				owner.Release()
 				flush()
 				l.stop()

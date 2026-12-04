@@ -34,7 +34,7 @@ func FuzzFromPeer(f *testing.F) {
 		fromPeer(r, context.Background(), n.Nodes[0].ID, raw)
 		if len(raw) > wire.OverlayHeaderSize {
 			var header [wire.OverlayHeaderSize]byte
-			r.RebuildHeader(header[:], [16]byte(raw[8:24]), raw[3], raw[wire.OverlayHeaderSize:])
+			r.RebuildHeader(header[:], [16]byte(raw[2:18]), raw[1], raw[wire.OverlayHeaderSize:])
 		}
 	})
 }

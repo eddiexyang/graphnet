@@ -282,7 +282,7 @@ func TestOnlySelectedLinkForwardsWhenHeartbeatsTimeOut(t *testing.T) {
 	}
 	select {
 	case got := <-received:
-		if want := append([]byte{wire.MsgIP, frame[3]}, payload...); !bytes.Equal(got, want) {
+		if want := append([]byte{wire.MsgIP, frame[1]}, payload...); !bytes.Equal(got, want) {
 			t.Fatalf("received message %x, want %x", got, want)
 		}
 	case <-ctx.Done():

@@ -33,7 +33,7 @@ func TestRebuildHeaderRoutesFrames(t *testing.T) {
 		r, err := forwarding.New(snapshot, func(ctx context.Context, network, next model.ID, frame []byte) error {
 			hops++
 			rebuilt := make([]byte, len(frame))
-			if !routers[next].RebuildHeader(rebuilt, [16]byte(frame[8:24]), frame[3], frame[wire.OverlayHeaderSize:]) {
+			if !routers[next].RebuildHeader(rebuilt, [16]byte(frame[2:18]), frame[1], frame[wire.OverlayHeaderSize:]) {
 				t.Fatalf("hop %d: header not rebuilt", hops)
 			}
 			copy(rebuilt[wire.OverlayHeaderSize:], frame[wire.OverlayHeaderSize:])
@@ -77,7 +77,7 @@ func TestRebuildHeaderRoutesFrames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire := [16]byte(full[8:24])
+	wire := [16]byte(full[2:18])
 	for _, raw := range [][]byte{ipv4("10.42.0.1", "203.0.113.9"), ipv4("10.99.0.1", "10.42.0.1"), {0x45}} {
 		if routers[a].RebuildHeader(header, wire, 8, raw) {
 			t.Fatalf("rebuilt a header for unadmitted packet %x", raw)

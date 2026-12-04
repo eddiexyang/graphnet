@@ -31,7 +31,7 @@ func TestClientNeighborCannotClaimAnotherSource(t *testing.T) {
 		}
 		b, cID, d := n.Nodes[1], n.Nodes[2], n.Nodes[3]
 		frame := func(source model.Node, kind uint8, payload []byte) []byte {
-			raw, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: source.ID.Wire(), Destination: cID.ID.Wire(), HopLimit: wire.DefaultHopLimit, Epoch: s.Revision, Kind: kind}, payload)
+			raw, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: source.ID.Wire(), Destination: cID.ID.Wire(), HopLimit: wire.DefaultHopLimit, Kind: kind}, payload)
 			if err != nil {
 				t.Fatal(err)
 			}

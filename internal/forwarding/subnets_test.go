@@ -63,7 +63,7 @@ func TestAdvertisedSubnetForwarding(t *testing.T) {
 	if err := routers[c].FromTunnel(ctx, n.ID, ipv4("192.168.11.7", "10.42.0.1")); !errors.Is(err, forwarding.ErrSource) {
 		t.Fatalf("spoofed external source admitted: %v", err)
 	}
-	forged, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: c.Wire(), Destination: a.Wire(), HopLimit: 16, Epoch: state.Revision}, ipv4("192.168.11.7", "10.42.0.1"))
+	forged, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: c.Wire(), Destination: a.Wire(), HopLimit: 16}, ipv4("192.168.11.7", "10.42.0.1"))
 	if err != nil {
 		t.Fatal(err)
 	}

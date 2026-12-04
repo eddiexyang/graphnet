@@ -74,8 +74,8 @@ func TestOwnedTransitForwardsInPlace(t *testing.T) {
 	if sent != owner || &sent.Data[0] != &data[0] {
 		t.Fatal("transit did not forward its own buffer")
 	}
-	if sent.Data[3] != frame[3]-1 || sent.Data[wire.OverlayHeaderSize+8] != frame[wire.OverlayHeaderSize+8]-1 {
-		t.Fatalf("hop limits %d/%d, want %d/%d", sent.Data[3], sent.Data[wire.OverlayHeaderSize+8], frame[3]-1, frame[wire.OverlayHeaderSize+8]-1)
+	if sent.Data[1] != frame[1]-1 || sent.Data[wire.OverlayHeaderSize+8] != frame[wire.OverlayHeaderSize+8]-1 {
+		t.Fatalf("hop limits %d/%d, want %d/%d", sent.Data[1], sent.Data[wire.OverlayHeaderSize+8], frame[1]-1, frame[wire.OverlayHeaderSize+8]-1)
 	}
 	if binary.BigEndian.Uint16(sent.Data[wire.OverlayHeaderSize+10:]) == binary.BigEndian.Uint16(frame[wire.OverlayHeaderSize+10:]) {
 		t.Fatal("IPv4 checksum not updated")

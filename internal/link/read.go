@@ -49,7 +49,7 @@ func (l *Link) readLoop() {
 			}
 		case wire.MsgData:
 			// IP packets only arrive as wire.MsgIP.
-			if len(raw) <= wire.OverlayHeaderSize+1 || len(raw) > wire.MaxOverlayFrame+1 || raw[1+6] == wire.OverlayIP {
+			if len(raw) <= wire.OverlayHeaderSize+1 || len(raw) > wire.MaxOverlayFrame+1 || wire.OverlayKind(raw[1:]) == wire.OverlayIP {
 				return
 			}
 			l.rx.Add(uint64(len(raw) - 1))

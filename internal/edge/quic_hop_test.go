@@ -220,7 +220,7 @@ func TestQUICStreamsBackpressureIsolationAndPackets(t *testing.T) {
 
 	// Send 32 non-IP overlay frames on the dedicated packet substream.
 	frame := make([]byte, wire.OverlayHeaderSize+64)
-	frame[6] = 2 // non-KindIP overlay frame
+	frame[0] = wire.OverlaySessionReplay // not an IP frame
 	for range 32 {
 		if err := meshB.Send(ctx, netID, nodeA, frame); err != nil {
 			t.Fatalf("Send overlay packet: %v", err)

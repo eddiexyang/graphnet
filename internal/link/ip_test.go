@@ -95,7 +95,7 @@ func (testHeaders) Rebuild(header []byte, network [16]byte, hop uint8, payload [
 		return false
 	}
 	frame, _ := wire.AppendOverlay(nil, wire.OverlayHeader{Network: testNetwork.Wire(), Source: testSource.Wire(), Destination: testDest.Wire(), HopLimit: hop}, payload)
-	if [16]byte(frame[8:24]) != network {
+	if wire.OverlayNetwork(frame) != network {
 		return false
 	}
 	copy(header, frame[:wire.OverlayHeaderSize])
@@ -104,7 +104,7 @@ func (testHeaders) Rebuild(header []byte, network [16]byte, hop uint8, payload [
 
 func testFrame(t *testing.T, payload []byte) []byte {
 	t.Helper()
-	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: testNetwork.Wire(), Source: testSource.Wire(), Destination: testDest.Wire(), HopLimit: 9, Epoch: 7, Flow: 5, Sequence: 3}, payload)
+	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: testNetwork.Wire(), Source: testSource.Wire(), Destination: testDest.Wire(), HopLimit: 9}, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,13 +134,9 @@ func receiveFrame(t *testing.T, l *Link) []byte {
 	return bytes.Clone(owners[0].Data)
 }
 
-// Rebuilt frames keep every routing field; Epoch, Flow and Sequence, which
-// receivers ignore, are zero.
-func wantRebuilt(sent []byte) []byte {
-	want := bytes.Clone(sent)
-	clear(want[56:wire.OverlayHeaderSize])
-	return want
-}
+// Rebuilt frames equal the sent ones: every header field derives from the
+// IP packet.
+func wantRebuilt(sent []byte) []byte { return bytes.Clone(sent) }
 
 func TestIPFraming(t *testing.T) {
 	payload := []byte{0x45, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
