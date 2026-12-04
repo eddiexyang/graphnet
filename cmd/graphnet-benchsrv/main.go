@@ -17,56 +17,30 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"syscall"
 
 	"github.com/eddiexyang/graphnet/internal/agent"
 	"github.com/eddiexyang/graphnet/internal/control"
 	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/netstacklink"
 	"github.com/eddiexyang/graphnet/internal/pki"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/store"
-	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
-	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-type benchLink struct {
-	*channel.Endpoint
-	mu       sync.Mutex
-	verified atomic.Bool
-}
-
-func (l *benchLink) Capabilities() stack.LinkEndpointCapabilities {
-	caps := l.Endpoint.Capabilities()
-	if l.verified.Load() {
-		caps |= stack.CapabilityRXChecksumOffload
-	}
-	return caps
-}
-
-func (l *benchLink) inject(proto tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer, verified bool) {
-	l.mu.Lock()
-	l.verified.Store(verified)
-	l.Endpoint.InjectInbound(proto, pkt)
-	l.verified.Store(false)
-	l.mu.Unlock()
-}
-
 type benchTun struct {
 	cfg   tunnel.Config
 	stack *stack.Stack
-	link  *benchLink
+	link  *netstacklink.Endpoint
 	ctx   context.Context
 	stop  context.CancelFunc
 }
@@ -81,8 +55,7 @@ func newBenchTun(cfg tunnel.Config) (*benchTun, error) {
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvOpt)
 	sndOpt := tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: 4 << 20, Max: 16 << 20}
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndOpt)
-	ep := &benchLink{Endpoint: channel.New(4096, uint32(cfg.MTU), "")}
-	ep.SupportedGSOKind = stack.HostGSOSupported
+	ep := netstacklink.New(4096, uint32(cfg.MTU))
 	if err := s.CreateNIC(1, ep); err != nil {
 		cancel()
 		return nil, fmt.Errorf("create nic: %s", err)
@@ -105,48 +78,14 @@ func newBenchTun(cfg tunnel.Config) (*benchTun, error) {
 func (b *benchTun) Name() string                 { return "bench0" }
 func (b *benchTun) Configuration() tunnel.Config { return b.cfg }
 
-func copyPacketViews(dst []byte, pkt *stack.PacketBuffer) int {
-	copied := 0
-	for _, v := range pkt.AsSlices() {
-		copied += copy(dst[copied:], v)
-	}
-	return copied
-}
-
-func (b *benchTun) Read(p []byte) (int, error) {
-	pkt := b.link.ReadContext(b.ctx)
-	if pkt == nil {
-		return 0, net.ErrClosed
-	}
-	defer pkt.DecRef()
-	return copyPacketViews(p, pkt), nil
-}
+func (b *benchTun) Read(p []byte) (int, error) { return b.link.Read(b.ctx, p) }
 
 func (b *benchTun) ReadOwnedOffloadBatch(buffers [][]byte, sizes, segmentSizes []int, owners []*stack.PacketBuffer) (int, error) {
-	pkt := b.link.ReadContext(b.ctx)
-	if pkt == nil {
-		return 0, net.ErrClosed
-	}
-	defer pkt.DecRef()
-	size := copyPacketViews(buffers[0], pkt)
-	sizes[0], segmentSizes[0], owners[0] = size, 0, nil
-	gso := pkt.GSOOptions
-	if gso.Type == stack.GSOTCPv4 || gso.Type == stack.GSOTCPv6 {
-		if gso.MSS > 0 && pkt.Data().Size() > int(gso.MSS) {
-			segmentSizes[0] = pkt.HeaderSize() + int(gso.MSS)
-		}
-		inbound := pkt.CloneToInbound()
-		inbound.NetworkProtocolNumber = pkt.NetworkProtocolNumber
-		inbound.RXChecksumValidated = gso.NeedsCsum
-		owners[0] = inbound
-	}
-	return 1, nil
+	return b.link.ReadOwnedOffloadBatch(b.ctx, buffers, sizes, segmentSizes, owners)
 }
 
 func (b *benchTun) Write(p []byte) (int, error) {
-	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(p)})
-	b.link.inject(ipv4.ProtocolNumber, pkt, false)
-	pkt.DecRef()
+	b.link.Write(p)
 	return len(p), nil
 }
 
@@ -154,9 +93,7 @@ func (b *benchTun) WriteTCPPacket(pkt *stack.PacketBuffer) error {
 	if b.ctx.Err() != nil {
 		return tunnel.ErrUnavailable
 	}
-	inbound := pkt.CloneToInbound()
-	defer inbound.DecRef()
-	b.link.inject(pkt.NetworkProtocolNumber, inbound, pkt.GSOOptions.NeedsCsum)
+	b.link.WriteTCPPacket(pkt)
 	return nil
 }
 
@@ -217,6 +154,25 @@ func startFlood(t *benchTun, ip [4]byte) {
 	}()
 }
 
+func id(n int) model.ID { return model.ID(fmt.Sprintf("%032x", n)) }
+
+// benchState is four Agents A-D, each with a Node in one network; main sets
+// their addresses, endpoints and edges.
+func benchState() model.State {
+	s := model.EmptyState()
+	s.Revision = 7
+	n := model.Network{ID: id(1), Name: "Test network", MTU: model.DefaultMTU, Cipher: model.AES128GCM}
+	for i := range 4 {
+		var seed [ed25519.SeedSize]byte
+		seed[0] = byte(i + 1)
+		key := ed25519.NewKeyFromSeed(seed[:]).Public().(ed25519.PublicKey)
+		s.Agents = append(s.Agents, model.Agent{ID: id(10 + i), Name: fmt.Sprintf("Agent %c", 'A'+i), PublicKey: key, ListenPort: model.DefaultPort})
+		n.Nodes = append(n.Nodes, model.Node{ID: id(20 + i), AgentID: id(10 + i), Name: fmt.Sprintf("Node %c", 'A'+i), Index: uint16(i + 1)})
+	}
+	s.Networks = append(s.Networks, n)
+	return s
+}
+
 func main() {
 	dir := flag.String("dir", ".", "working directory")
 	infoOut := flag.String("out", "", "json info output file")
@@ -234,8 +190,7 @@ func main() {
 	clientSeed[0] = 99
 	clientKey := ed25519.NewKeyFromSeed(clientSeed[:])
 
-	state := testutil.Topology()
-	state.Agents = state.Agents[:4]
+	state := benchState()
 	n := &state.Networks[0]
 	n.CIDR = netip.MustParsePrefix("198.18.0.0/24")
 	n.Nodes = n.Nodes[:4]
@@ -261,8 +216,8 @@ func main() {
 		}
 		state.Agents[i].ListenPort = p
 		state.Agents[i].Endpoints = []model.Endpoint{
-			{ID: testutil.ID(30 + i*2), Transport: model.QUIC, Source: model.Manual, URL: fmt.Sprintf("quic://127.0.0.1:%d", p)},
-			{ID: testutil.ID(31 + i*2), Transport: model.TCP, Source: model.Manual, URL: fmt.Sprintf("tcp://127.0.0.1:%d", p)},
+			{ID: id(30 + i*2), Transport: model.QUIC, Source: model.Manual, URL: fmt.Sprintf("quic://127.0.0.1:%d", p)},
+			{ID: id(31 + i*2), Transport: model.TCP, Source: model.Manual, URL: fmt.Sprintf("tcp://127.0.0.1:%d", p)},
 		}
 	}
 
@@ -271,18 +226,18 @@ func main() {
 	case "quic", "tcp":
 		tr := model.Transport(mode)
 		n.Edges = []model.Edge{
-			{ID: testutil.ID(40), A: testutil.ID(20), B: testutil.ID(21), Weight: 20, Enabled: true, Transports: []model.Transport{tr}, Methods: model.ConnectionMethods{IPv4Direct: true}},
-			{ID: testutil.ID(41), A: testutil.ID(21), B: testutil.ID(22), Weight: 20, Enabled: true, Transports: []model.Transport{tr}, Methods: model.ConnectionMethods{IPv4Direct: true}},
-			{ID: testutil.ID(42), A: testutil.ID(20), B: testutil.ID(23), Weight: 1, Enabled: true, Transports: []model.Transport{tr}, Methods: model.ConnectionMethods{IPv4Direct: true}},
+			{ID: id(40), A: id(20), B: id(21), Weight: 20, Enabled: true, Transports: []model.Transport{tr}, Methods: model.ConnectionMethods{IPv4Direct: true}},
+			{ID: id(41), A: id(21), B: id(22), Weight: 20, Enabled: true, Transports: []model.Transport{tr}, Methods: model.ConnectionMethods{IPv4Direct: true}},
+			{ID: id(42), A: id(20), B: id(23), Weight: 1, Enabled: true, Transports: []model.Transport{tr}, Methods: model.ConnectionMethods{IPv4Direct: true}},
 		}
 		targetAddrs = []string{fmt.Sprintf("%s:8080", n.Nodes[0].Address.String())}
 	default:
 		// Mixed topology: Client D reaches Node A over QUIC and Node C over TCP concurrently.
 		n.Edges = []model.Edge{
-			{ID: testutil.ID(40), A: testutil.ID(20), B: testutil.ID(21), Weight: 20, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{IPv4Direct: true}},
-			{ID: testutil.ID(41), A: testutil.ID(21), B: testutil.ID(22), Weight: 20, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{IPv4Direct: true}},
-			{ID: testutil.ID(42), A: testutil.ID(20), B: testutil.ID(23), Weight: 1, Enabled: true, Transports: []model.Transport{model.QUIC}, Methods: model.ConnectionMethods{IPv4Direct: true}},
-			{ID: testutil.ID(43), A: testutil.ID(23), B: testutil.ID(22), Weight: 1, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{IPv4Direct: true}},
+			{ID: id(40), A: id(20), B: id(21), Weight: 20, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{IPv4Direct: true}},
+			{ID: id(41), A: id(21), B: id(22), Weight: 20, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{IPv4Direct: true}},
+			{ID: id(42), A: id(20), B: id(23), Weight: 1, Enabled: true, Transports: []model.Transport{model.QUIC}, Methods: model.ConnectionMethods{IPv4Direct: true}},
+			{ID: id(43), A: id(23), B: id(22), Weight: 1, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{IPv4Direct: true}},
 		}
 		targetAddrs = []string{
 			fmt.Sprintf("%s:8080", n.Nodes[0].Address.String()),
