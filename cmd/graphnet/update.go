@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/agent"
+	"github.com/eddiexyang/graphnet/internal/agentcontrolsync"
 	"github.com/eddiexyang/graphnet/internal/model"
 	updater "github.com/eddiexyang/graphnet/internal/update"
 	"github.com/kardianos/service"
@@ -26,7 +26,7 @@ type managedServiceKey struct{}
 
 var testLaunchUpdateHelper = launchUpdateHelper
 
-func managedUpdater(ctx context.Context, data string) (agent.Updater, error) {
+func managedUpdater(ctx context.Context, data string) (agentcontrolsync.Updater, error) {
 	name, _ := ctx.Value(managedServiceKey{}).(string)
 	if name == "" {
 		return nil, nil

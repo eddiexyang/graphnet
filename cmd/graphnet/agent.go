@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"github.com/eddiexyang/graphnet/internal/agent"
+	"github.com/eddiexyang/graphnet/internal/agentcontrolsync"
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
@@ -118,7 +119,7 @@ func runAgentContext(parent context.Context, args []string) error {
 	if err := prepareAgentPlatform(ctx); err != nil {
 		return err
 	}
-	var client *agent.Client
+	var client *agentcontrolsync.Client
 	var gatewayRoots *x509.CertPool
 	if *gatewayCA != "" {
 		raw, err := os.ReadFile(*gatewayCA)
@@ -165,7 +166,7 @@ func runAgentContext(parent context.Context, args []string) error {
 		// Once registered, ignore any residual one-time token left in the environment.
 		token = ""
 	}
-	client, err = agent.NewClient(cache, runtime, agent.Options{Updater: updater, Server: *server, ServerTransport: *serverTransport, Name: *name, EnrollmentToken: token, Roots: roots, GatewayRoots: gatewayRoots, Version: version})
+	client, err = agentcontrolsync.NewClient(cache, runtime, agentcontrolsync.Options{Updater: updater, Server: *server, ServerTransport: *serverTransport, Name: *name, EnrollmentToken: token, Roots: roots, GatewayRoots: gatewayRoots, Version: version})
 	if err != nil {
 		return err
 	}
@@ -226,7 +227,7 @@ func runAgentEnroll(args []string) error {
 	defer cache.Close()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	reg, err := agent.Enroll(ctx, cache, invite, *name)
+	reg, err := agentcontrolsync.Enroll(ctx, cache, invite, *name)
 	if err != nil {
 		return err
 	}
@@ -239,23 +240,23 @@ func runAgentEnroll(args []string) error {
 const agentPrivateKeyEnv = "GRAPHNET_PRIVATE_KEY"
 
 // openAgentCache opens an in-memory cache for the key in agentPrivateKeyEnv.
-func openAgentCache(_ string) (cache *agent.Cache, explicit bool, err error) {
+func openAgentCache(_ string) (cache *agentcontrolsync.Cache, explicit bool, err error) {
 	key, err := agentPrivateKey()
 	if err != nil {
 		return nil, false, err
 	}
-	cache, err = agent.NewMemoryCache(key)
+	cache, err = agentcontrolsync.NewMemoryCache(key)
 	return cache, true, err
 }
 
 // openAgentStateCache opens the persistent cache in the data directory so
 // registration metadata and fallback snapshots survive restarts.
-func openAgentStateCache(data string) (*agent.Cache, bool, error) {
+func openAgentStateCache(data string) (*agentcontrolsync.Cache, bool, error) {
 	key, err := agentPrivateKey()
 	if err != nil {
 		return nil, false, err
 	}
-	cache, err := agent.OpenDiskCache(filepath.Join(data, "agent.db"), key, nil)
+	cache, err := agentcontrolsync.OpenDiskCache(filepath.Join(data, "agent.db"), key, nil)
 	return cache, true, err
 }
 

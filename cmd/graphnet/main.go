@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/agent"
+	"github.com/eddiexyang/graphnet/internal/agentcontrolsync"
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/cluster"
 	"github.com/eddiexyang/graphnet/internal/control"
@@ -137,7 +137,7 @@ func runServerContext(parent context.Context, args []string) error {
 	return nil
 }
 
-func serveController(ctx context.Context, listen, data, hosts string, insecure bool, updater agent.Updater) (bool, error) {
+func serveController(ctx context.Context, listen, data, hosts string, insecure bool, updater agentcontrolsync.Updater) (bool, error) {
 	db, err := store.Open(filepath.Join(data, "controller.db"))
 	if err != nil {
 		return false, err

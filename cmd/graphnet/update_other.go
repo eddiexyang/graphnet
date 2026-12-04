@@ -5,10 +5,11 @@ package main
 import (
 	"context"
 	"errors"
-	"github.com/eddiexyang/graphnet/internal/agent"
+
+	"github.com/eddiexyang/graphnet/internal/agentcontrolsync"
 )
 
-func managedUpdater(context.Context, string) (agent.Updater, error) { return nil, nil }
+func managedUpdater(context.Context, string) (agentcontrolsync.Updater, error) { return nil, nil }
 func runAgentUpdate([]string) error {
 	return errors.New("managed updates require Linux, Windows or macOS")
 }

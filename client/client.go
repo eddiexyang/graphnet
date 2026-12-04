@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/agent"
+	"github.com/eddiexyang/graphnet/internal/agentcontrolsync"
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/sockets"
@@ -116,9 +117,9 @@ var ErrUnreachable = errors.New("graphnet: destination is not reachable in the n
 type Client struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
-	cache   *agent.Cache
+	cache   *agentcontrolsync.Cache
 	runtime *agent.DataPlane
-	control *agent.Client
+	control *agentcontrolsync.Client
 	done    chan struct{}
 	mu      sync.Mutex
 	stacks  map[netip.Addr]*netstack
@@ -172,23 +173,23 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.StateFile != "" {
 		// State is keyed by the whole configuration: a file written under any
 		// other server, carrier, CA or key is a cache miss, never a fallback.
-		hash := agent.ConfigHash(cfg.PrivateKey.Public().(ed25519.PublicKey), serverOrigin, serverTransport, cfg.CA, cfg.GatewayCA)
-		c.cache, err = agent.OpenConfiguredDiskCache(cfg.StateFile, cfg.PrivateKey, hash, cfg.Logger)
-		if errors.Is(err, agent.ErrCacheInUse) {
+		hash := agentcontrolsync.ConfigHash(cfg.PrivateKey.Public().(ed25519.PublicKey), serverOrigin, serverTransport, cfg.CA, cfg.GatewayCA)
+		c.cache, err = agentcontrolsync.OpenConfiguredDiskCache(cfg.StateFile, cfg.PrivateKey, hash, cfg.Logger)
+		if errors.Is(err, agentcontrolsync.ErrCacheInUse) {
 			// An embedding application may start a replacement node before it
 			// closes the previous one; that node keeps the file, this one runs
 			// without an offline fallback instead of failing.
 			cfg.Logger.Warn("graphnet state file in use; running without disk state", "file", cfg.StateFile)
-			c.cache, err = agent.NewMemoryCache(cfg.PrivateKey)
+			c.cache, err = agentcontrolsync.NewMemoryCache(cfg.PrivateKey)
 		}
 	} else {
-		c.cache, err = agent.NewMemoryCache(cfg.PrivateKey)
+		c.cache, err = agentcontrolsync.NewMemoryCache(cfg.PrivateKey)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("graphnet: open state: %w", err)
 	}
 	c.ctx, c.cancel = context.WithCancel(sockets.With(context.WithoutCancel(ctx), sockets.Hooks{Control: cfg.Control, Lookup: cfg.Lookup}))
-	var control *agent.Client
+	var control *agentcontrolsync.Client
 	c.runtime, err = agent.NewDataPlane(c.ctx, cfg.PrivateKey, agent.DataPlaneOptions{
 		TunnelFactory:               c.newStack,
 		Embedded:                    true,
@@ -210,7 +211,7 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 		c.cache.Close()
 		return nil, err
 	}
-	control, err = agent.NewClient(c.cache, c.runtime, agent.Options{Server: serverOrigin, ServerTransport: serverTransport, Roots: roots, CA: cfg.CA, GatewayRoots: gatewayRoots, Version: "client", Logger: cfg.Logger, EagerFallback: true, NetworkDial: c.DialTCP})
+	control, err = agentcontrolsync.NewClient(c.cache, c.runtime, agentcontrolsync.Options{Server: serverOrigin, ServerTransport: serverTransport, Roots: roots, CA: cfg.CA, GatewayRoots: gatewayRoots, Version: "client", Logger: cfg.Logger, EagerFallback: true, NetworkDial: c.DialTCP})
 	if err != nil {
 		c.runtime.Close()
 		c.cancel()

@@ -76,7 +76,7 @@ func (r *DataPlane) discover() {
 				observed = observed[len(observed)-model.MaxEndpoints:]
 			}
 		}
-		combined, found := selectDiscoveredEndpoints(state.snapshot.Endpoints, endpoints, observed, time.Now())
+		combined, found := discovery.SelectEndpoints(state.snapshot.Endpoints, endpoints, observed, time.Now())
 		if found > len(combined) {
 			r.options.Logger.Warn("discovered endpoint limit reached", "found", found, "available", len(combined))
 		}

@@ -85,7 +85,7 @@ type DataPlane struct {
 	discoveryWake chan struct{}
 	repairWake    chan struct{}
 	linkState     *linkstate.Engine
-	damper        *edgeDamper
+	damper        *linkstate.EdgeDamper
 	sessions      sessions
 }
 
