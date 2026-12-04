@@ -15,24 +15,13 @@ import (
 type wsRawConnKey struct{}
 type wsTLSStateKey struct{}
 
-func headerHasToken(h http.Header, key, token string) bool {
-	for _, v := range h.Values(key) {
-		for _, part := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(part), token) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func (m *Manager) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.URL.ForceQuery || r.Header.Get("Origin") != "" {
 		http.Error(w, "peer WebSocket upgrade required", http.StatusBadRequest)
 		return
 	}
-	if !headerHasToken(r.Header, "Upgrade", "websocket") ||
-		!headerHasToken(r.Header, "Connection", "upgrade") ||
+	if !carrier.HeaderHasToken(r.Header, "Upgrade", "websocket") ||
+		!carrier.HeaderHasToken(r.Header, "Connection", "upgrade") ||
 		r.Header.Get("Sec-WebSocket-Version") != "13" {
 		http.Error(w, "invalid WebSocket upgrade headers", http.StatusBadRequest)
 		return

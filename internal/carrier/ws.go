@@ -402,7 +402,9 @@ func WebSocketPath(u *url.URL) string {
 	return u.EscapedPath()
 }
 
-func headerContainsToken(h http.Header, key, token string) bool {
+// HeaderHasToken reports whether a comma-separated header such as Connection
+// lists token, case-insensitively.
+func HeaderHasToken(h http.Header, key, token string) bool {
 	for _, v := range h.Values(key) {
 		for _, part := range strings.Split(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(part), token) {
@@ -481,8 +483,8 @@ func DialWebSocketAt(ctx context.Context, u *url.URL, family int, identity ed255
 		conn.Close()
 		return nil, fmt.Errorf("websocket upgrade failed: status %d", resp.StatusCode)
 	}
-	if !headerContainsToken(resp.Header, "Upgrade", "websocket") ||
-		!headerContainsToken(resp.Header, "Connection", "upgrade") ||
+	if !HeaderHasToken(resp.Header, "Upgrade", "websocket") ||
+		!HeaderHasToken(resp.Header, "Connection", "upgrade") ||
 		resp.Header.Get("Sec-WebSocket-Accept") != WebSocketAcceptKey(wsKey) ||
 		resp.Header.Get("Sec-WebSocket-Protocol") != "" {
 		conn.Close()
