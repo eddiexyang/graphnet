@@ -13,7 +13,7 @@ func TCPReset(raw []byte) []byte {
 	offset := tcpOffset(raw)
 	tcp := raw[offset:]
 	dataOffset := int(tcp[12]>>4) * 4
-	total := len(raw)
+	var total int
 	if raw[0]>>4 == 4 {
 		total = int(binary.BigEndian.Uint16(raw[2:4]))
 	} else {

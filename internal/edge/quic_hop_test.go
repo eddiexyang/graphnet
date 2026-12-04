@@ -259,7 +259,7 @@ func TestQUICStreamsBackpressureIsolationAndPackets(t *testing.T) {
 func TestQUICStreamHopSessionDeliveryAndAbort(t *testing.T) {
 	serverHopCh := make(chan hop.Hop, 4)
 	handler := func(ctx context.Context, _ model.ID, _ model.ID, conn hop.Hop) {
-		hop, ok := conn.(hop.Hop)
+		hop, ok := conn, conn != nil
 		if !ok {
 			return
 		}
@@ -291,7 +291,7 @@ func TestQUICStreamHopSessionDeliveryAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hop1 := c1.(hop.Hop)
+	hop1 := c1
 	if _, err := hop1.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestQUICStreamHopSessionDeliveryAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hop2 := c2.(hop.Hop)
+	hop2 := c2
 	if _, err := hop2.Write([]byte{2}); err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func TestQUICStreamHopSessionDeliveryAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hop3 := c3.(hop.Hop)
+	hop3 := c3
 	if _, err := hop3.Write([]byte{3}); err != nil {
 		t.Fatal(err)
 	}
