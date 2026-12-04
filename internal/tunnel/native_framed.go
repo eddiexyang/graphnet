@@ -1,4 +1,4 @@
-//go:build freebsd || darwin || openbsd || netbsd || dragonfly
+//go:build darwin
 
 package tunnel
 
@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// BSD TUN and Darwin utun prepend a network-order address family to each packet.
+// Darwin utun prepends a network-order address family to each packet.
 // Read has one caller; writes are serialized without holding a lock across Close.
 type framedDevice struct {
 	file        *os.File

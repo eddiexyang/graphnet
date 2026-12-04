@@ -32,8 +32,13 @@ jobs:
         run: sudo -E env "PATH=$PATH" go test -v -count=1 ./internal/agent -run 'TestDialSNAT|TestDeliver'
       - name: Run Go tests
         run: sudo -E env "PATH=$PATH" go test -count=1 ./...
-      - name: Check non-Linux build
-        run: GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./client ./cmd/graphnet
+      - name: Check non-Linux builds
+        run: |
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./client ./cmd/graphnet
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./client ./cmd/graphnet
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./client ./cmd/graphnet
+          GOOS=ios GOARCH=arm64 CGO_ENABLED=0 go build ./client
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./client
 
   release:
     name: Build Linux releases

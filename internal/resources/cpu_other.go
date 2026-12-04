@@ -1,4 +1,4 @@
-//go:build !linux && !darwin && !freebsd && !openbsd && !netbsd && !dragonfly && !aix && !solaris && !windows
+//go:build !linux && !darwin && !windows
 
 package resources
 

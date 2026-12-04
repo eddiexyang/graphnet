@@ -27,7 +27,7 @@ def package(builds, destination):
         stage.mkdir()
         for build in manifest["builds"]:
             target = build["target"]
-            if not isinstance(target, str) or not re.fullmatch(r"(linux|windows|darwin|freebsd|openbsd|netbsd|dragonfly)/[a-z0-9]+", target) or target in seen:
+            if not isinstance(target, str) or not re.fullmatch(r"(darwin/arm64|linux/amd64|linux/arm64|windows/amd64)", target) or target in seen:
                 raise ValueError(f"invalid or duplicate target: {target}")
             seen.add(target)
             system, arch = target.split("/")

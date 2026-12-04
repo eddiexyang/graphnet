@@ -1,4 +1,4 @@
-//go:build !linux && !freebsd && !darwin && !windows && !openbsd && !netbsd && !dragonfly
+//go:build !linux && !darwin && !windows
 
 package tunnel
 

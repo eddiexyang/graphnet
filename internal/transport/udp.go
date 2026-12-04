@@ -112,10 +112,9 @@ func NewUDP(socket *net.UDPConn) (*UDP, error) { return newUDP([]*net.UDPConn{so
 
 func newUDP(sockets []*net.UDPConn) (*UDP, error) {
 	for _, socket := range sockets {
-		// BSD defaults may be smaller than one permitted GraphNet message.
+		// macOS defaults may be smaller than one permitted GraphNet message.
 		var err error
-		switch runtime.GOOS {
-		case "darwin", "dragonfly", "freebsd", "netbsd", "openbsd":
+		if runtime.GOOS == "darwin" {
 			setUDPSocketBuffers(socket)
 		}
 		if err = enableUDPPacketInfo(socket); err != nil {

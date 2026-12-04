@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile controller/Agent binaries for Go's advertised targets; this is not native acceptance."""
+"""Compile controller/Agent binaries for the supported targets; this is not native acceptance."""
 
 import argparse
 import hashlib
@@ -12,7 +12,8 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SYSTEMS = ("linux", "windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly")
+TARGETS = ("darwin/arm64", "linux/amd64", "linux/arm64", "windows/amd64")
+SYSTEMS = tuple(sorted({t.split("/")[0] for t in TARGETS}))
 BASELINES = {
     "GOAMD64": "v1", "GO386": "sse2", "GOARM": "7", "GOARM64": "v8.0",
     "GOMIPS": "softfloat", "GOMIPS64": "softfloat", "GOPPC64": "power8",
@@ -44,7 +45,7 @@ def main():
         build_env.pop("GOARCH", None)
         available = subprocess.check_output(["go", "tool", "dist", "list"], cwd=ROOT, env=build_env, text=True).splitlines()
         systems = args.goos or SYSTEMS
-        targets = sorted(target for target in available if target.split("/")[0] in systems)
+        targets = sorted(target for target in TARGETS if target in available and target.split("/")[0] in systems)
         if args.target:
             unknown = set(args.target) - set(targets)
             if unknown:

@@ -1,4 +1,4 @@
-//go:build linux || darwin || freebsd || openbsd || netbsd || dragonfly || aix || solaris
+//go:build linux || darwin
 
 package resources
 
