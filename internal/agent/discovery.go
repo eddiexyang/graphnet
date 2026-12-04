@@ -4,11 +4,12 @@ import (
 	"cmp"
 	"context"
 	"crypto/ed25519"
+	"slices"
+	"time"
+
 	"github.com/eddiexyang/graphnet/internal/discovery"
 	"github.com/eddiexyang/graphnet/internal/edge"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"slices"
-	"time"
 )
 
 func (r *DataPlane) discover() {

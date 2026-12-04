@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -574,7 +574,7 @@ func TestMuxFrameBufferOwners(t *testing.T) {
 	p := newMuxPair(t)
 	s := p.a.newStreamLocked(2, false)
 	s.Begin(0)
-	keep := streamproxy.NewKeep()
+	keep := hop.NewKeep(nil)
 	s.SetRetention(keep)
 	if _, err := s.Write(bytes.Repeat([]byte("x"), 3*wire.MuxMaxData)); err != nil {
 		t.Fatal(err)
@@ -660,7 +660,7 @@ func TestMuxResendsKeptBuffers(t *testing.T) {
 	p := newMuxPair(t)
 	old := p.a.newStreamLocked(2, false)
 	old.Begin(0)
-	keep := streamproxy.NewKeep()
+	keep := hop.NewKeep(nil)
 	old.SetRetention(keep)
 	payload := bytes.Repeat([]byte("kept"), wire.MuxMaxData/4)
 	if _, err := old.Write(payload); err != nil {

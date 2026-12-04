@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -32,14 +32,11 @@ import (
 // it already has.
 //
 // An end keeps what it sent until the far end delivered it, at most a TCP
-// send buffer (Keep). Nothing else along the chain keeps bytes, and one
+// send buffer (hop.Keep). Nothing else along the chain keeps bytes, and one
 // connection never waits on another's.
 const (
-	// defaultSendBuffer is an end's send buffer where the kernel's largest is
-	// unknown.
-	defaultSendBuffer = 64 << 20
-	rebuildMin        = 200 * time.Millisecond
-	rebuildMax        = 2 * time.Second
+	rebuildMin = 200 * time.Millisecond
+	rebuildMax = 2 * time.Second
 )
 
 // An end without a working chain this long resets the connection.
@@ -100,311 +97,43 @@ func ResponseError(status byte) error {
 	}
 }
 
-// Hop is a stream carrying a session's chain.
-type Hop interface {
-	Conn
-	io.ReaderFrom
-	// Begin starts session accounting: send is the session offset of the next
-	// byte written.
-	Begin(send uint64)
-	// DeliverLocal reports what this hop's reader consumed as delivered;
-	// SetDelivered reports a relay's far end instead.
-	DeliverLocal()
-	SetDelivered(e uint64)
-	// PeerDelivered is how far the far end delivered what this hop sends.
-	PeerDelivered() uint64
-	OnDelivered(notify func())
-	// PeerEnded reports that the far end delivered all this hop sent, its end
-	// included. Done is closed once the hop failed or finished.
-	PeerEnded() bool
-	Done() <-chan struct{}
-	// SetRetention keeps every byte sent from now on in k. Leftover returns
-	// what a ReadFrom read but did not send.
-	SetRetention(k *Keep)
-	Leftover() []byte
-	// Ended reports, after io.EOF, that the direction ended; Aborted that the
-	// peer reset the connection.
-	Ended() bool
-	Aborted() bool
-	Abort()
-	AbortSession()
-}
-
-// Keep holds the bytes an end sent from the other end's delivered offset. It
-// owns each chunk's buffer, if any, until it drops the chunk; at is where the
-// chunk starts in its buffer's Data.
-//
-// It is the connection's send buffer: once the end acknowledged bytes to its
-// socket, delivering them is the network's, and this end alone holds them
-// until the far end delivered them. As a TCP send buffer, it holds at most
-// the kernel's largest; the end reads its socket no further while it is full.
-type Keep struct {
-	mu     sync.Mutex
-	chunks [][]byte
-	owners []*packetbuf.Buffer
-	at     []int
-	base   uint64
-	end    uint64
-	closed bool
-	limit  uint64
-	wake   chan struct{} // closed when bytes are released
-	budget *retained     // the Agent's total, or nil
-}
-
-func NewKeep() *Keep { return &Keep{limit: SendBuffer(), wake: make(chan struct{})} }
-
-// Wait returns the room left in the end's send buffer once it is at least
-// need bytes.
-func (k *Keep) Wait(ctx context.Context, need int) (int, error) {
-	for {
-		k.mu.Lock()
-		if k.closed {
-			k.mu.Unlock()
-			return math.MaxInt, nil
-		}
-		held := k.end - k.base
-		wake := k.wake
-		k.mu.Unlock()
-		var shared <-chan struct{}
-		if held+uint64(need) <= k.limit {
-			room, changed := k.budget.room(held, need)
-			if changed == nil {
-				return int(min(room, k.limit-held, math.MaxInt)), nil
-			}
-			shared = changed
-		}
-		select {
-		case <-wake:
-		case <-shared:
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		}
-	}
-}
-
-// wakeLocked lets writers waiting for room check again.
-func (k *Keep) wakeLocked() {
-	close(k.wake)
-	k.wake = make(chan struct{})
-}
-
-// Add appends data, which must not change afterwards, and becomes an owner of
-// its buffer (nil when data is not pooled), where data starts at owner.Data[at].
-func (k *Keep) Add(data []byte, owner *packetbuf.Buffer, at int) {
-	if len(data) == 0 {
-		return
-	}
-	k.mu.Lock()
-	if !k.closed {
-		owner.Retain()
-		k.chunks = append(k.chunks, data)
-		k.owners = append(k.owners, owner)
-		k.at = append(k.at, at)
-		k.end += uint64(len(data))
-		k.budget.add(len(data))
-	}
-	k.mu.Unlock()
-}
-
-// retained totals the bytes an Agent's ends keep and bounds them together by
-// one send buffer, as the kernel bounds what all its TCP sockets hold: while
-// the total is below the limit an end keeps what its own buffer allows, and
-// above it only an end that holds less than its equal share keeps more. Ends
-// whose receivers stopped thus cannot grow, and no end waits on them for more
-// than its share.
-type retained struct {
-	bytes atomic.Uint64
-	mu    sync.Mutex
-	ends  int
-	limit uint64        // zero until first used: SendBuffer
-	wake  chan struct{} // closed when bytes are released or an end leaves
-}
-
-func (r *retained) add(n int) {
-	if r != nil {
-		r.bytes.Add(uint64(n))
-	}
-}
-
-func (r *retained) release(n uint64) {
-	if r != nil && n > 0 {
-		r.bytes.Add(-n)
-		r.mu.Lock()
-		r.wakeLocked()
-		r.mu.Unlock()
-	}
-}
-
-func (r *retained) total() uint64 { return r.bytes.Load() }
-
-func (r *retained) wakeLocked() {
-	if r.wake != nil {
-		close(r.wake)
-		r.wake = nil
-	}
-}
-
-// join and leave count the ends that share the bound.
-func (r *retained) join() {
-	if r != nil {
-		r.mu.Lock()
-		r.ends++
-		r.mu.Unlock()
-	}
-}
-
-func (r *retained) leave() {
-	if r != nil {
-		r.mu.Lock()
-		r.ends--
-		r.wakeLocked()
-		r.mu.Unlock()
-	}
-}
-
-// room reports how many more bytes an end that keeps held may keep, when that
-// is at least need, and otherwise a channel closed when it may have changed.
-func (r *retained) room(held uint64, need int) (uint64, <-chan struct{}) {
-	if r == nil {
-		return math.MaxUint64, nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.limit == 0 {
-		r.limit = SendBuffer()
-	}
-	room := uint64(0)
-	if total := r.bytes.Load(); total < r.limit {
-		room = r.limit - total
-	}
-	if share := r.limit / uint64(max(r.ends, 1)); share > held {
-		room = max(room, share-held)
-	}
-	if held == 0 {
-		// An end that holds nothing always keeps its first bytes.
-		room = max(room, uint64(need))
-	}
-	if room >= uint64(need) {
-		return room, nil
-	}
-	if r.wake == nil {
-		r.wake = make(chan struct{})
-	}
-	return 0, r.wake
-}
-
-// Release drops what the other end delivered.
-func (k *Keep) Release(delivered uint64) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	limit := min(delivered, k.end)
-	if limit <= k.base {
-		return
-	}
-	released := limit - k.base
-	for len(k.chunks) > 0 && k.base+uint64(len(k.chunks[0])) <= limit {
-		k.base += uint64(len(k.chunks[0]))
-		k.owners[0].Release()
-		k.chunks[0], k.owners[0] = nil, nil
-		k.chunks, k.owners, k.at = k.chunks[1:], k.owners[1:], k.at[1:]
-	}
-	if len(k.chunks) > 0 && limit > k.base {
-		k.chunks[0] = k.chunks[0][limit-k.base:]
-		k.at[0] += int(limit - k.base)
-		k.base = limit
-	}
-	k.budget.release(released)
-	k.wakeLocked()
-}
-
-// Kept is a chunk of kept bytes, which start at Owner.Data[At], or Owner is
-// nil.
-type Kept struct {
-	Data  []byte
-	Owner *packetbuf.Buffer
-	At    int
-}
-
-// From returns the kept bytes from offset on, without copying, and owns
-// their buffers for the caller, which releases them once it is done.
-func (k *Keep) From(offset uint64) ([]Kept, bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if offset < k.base || offset > k.end {
-		return nil, false
-	}
-	var out []Kept
-	position := k.base
-	for i, chunk := range k.chunks {
-		if offset < position+uint64(len(chunk)) {
-			skip := max(offset, position) - position
-			k.owners[i].Retain()
-			out = append(out, Kept{chunk[skip:], k.owners[i], k.at[i] + int(skip)})
-		}
-		position += uint64(len(chunk))
-	}
-	return out, true
-}
-
-func (k *Keep) bounds() (base, end uint64) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return k.base, k.end
-}
-
-func (k *Keep) close() {
-	k.mu.Lock()
-	if !k.closed {
-		k.closed = true
-		k.budget.release(k.end - k.base)
-		packetbuf.ReleaseAll(k.owners)
-		k.chunks, k.owners, k.at = nil, nil, nil
-		k.base = k.end
-		k.wakeLocked()
-		k.budget.leave()
-	}
-	k.mu.Unlock()
-}
-
 // Counters totals session events for an Agent's report.
 type Counters struct {
 	HopFailures    atomic.Uint64 // chains an end saw fail or reset
 	Rebuilds       atomic.Uint64 // chains the ingress opened after one failed
 	ReplayRequests atomic.Uint64 // replay requests the egress sent
-	retained       retained      // bytes the ends keep
+	retained       hop.Budget    // bytes the ends keep
 }
 
 // Retained reports the bytes the Agent's ends keep now.
-func (c *Counters) Retained() uint64 { return c.retained.total() }
+func (c *Counters) Retained() uint64 { return c.retained.Total() }
 
 // SetRetainedLimit bounds the total bytes retained across all session ends.
 func (c *Counters) SetRetainedLimit(limit uint64) {
 	if c == nil || limit == 0 {
 		return
 	}
-	c.retained.mu.Lock()
-	c.retained.limit = limit
-	c.retained.mu.Unlock()
+	c.retained.SetLimit(limit)
 }
 
 // OpenChain opens a chain of generation gen whose downstream bytes start at
 // down and upstream bytes at up.
 // It returns the offset from which the chain carries the downstream bytes:
 // what the egress has read when it told, or down.
-type OpenChain func(ctx context.Context, gen uint32, down, up uint64) (Hop, uint64, error)
+type OpenChain func(ctx context.Context, gen uint32, down, up uint64) (hop.Hop, uint64, error)
 
 type openingHopKey struct{}
 
 // TrackOpeningHop makes a rebuilding end able to reset its new hop while
 // the chain handshake is waiting for the egress's answer.
-func TrackOpeningHop(ctx context.Context, hop Hop) bool {
-	track, ok := ctx.Value(openingHopKey{}).(func(Hop) bool)
-	return !ok || track(hop)
+func TrackOpeningHop(ctx context.Context, h hop.Hop) bool {
+	track, ok := ctx.Value(openingHopKey{}).(func(hop.Hop) bool)
+	return !ok || track(h)
 }
 
 // WatchOpeningUpstream forwards a hop failure during a relay's downstream
 // handshake, before RelayHops can take over.
-func WatchOpeningUpstream(up, down Hop) func() {
+func WatchOpeningUpstream(up, down hop.Hop) func() {
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
@@ -438,17 +167,17 @@ type End struct {
 	open      OpenChain        // ingress
 	askReplay func(gen uint32) // egress
 	counters  *Counters
-	keep      *Keep
+	keep      *hop.Keep
 
 	mu   sync.Mutex
 	cond *sync.Cond
 	// hop is the write-side chain, published once any kept bytes were resent;
 	// inHop is the read-side chain, published as soon as the chain handshake
 	// completes so incoming reads never wait behind outgoing resend backpressure.
-	hop   Hop
-	inHop Hop
+	hop   hop.Hop
+	inHop hop.Hop
 	// replacement is a hop being opened or replayed before write installation.
-	replacement Hop
+	replacement hop.Hop
 	gen         uint32
 	nextGen     uint32
 	in          uint64 // session offset where the hop's received bytes start
@@ -504,17 +233,11 @@ func (e *End) DebugState() string {
 
 func newEnd(parent context.Context, counters *Counters) *End {
 	ctx, cancel := context.WithCancel(parent)
-	e := &End{ctx: ctx, cancel: cancel, keep: NewKeep(), counters: counters}
+	var budget *hop.Budget
 	if counters != nil {
-		counters.retained.mu.Lock()
-		lim := counters.retained.limit
-		counters.retained.mu.Unlock()
-		if lim > 0 && lim < e.keep.limit {
-			e.keep.limit = lim
-		}
-		e.keep.budget = &counters.retained
-		e.keep.budget.join()
+		budget = &counters.retained
 	}
+	e := &End{ctx: ctx, cancel: cancel, keep: hop.NewKeep(budget), counters: counters}
 	e.cond = sync.NewCond(&e.mu)
 	return e
 }
@@ -535,7 +258,7 @@ func StartIngress(ctx context.Context, open OpenChain, counters *Counters) (*End
 }
 
 // NewEgress serves a session's first chain, answered already.
-func NewEgress(parent context.Context, hop Hop, askReplay func(gen uint32), counters *Counters) *End {
+func NewEgress(parent context.Context, hop hop.Hop, askReplay func(gen uint32), counters *Counters) *End {
 	e := newEnd(parent, counters)
 	e.askReplay = askReplay
 	e.mu.Lock()
@@ -546,7 +269,7 @@ func NewEgress(parent context.Context, hop Hop, askReplay func(gen uint32), coun
 
 // useReadLocked installs hop as the session's read-side chain starting at in
 // and begins outgoing accounting at out before any kept bytes are resent.
-func (e *End) useReadLocked(hop Hop, out, in uint64) {
+func (e *End) useReadLocked(hop hop.Hop, out, in uint64) {
 	// An end, not a relay, from its first acknowledgement on.
 	hop.DeliverLocal()
 	hop.Begin(out)
@@ -563,38 +286,34 @@ func (e *End) useReadLocked(hop Hop, out, in uint64) {
 		e.orphanTimer = nil
 	}
 	if !e.readDL.IsZero() {
-		if dl, ok := hop.(interface{ SetReadDeadline(time.Time) error }); ok {
-			_ = dl.SetReadDeadline(e.readDL)
-		}
+		_ = hop.SetReadDeadline(e.readDL)
 	}
 	e.cond.Broadcast()
 }
 
 // useWriteLocked publishes hop as the session's write-side chain after any
 // kept bytes were resent.
-func (e *End) useWriteLocked(hop Hop) {
+func (e *End) useWriteLocked(hop hop.Hop) {
 	hop.SetRetention(e.keep)
 	// What the chain delivered before it was in use, as of the bytes sent
 	// again on it, frees room for a writer waiting on a full send buffer.
 	e.keep.Release(hop.PeerDelivered())
 	e.hop = hop
 	if !e.writeDL.IsZero() {
-		if dl, ok := hop.(interface{ SetWriteDeadline(time.Time) error }); ok {
-			_ = dl.SetWriteDeadline(e.writeDL)
-		}
+		_ = hop.SetWriteDeadline(e.writeDL)
 	}
 	e.cond.Broadcast()
 }
 
 // useLocked makes hop the session's initial chain; its received bytes start at in.
-func (e *End) useLocked(hop Hop, out, in uint64) {
+func (e *End) useLocked(hop hop.Hop, out, in uint64) {
 	e.useReadLocked(hop, out, in)
 	e.useWriteLocked(hop)
 }
 
 // resend writes the kept bytes hop lacks starting at out. It runs without the
 // lock: the writes wait for the hop's acknowledgements.
-func (e *End) resend(hop Hop, out uint64) error {
+func (e *End) resend(h hop.Hop, out uint64) error {
 	chunks, ok := e.keep.From(out)
 	if !ok {
 		return ErrUnknownSession
@@ -605,18 +324,15 @@ func (e *End) resend(hop Hop, out uint64) error {
 		}
 	}()
 	// A hop that can sends the kept buffers themselves instead of copies.
-	kept, _ := hop.(interface{ WriteKept(Kept) (bool, error) })
 	for _, chunk := range chunks {
-		if kept != nil {
-			sent, err := kept.WriteKept(chunk)
-			if err != nil {
-				return err
-			}
-			if sent {
-				continue
-			}
+		sent, err := h.WriteKept(chunk)
+		if err != nil {
+			return err
 		}
-		if _, err := hop.Write(chunk.Data); err != nil {
+		if sent {
+			continue
+		}
+		if _, err := h.Write(chunk.Data); err != nil {
 			return err
 		}
 	}
@@ -627,7 +343,7 @@ func (e *End) resend(hop Hop, out uint64) error {
 // up, which this end kept, and its downstream bytes start at down, or with at
 // at what this end has read. answer sends the chain's response with that
 // offset before any byte is resent.
-func (e *End) Accept(hop Hop, gen uint32, down, up uint64, at bool, answer func(from uint64) error) error {
+func (e *End) Accept(hop hop.Hop, gen uint32, down, up uint64, at bool, answer func(from uint64) error) error {
 	e.mu.Lock()
 	if e.done {
 		e.mu.Unlock()
@@ -637,7 +353,7 @@ func (e *End) Accept(hop Hop, gen uint32, down, up uint64, at bool, answer func(
 		e.mu.Unlock()
 		return ErrStaleGen
 	}
-	if base, end := e.keep.bounds(); up < base || up > end {
+	if base, end := e.keep.Bounds(); up < base || up > end {
 		e.mu.Unlock()
 		return ErrStaleGen
 	}
@@ -785,7 +501,7 @@ func (e *End) Gen() uint32 {
 
 // failLocked drops a failed chain: the ingress builds the next one, the
 // egress asks the ingress for it.
-func (e *End) failLocked(hop Hop) {
+func (e *End) failLocked(hop hop.Hop) {
 	if e.done || (hop != e.hop && hop != e.inHop) {
 		return
 	}
@@ -829,7 +545,7 @@ func (e *End) rebuild() {
 		}
 		e.nextGen = max(e.nextGen, e.gen) + 1
 		gen := e.nextGen
-		down, _ := e.keep.bounds()
+		down, _ := e.keep.Bounds()
 		up := e.read
 		e.mu.Unlock()
 		ctx, cancel := context.WithTimeout(e.ctx, ConnectTimeout)
@@ -946,7 +662,7 @@ func (e *End) rebuild() {
 	}
 }
 
-func (e *End) trackOpeningHop(hop Hop) bool {
+func (e *End) trackOpeningHop(hop hop.Hop) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.done {
@@ -1001,10 +717,7 @@ func (e *End) HasUnread() bool {
 	if hop == nil {
 		return false
 	}
-	if b, ok := hop.(interface{ Buffered() int }); ok {
-		return b.Buffered() > 0
-	}
-	return false
+	return hop.Buffered() > 0
 }
 
 func (e *End) SetReadDeadline(t time.Time) error {
@@ -1024,9 +737,7 @@ func (e *End) SetReadDeadline(t time.Time) error {
 	hop := e.inHop
 	e.mu.Unlock()
 	if hop != nil {
-		if dl, ok := hop.(interface{ SetReadDeadline(time.Time) error }); ok {
-			return dl.SetReadDeadline(t)
-		}
+		return hop.SetReadDeadline(t)
 	}
 	return nil
 }
@@ -1048,15 +759,13 @@ func (e *End) SetWriteDeadline(t time.Time) error {
 	hop := e.hop
 	e.mu.Unlock()
 	if hop != nil {
-		if dl, ok := hop.(interface{ SetWriteDeadline(time.Time) error }); ok {
-			return dl.SetWriteDeadline(t)
-		}
+		return hop.SetWriteDeadline(t)
 	}
 	return nil
 }
 
 // current waits for a chain; it returns nil once the session ended.
-func (e *End) current() Hop {
+func (e *End) current() hop.Hop {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for !e.done && e.hop == nil {
@@ -1093,7 +802,7 @@ func (e *End) finishLocked(err error) {
 	if e.replacement != nil && e.replacement != e.inHop && e.replacement != e.hop && err != nil {
 		e.replacement.AbortSession()
 	}
-	e.keep.close()
+	e.keep.Close()
 	if e.orphanTimer != nil {
 		e.orphanTimer.Stop()
 		e.orphanTimer = nil
@@ -1200,7 +909,7 @@ func (e *End) CloseWrite() error {
 
 // input returns the current chain and how many of its next bytes this end
 // already delivered.
-func (e *End) input() (Hop, uint64, error) {
+func (e *End) input() (hop.Hop, uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for !e.done && !e.ended && e.inHop == nil {
@@ -1232,11 +941,7 @@ func (e *End) ReadWindow() (int, error) {
 		if skip > 0 && e.discard(hop, skip) != nil {
 			continue
 		}
-		window, ok := hop.(interface{ ReadWindow() (int, error) })
-		if !ok {
-			return 64 << 10, nil
-		}
-		n, err := window.ReadWindow()
+		n, err := hop.ReadWindow()
 		if err == nil {
 			return n, nil
 		}
@@ -1272,7 +977,7 @@ func (e *End) Read(p []byte) (int, error) {
 }
 
 // discard reads bytes of a newer chain that this end already delivered.
-func (e *End) discard(hop Hop, n uint64) error {
+func (e *End) discard(hop hop.Hop, n uint64) error {
 	buf := make([]byte, min(n, 64<<10))
 	for n > 0 {
 		read, err := hop.Read(buf[:min(n, uint64(len(buf)))])
@@ -1293,7 +998,7 @@ func (e *End) discard(hop Hop, n uint64) error {
 // received accounts a read from hop. It returns io.EOF when the direction
 // ended and the reset when the connection was; a failed chain returns nil, so
 // the caller reads the next one.
-func (e *End) received(hop Hop, n int, err error) error {
+func (e *End) received(hop hop.Hop, n int, err error) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// Bytes of a chain that was just replaced still reached the caller.
@@ -1343,17 +1048,17 @@ func (e *End) Close() error {
 		})
 		defer drainTimer.Stop()
 
-		var watched Hop
+		var watched hop.Hop
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		for !e.done {
-			_, end := e.keep.bounds()
+			_, end := e.keep.Bounds()
 			if e.eof && e.ended && e.hop != nil && e.hop.PeerDelivered() > end {
 				break
 			}
-			if hop := e.hop; hop != nil && hop != watched {
-				watched = hop
-				go func(h Hop) {
+			if current := e.hop; current != nil && current != watched {
+				watched = current
+				go func(h hop.Hop) {
 					select {
 					case <-h.Done():
 						e.mu.Lock()
@@ -1363,7 +1068,7 @@ func (e *End) Close() error {
 						e.mu.Unlock()
 					case <-e.ctx.Done():
 					}
-				}(hop)
+				}(current)
 			}
 			e.cond.Wait()
 		}
@@ -1457,9 +1162,9 @@ func (r *onceReader) ReadInto(dst io.Writer) (int, error) {
 // session state: it passes on what the far ends delivered, and a reset of the
 // connection resets it on both hops. Hops that forward what they receive
 // (RelayTo) pass the bytes on without copying them.
-func RelayHops(ctx context.Context, up, down Hop) error {
+func RelayHops(ctx context.Context, up, down hop.Hop) error {
 	settled := make(chan struct{}, 1)
-	pass := func(to, from Hop) func() {
+	pass := func(to, from hop.Hop) func() {
 		return func() {
 			to.SetDelivered(from.PeerDelivered())
 			select {
@@ -1482,13 +1187,9 @@ func RelayHops(ctx context.Context, up, down Hop) error {
 		down.Abort()
 	}
 	errs := make(chan error, 2)
-	copyTo := func(dst, src Hop) {
+	copyTo := func(dst, src hop.Hop) {
 		var err error
-		if relay, ok := src.(interface{ RelayTo(Hop) (int64, error) }); ok {
-			_, err = relay.RelayTo(dst)
-		} else {
-			_, err = relayCopy(dst, src)
-		}
+		_, err = src.RelayTo(dst)
 		if err == nil {
 			err = dst.CloseWrite()
 		}

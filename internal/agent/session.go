@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -53,7 +54,7 @@ type relayChain struct {
 	request  streamproxy.Request
 	upstream model.ID
 	next     model.ID
-	up, down streamproxy.Hop
+	up, down hop.Hop
 }
 
 type egressSession struct {
@@ -190,7 +191,7 @@ func (r *DataPlane) startIngress(ctx context.Context, request streamproxy.Reques
 	request.Conn = streamproxy.NewSessionID()
 	key := sessionKey{request.Network, request.Source, request.Conn}
 	entry := &ingressSession{request: request}
-	end, err := streamproxy.StartIngress(ctx, func(ctx context.Context, gen uint32, down, up uint64) (streamproxy.Hop, uint64, error) {
+	end, err := streamproxy.StartIngress(ctx, func(ctx context.Context, gen uint32, down, up uint64) (hop.Hop, uint64, error) {
 		chain := request
 		chain.Gen, chain.Down, chain.Up, chain.At = gen, down, up, gen > 0
 		// The attempt's first hop is the session's: a route away from it
@@ -222,7 +223,7 @@ func (r *DataPlane) startIngress(ctx context.Context, request streamproxy.Reques
 // over TCP, the chain cannot continue. An Edge without a Link yet is retried.
 // openChain opens the next hop of a chain and returns it with the offset from
 // which it carries the downstream bytes: the egress's answer to At, or Down.
-func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, upstream model.ID, upstreamHop streamproxy.Hop) (streamproxy.Hop, model.ID, uint64, error) {
+func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, upstream model.ID, upstreamHop hop.Hop) (hop.Hop, model.ID, uint64, error) {
 	state := r.state.Load()
 	if state == nil {
 		return nil, "", 0, net.ErrClosed
@@ -241,33 +242,28 @@ func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, 
 		}
 		return nil, "", 0, errNoCarriage
 	}
-	s, err := state.edges.OpenStream(ctx, request.Network, next)
+	h, err := state.edges.OpenStream(ctx, request.Network, next)
 	if err != nil {
 		return nil, "", 0, err
 	}
-	hop, ok := s.(streamproxy.Hop)
-	if !ok {
-		s.Close()
-		return nil, "", 0, streamproxy.ErrLegacy
-	}
-	if !streamproxy.TrackOpeningHop(ctx, hop) {
+	if !streamproxy.TrackOpeningHop(ctx, h) {
 		return nil, "", 0, net.ErrClosed
 	}
 	if upstreamHop != nil {
-		defer streamproxy.WatchOpeningUpstream(upstreamHop, hop)()
+		defer streamproxy.WatchOpeningUpstream(upstreamHop, h)()
 	}
 	request.Hops--
 	from := request.Down
-	err = streamproxy.During(ctx, hop, func() error {
-		if err := streamproxy.WriteRequest(hop, request); err != nil {
+	err = streamproxy.During(ctx, h, func() error {
+		if err := streamproxy.WriteRequest(h, request); err != nil {
 			return err
 		}
 		var response [wire.ProxyOKAtSize]byte
-		if _, err := io.ReadFull(hop, response[:1]); err != nil {
+		if _, err := io.ReadFull(h, response[:1]); err != nil {
 			return err
 		}
 		if response[0] == wire.ProxyOKAt && request.At {
-			if _, err := io.ReadFull(hop, response[1:]); err != nil {
+			if _, err := io.ReadFull(h, response[1:]); err != nil {
 				return err
 			}
 			from = binary.BigEndian.Uint64(response[1:])
@@ -279,13 +275,13 @@ func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, 
 		return streamproxy.ResponseError(response[0])
 	})
 	if err != nil {
-		if hop.Aborted() {
+		if h.Aborted() {
 			return nil, "", 0, streamproxy.ErrSessionReset
 		}
-		hop.Abort()
+		h.Abort()
 		return nil, "", 0, err
 	}
-	return hop, next, from, nil
+	return h, next, from, nil
 }
 
 // chainAnswer is a chain's success response: with the egress's offset when
@@ -343,10 +339,9 @@ func refuse(ctx context.Context, s streamproxy.Conn, status byte) {
 
 // acceptChain serves a chain from remote: it relays it toward the egress, or
 // is the egress. It returns when the chain ends.
-func (r *DataPlane) acceptChain(parent, ctx context.Context, network, remote model.ID, s streamproxy.Conn, request streamproxy.Request) {
-	hop, ok := s.(streamproxy.Hop)
+func (r *DataPlane) acceptChain(parent, ctx context.Context, network, remote model.ID, s hop.Hop, request streamproxy.Request) {
 	state := r.state.Load()
-	if !ok || state == nil {
+	if state == nil {
 		refuse(ctx, s, wire.ProxyRefused)
 		return
 	}
@@ -356,42 +351,42 @@ func (r *DataPlane) acceptChain(parent, ctx context.Context, network, remote mod
 		return
 	}
 	if local {
-		r.acceptEgress(parent, ctx, network, remote, hop, request)
+		r.acceptEgress(parent, ctx, network, remote, s, request)
 		return
 	}
-	down, next, from, err := r.openChain(ctx, request, remote, hop)
+	down, next, from, err := r.openChain(ctx, request, remote, s)
 	if err != nil {
 		if errors.Is(err, streamproxy.ErrSessionReset) {
-			hop.AbortSession()
+			s.AbortSession()
 			return
 		}
 		refuse(ctx, s, chainStatus(err))
 		return
 	}
-	if err := streamproxy.During(ctx, hop, func() error {
-		_, err := hop.Write(chainAnswer(request, from))
+	if err := streamproxy.During(ctx, s, func() error {
+		_, err := s.Write(chainAnswer(request, from))
 		return err
 	}); err != nil {
-		if hop.Aborted() {
+		if s.Aborted() {
 			down.AbortSession()
 		} else {
 			down.Abort()
 		}
 		return
 	}
-	hop.Begin(request.Up)
+	s.Begin(request.Up)
 	down.Begin(from)
-	c := &relayChain{request: request, upstream: remote, next: next, up: hop, down: down}
+	c := &relayChain{request: request, upstream: remote, next: next, up: s, down: down}
 	r.sessions.mu.Lock()
 	r.sessions.relays[c] = struct{}{}
 	r.sessions.mu.Unlock()
-	streamproxy.RelayHops(parent, hop, down)
+	streamproxy.RelayHops(parent, s, down)
 	r.sessions.mu.Lock()
 	delete(r.sessions.relays, c)
 	r.sessions.mu.Unlock()
 }
 
-func (r *DataPlane) acceptEgress(parent, ctx context.Context, network, remote model.ID, hop streamproxy.Hop, request streamproxy.Request) {
+func (r *DataPlane) acceptEgress(parent, ctx context.Context, network, remote model.ID, hop hop.Hop, request streamproxy.Request) {
 	key := sessionKey{network, request.Source, request.Conn}
 	r.sessions.mu.Lock()
 	now := time.Now()

@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/routing"
-	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -479,7 +479,7 @@ func TestTCPSessionStalledConnectionsDoNotBlockOthers(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 		return stopped
 	})
-	if limit := 2 * streamproxy.SendBuffer(); held > limit {
+	if limit := 2 * hop.SendBuffer(); held > limit {
 		t.Fatalf("the stalled connections keep %d bytes, more than their send buffers' %d", held, limit)
 	}
 

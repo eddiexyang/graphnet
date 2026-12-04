@@ -3,12 +3,12 @@ package edge
 import (
 	"context"
 
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/streamproxy"
 )
 
-type StreamHandler func(context.Context, model.ID, model.ID, streamproxy.Conn)
+type StreamHandler func(context.Context, model.ID, model.ID, hop.Hop)
 
 // EnableStreams is called before this Manager is published to the dataplane.
 func (m *Manager) EnableStreams(handler StreamHandler) {
@@ -146,7 +146,7 @@ func (m *Manager) ResumeAvailable(network, remote model.ID) bool {
 
 // OpenStream starts a stream on the Edge's current Link. It sends nothing until
 // the caller writes, and never dials, handshakes or probes candidates.
-func (m *Manager) OpenStream(ctx context.Context, network, remote model.ID) (streamproxy.Conn, error) {
+func (m *Manager) OpenStream(ctx context.Context, network, remote model.ID) (hop.Hop, error) {
 	m.mu.Lock()
 	g := m.edges[key{network, remote}]
 	m.mu.Unlock()
@@ -163,16 +163,12 @@ func (m *Manager) acceptMuxStream(g *Edge, s *muxStream) {
 	m.acceptConnStream(g, s)
 }
 
-func (m *Manager) acceptConnStream(g *Edge, s streamproxy.Conn) {
+func (m *Manager) acceptConnStream(g *Edge, s hop.Hop) {
 	m.mu.Lock()
 	handler := m.streamHandler
 	if handler == nil || m.closed {
 		m.mu.Unlock()
-		if aborter, ok := s.(interface{ Abort() }); ok {
-			aborter.Abort()
-		} else {
-			_ = s.Close()
-		}
+		s.Abort()
 		return
 	}
 	m.wg.Add(1)

@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/hop"
 )
 
 type replacementResetHop struct {
@@ -64,7 +66,7 @@ func TestAbortReachesReplacingHop(t *testing.T) {
 				replacement.writing = make(chan struct{})
 				unblock()
 			}
-			end, err := StartIngress(t.Context(), func(_ context.Context, gen uint32, _, _ uint64) (Hop, uint64, error) {
+			end, err := StartIngress(t.Context(), func(_ context.Context, gen uint32, _, _ uint64) (hop.Hop, uint64, error) {
 				if gen == 0 {
 					return first, 0, nil
 				}
@@ -104,7 +106,7 @@ func TestAbortReachesReplacingHop(t *testing.T) {
 func TestAbortReachesUnansweredOpening(t *testing.T) {
 	first, opening := newReplacementResetHop(), newReplacementResetHop()
 	waiting := make(chan struct{})
-	end, err := StartIngress(t.Context(), func(ctx context.Context, gen uint32, _, _ uint64) (Hop, uint64, error) {
+	end, err := StartIngress(t.Context(), func(ctx context.Context, gen uint32, _, _ uint64) (hop.Hop, uint64, error) {
 		if gen == 0 {
 			return first, 0, nil
 		}
@@ -171,13 +173,13 @@ func TestWatchOpeningUpstreamForwardsTermination(t *testing.T) {
 
 type partialLeftoverHop struct {
 	chunkHop
-	keep     *Keep
+	keep     *hop.Keep
 	leftover []byte
 	failAt   int
 	written  []byte
 }
 
-func (h *partialLeftoverHop) SetRetention(k *Keep) { h.keep = k }
+func (h *partialLeftoverHop) SetRetention(k *hop.Keep) { h.keep = k }
 func (h *partialLeftoverHop) Leftover() []byte {
 	out := h.leftover
 	h.leftover = nil
@@ -213,7 +215,7 @@ func TestPartialLeftoverWriteDoesNotDuplicateBytesAndCanceledRebuildMonotonicGen
 	hop2 := &partialLeftoverHop{}
 	var gens []uint32
 	canceledOnce := false
-	end, err := StartIngress(t.Context(), func(ctx context.Context, gen uint32, _, _ uint64) (Hop, uint64, error) {
+	end, err := StartIngress(t.Context(), func(ctx context.Context, gen uint32, _, _ uint64) (hop.Hop, uint64, error) {
 		gens = append(gens, gen)
 		switch gen {
 		case 0:

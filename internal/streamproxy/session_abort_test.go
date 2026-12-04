@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/hop"
 )
 
 type abortTestHop struct {
@@ -41,9 +43,9 @@ func (h *abortTestHop) ReadFrom(io.Reader) (int64, error) {
 
 func TestReadFromEndsOnPeerSessionReset(t *testing.T) {
 	counters := &Counters{}
-	hop := newAbortTestHop(true)
+	testHop := newAbortTestHop(true)
 	replayed := make(chan struct{}, 1)
-	e := NewEgress(t.Context(), hop, func(uint32) {
+	e := NewEgress(t.Context(), testHop, func(uint32) {
 		select {
 		case replayed <- struct{}{}:
 		default:
@@ -65,9 +67,7 @@ func TestReadFromEndsOnPeerSessionReset(t *testing.T) {
 		t.Fatal("peer reset on ReadFrom requested replay instead of ending")
 	default:
 	}
-	counters.retained.mu.Lock()
-	ends := counters.retained.ends
-	counters.retained.mu.Unlock()
+	ends := counters.retained.Ends()
 	if ends != 0 {
 		t.Fatalf("retained ends = %d, want 0", ends)
 	}
@@ -75,9 +75,9 @@ func TestReadFromEndsOnPeerSessionReset(t *testing.T) {
 
 func TestCloseBeforeBothDirectionsEndedAbortsSession(t *testing.T) {
 	counters := &Counters{}
-	hop := newAbortTestHop(false)
-	end, err := StartIngress(t.Context(), func(_ context.Context, _ uint32, _, _ uint64) (Hop, uint64, error) {
-		return hop, 0, nil
+	testHop := newAbortTestHop(false)
+	end, err := StartIngress(t.Context(), func(_ context.Context, _ uint32, _, _ uint64) (hop.Hop, uint64, error) {
+		return testHop, 0, nil
 	}, counters)
 	if err != nil {
 		t.Fatal(err)
@@ -91,16 +91,14 @@ func TestCloseBeforeBothDirectionsEndedAbortsSession(t *testing.T) {
 		t.Fatal("Close before both directions ended left the session open")
 	}
 	select {
-	case reset := <-hop.finished:
+	case reset := <-testHop.finished:
 		if !reset {
-			t.Fatal("Close before both directions ended sent hop abort, want session reset")
+			t.Fatal("Close before both directions ended sent testHop abort, want session reset")
 		}
 	default:
 		t.Fatal("Close before both directions ended did not abort hop")
 	}
-	counters.retained.mu.Lock()
-	ends := counters.retained.ends
-	counters.retained.mu.Unlock()
+	ends := counters.retained.Ends()
 	if ends != 0 {
 		t.Fatalf("retained ends = %d, want 0", ends)
 	}
@@ -112,8 +110,8 @@ func TestEgressOrphanExpiresAfterFailLocked(t *testing.T) {
 	t.Cleanup(func() { orphanLifetime = prev })
 
 	counters := &Counters{}
-	hop := newAbortTestHop(false)
-	e := NewEgress(t.Context(), hop, func(uint32) {}, counters)
+	testHop := newAbortTestHop(false)
+	e := NewEgress(t.Context(), testHop, func(uint32) {}, counters)
 	defer e.Abort()
 
 	// Trigger failLocked (hop failure without peer session reset).
@@ -124,9 +122,7 @@ func TestEgressOrphanExpiresAfterFailLocked(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("egress session leaked past orphanLifetime after failLocked")
 	}
-	counters.retained.mu.Lock()
-	ends := counters.retained.ends
-	counters.retained.mu.Unlock()
+	ends := counters.retained.Ends()
 	if ends != 0 {
 		t.Fatalf("retained ends = %d, want 0", ends)
 	}
@@ -134,8 +130,8 @@ func TestEgressOrphanExpiresAfterFailLocked(t *testing.T) {
 
 func TestCloseAfterBothDirectionsEndedReleasesOnHopAbort(t *testing.T) {
 	counters := &Counters{}
-	hop := newAbortTestHop(true)
-	e := NewEgress(t.Context(), hop, func(uint32) {}, counters)
+	testHop := newAbortTestHop(true)
+	e := NewEgress(t.Context(), testHop, func(uint32) {}, counters)
 	e.keep.Add([]byte("tail-bytes"), nil, 0)
 	e.mu.Lock()
 	e.eof, e.ended = true, true
@@ -145,19 +141,17 @@ func TestCloseAfterBothDirectionsEndedReleasesOnHopAbort(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Peer resets the hop while End.Close is waiting for PeerDelivered > end.
-	hop.AbortSession()
+	testHop.AbortSession()
 
 	select {
 	case <-e.Done():
 	case <-time.After(2 * time.Second):
-		t.Fatal("End.Close leaked after both directions ended and hop aborted")
+		t.Fatal("End.Close leaked after both directions ended and testHop aborted")
 	}
 	if got := counters.Retained(); got != 0 {
 		t.Fatalf("retained bytes = %d, want 0", got)
 	}
-	counters.retained.mu.Lock()
-	ends := counters.retained.ends
-	counters.retained.mu.Unlock()
+	ends := counters.retained.Ends()
 	if ends != 0 {
 		t.Fatalf("retained ends = %d, want 0", ends)
 	}
@@ -169,8 +163,8 @@ func TestCloseAfterBothDirectionsEndedExpiresOnSilentHop(t *testing.T) {
 	t.Cleanup(func() { orphanLifetime = prev })
 
 	counters := &Counters{}
-	hop := newAbortTestHop(false)
-	e := NewEgress(t.Context(), hop, func(uint32) {}, counters)
+	testHop := newAbortTestHop(false)
+	e := NewEgress(t.Context(), testHop, func(uint32) {}, counters)
 	e.keep.Add([]byte("tail-bytes"), nil, 0)
 	e.mu.Lock()
 	e.eof, e.ended = true, true
@@ -188,9 +182,7 @@ func TestCloseAfterBothDirectionsEndedExpiresOnSilentHop(t *testing.T) {
 	if got := counters.Retained(); got != 0 {
 		t.Fatalf("retained bytes = %d, want 0", got)
 	}
-	counters.retained.mu.Lock()
-	ends := counters.retained.ends
-	counters.retained.mu.Unlock()
+	ends := counters.retained.Ends()
 	if ends != 0 {
 		t.Fatalf("retained ends = %d, want 0", ends)
 	}

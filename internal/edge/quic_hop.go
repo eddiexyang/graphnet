@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -270,7 +270,9 @@ func (g *Edge) removeQStream(l *link.Link, id uint64) {
 	g.qmu.Unlock()
 }
 
-// qhopStream implements streamproxy.Hop directly over one native bidirectional
+var _ hop.Hop = (*qhopStream)(nil)
+
+// qhopStream implements hop.Hop directly over one native bidirectional
 // QUIC stream, delegating reliability, windowing, and packet pacing to QUIC.
 type qhopStream struct {
 	g       *Edge
@@ -317,7 +319,7 @@ type qhopStream struct {
 	peerFin       bool
 	onDelivered   func()
 	leftover      []byte
-	keep          *streamproxy.Keep
+	keep          *hop.Keep
 }
 
 func newQHopStream(g *Edge, l *link.Link, sub link.Substream) *qhopStream {
@@ -501,7 +503,7 @@ func (s *qhopStream) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (s *qhopStream) RelayTo(hop streamproxy.Hop) (int64, error) {
+func (s *qhopStream) RelayTo(hop hop.Hop) (int64, error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 	var total int64
@@ -1021,7 +1023,10 @@ func (s *qhopStream) OnDelivered(notify func()) {
 	s.mu.Unlock()
 }
 
-func (s *qhopStream) SetRetention(k *streamproxy.Keep) {
+// WriteKept reports false: a QUIC stream sends copies of kept bytes.
+func (s *qhopStream) WriteKept(hop.Kept) (bool, error) { return false, nil }
+
+func (s *qhopStream) SetRetention(k *hop.Keep) {
 	s.mu.Lock()
 	s.keep = k
 	s.mu.Unlock()

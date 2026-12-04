@@ -15,9 +15,9 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/edge"
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -144,7 +144,7 @@ func TestQUICStreamsBackpressureIsolationAndPackets(t *testing.T) {
 	defer close(stalledGate)
 
 	var rxPackets atomic.Int32
-	handler := func(ctx context.Context, _ model.ID, _ model.ID, conn streamproxy.Conn) {
+	handler := func(ctx context.Context, _ model.ID, _ model.ID, conn hop.Hop) {
 		var tag [1]byte
 		if _, err := io.ReadFull(conn, tag[:]); err != nil {
 			return
@@ -257,9 +257,9 @@ func TestQUICStreamsBackpressureIsolationAndPackets(t *testing.T) {
 }
 
 func TestQUICStreamHopSessionDeliveryAndAbort(t *testing.T) {
-	serverHopCh := make(chan streamproxy.Hop, 4)
-	handler := func(ctx context.Context, _ model.ID, _ model.ID, conn streamproxy.Conn) {
-		hop, ok := conn.(streamproxy.Hop)
+	serverHopCh := make(chan hop.Hop, 4)
+	handler := func(ctx context.Context, _ model.ID, _ model.ID, conn hop.Hop) {
+		hop, ok := conn.(hop.Hop)
 		if !ok {
 			return
 		}
@@ -291,7 +291,7 @@ func TestQUICStreamHopSessionDeliveryAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hop1 := c1.(streamproxy.Hop)
+	hop1 := c1.(hop.Hop)
 	if _, err := hop1.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestQUICStreamHopSessionDeliveryAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hop2 := c2.(streamproxy.Hop)
+	hop2 := c2.(hop.Hop)
 	if _, err := hop2.Write([]byte{2}); err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func TestQUICStreamHopSessionDeliveryAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hop3 := c3.(streamproxy.Hop)
+	hop3 := c3.(hop.Hop)
 	if _, err := hop3.Write([]byte{3}); err != nil {
 		t.Fatal(err)
 	}

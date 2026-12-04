@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
@@ -579,7 +580,7 @@ func (c *flowConn) ReadInto(dst io.Writer) (int, error) {
 	return n, err
 }
 
-func (r *DataPlane) acceptTCP(parent context.Context, network, remote model.ID, s streamproxy.Conn) {
+func (r *DataPlane) acceptTCP(parent context.Context, network, remote model.ID, s hop.Hop) {
 	ctx, cancel := context.WithTimeout(parent, streamproxy.ConnectTimeout)
 	defer cancel()
 	var target streamproxy.Conn

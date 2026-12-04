@@ -14,9 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -841,7 +841,9 @@ func signal(c chan struct{}) {
 	}
 }
 
-// muxStream implements streamproxy.Conn over an Edge's Links.
+var _ hop.Hop = (*muxStream)(nil)
+
+// muxStream is a stream over an Edge's Links, carried in mux frames.
 type muxStream struct {
 	m       *mux
 	id      uint64
@@ -891,7 +893,7 @@ type muxStream struct {
 	writeExp  chan struct{}
 	writeChg  chan struct{}
 
-	// A TCP session hop; see streamproxy.Hop. Its session offsets count from
+	// A TCP session hop; see hop.Hop. Its session offsets count from
 	// sendStart at this stream's offset sendMark.
 	session       bool
 	sendStart     uint64
@@ -905,7 +907,7 @@ type muxStream struct {
 	peerEnd       bool
 	peerAborted   bool
 	leftover      []byte
-	keep          *streamproxy.Keep
+	keep          *hop.Keep
 	progress      time.Time // when sent frames last saw an acknowledgement
 }
 
@@ -1221,7 +1223,7 @@ const keptExclusive = time.Second
 // them: their old frame header precedes them there, and is rewritten for this
 // stream once only the keep and the caller own the buffer. It reports false
 // when it cannot, and the caller copies the bytes.
-func (s *muxStream) WriteKept(kept streamproxy.Kept) (bool, error) {
+func (s *muxStream) WriteKept(kept hop.Kept) (bool, error) {
 	if kept.Owner == nil || kept.At < wire.MuxDataHeader || len(kept.Data) == 0 || len(kept.Data) > wire.MuxMaxData || kept.At+len(kept.Data) > len(kept.Owner.Data) {
 		return false, nil
 	}
@@ -1494,7 +1496,7 @@ func (s *muxStream) TakeChunk() ([]byte, *packetbuf.Buffer, error) {
 // not in such a buffer are copied. s opens its window by what to queued, so
 // the relay holds no more than its streams' windows. It returns at s's end;
 // the caller ends to's direction.
-func (s *muxStream) RelayTo(hop streamproxy.Hop) (int64, error) {
+func (s *muxStream) RelayTo(hop hop.Hop) (int64, error) {
 	to, ok := hop.(*muxStream)
 	if !ok {
 		m := s.m
@@ -1766,7 +1768,7 @@ func (s *muxStream) errOr(fallback error) error {
 func (s *muxStream) Bytes() (rx, tx uint64) { return s.rx.Load(), s.tx.Load() }
 
 // Begin starts a session hop's accounting: send is the session offset of the
-// next byte written. See streamproxy.Hop.
+// next byte written. See hop.Hop.
 func (s *muxStream) Begin(send uint64) {
 	s.m.mu.Lock()
 	defer s.m.mu.Unlock()
@@ -1845,7 +1847,7 @@ func (s *muxStream) OnDelivered(notify func()) {
 	s.m.mu.Unlock()
 }
 
-func (s *muxStream) SetRetention(k *streamproxy.Keep) {
+func (s *muxStream) SetRetention(k *hop.Keep) {
 	s.m.mu.Lock()
 	s.keep = k
 	s.m.mu.Unlock()

@@ -1,8 +1,9 @@
 package agent
 
 import (
-	"github.com/eddiexyang/graphnet/internal/model"
 	"reflect"
+
+	"github.com/eddiexyang/graphnet/internal/model"
 )
 
 // Idle resource/RTT samples and user-data counters ride on the periodic

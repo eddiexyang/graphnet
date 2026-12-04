@@ -86,7 +86,7 @@ type accessLink struct {
 	writeTCP  func(*stack.PacketBuffer) error
 }
 
-// Native TUN writes consume packet slices synchronously. Keep the stack's
+// Native TUN writes consume packet slices synchronously. hop.Keep the stack's
 // reference through the callback instead of cloning it into a goroutine queue.
 // Non-native access adapters retain channel's existing queued output.
 func (l *accessLink) WritePackets(packets stack.PacketBufferList) (int, tcpip.Error) {

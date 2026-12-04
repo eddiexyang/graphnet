@@ -1,10 +1,11 @@
 package agent
 
 import (
-	"github.com/eddiexyang/graphnet/internal/routing"
-	"github.com/eddiexyang/graphnet/internal/testutil"
 	"reflect"
 	"testing"
+
+	"github.com/eddiexyang/graphnet/internal/routing"
+	"github.com/eddiexyang/graphnet/internal/testutil"
 )
 
 func TestDiscoveryRevisionKeepsLiveRoutes(t *testing.T) {

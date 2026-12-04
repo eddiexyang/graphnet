@@ -1,6 +1,6 @@
 //go:build !linux
 
-package streamproxy
+package hop
 
 // SendBuffer is the most a session end keeps where the kernel's largest
 // send buffer is unknown.

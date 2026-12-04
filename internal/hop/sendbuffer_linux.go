@@ -1,4 +1,4 @@
-package streamproxy
+package hop
 
 import (
 	"os"
