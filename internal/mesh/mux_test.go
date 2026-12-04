@@ -1063,9 +1063,13 @@ func TestTCPBackedIgnoresUnhealthyBackupWhenUDPActive(t *testing.T) {
 		}
 	}()
 	waitFor(t, "udp healthy", func() bool { return luA.Healthy() && luB.Healthy() })
-	edgeA.Tick()
-	edgeB.Tick()
-	waitFor(t, "udp active", func() bool { return edgeA.Active() == luA })
+	// Selection messages are dropped on a full control queue and resent only
+	// when the Edge ticks, as the Mesh scheduler does every 250ms.
+	waitFor(t, "udp active", func() bool {
+		edgeA.Tick()
+		edgeB.Tick()
+		return edgeA.Active() == luA
+	})
 
 	// Add a TCP link whose 2048B size probe never completes.
 	tcpA, tcpB := memChannelPair()
