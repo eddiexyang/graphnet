@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -126,7 +126,7 @@ func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
 				seedA[0], seedB[0] = 11, 22
 				keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
 				pubA, pubB := keyA.Public().(ed25519.PublicKey), keyB.Public().(ed25519.PublicKey)
-				a := secure.Config{Network: testutil.ID(10), Edge: testutil.ID(20), Local: testutil.ID(30), Peer: testutil.ID(40), Transport: kind, KeyExchange: kex, Cipher: model.ChaCha20Poly1305, Identity: keyA, PeerIdentity: pubB}
+				a := noise.Config{Network: testutil.ID(10).Wire(), Edge: testutil.ID(20).Wire(), Local: testutil.ID(30).Wire(), Peer: testutil.ID(40).Wire(), Carrier: noise.Carrier(kind), KEX: noise.KEX(kex), Suite: noise.ChaChaPoly, Identity: keyA, PeerIdentity: pubB}
 				b := a
 				b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, pubA
 
@@ -137,11 +137,11 @@ func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
 					// Drop the responder's first reply to exercise UDP 1-RTT retransmission.
 					recB.dropSend.Store(1)
 				}
-				replay := &secure.ReplayFilter{}
+				replay := &noise.ReplayFilter{}
 				recvMsg := make(chan []byte, 1)
 				acceptErr := make(chan error, 1)
 				go func() {
-					ch, err := Accept(ctx, recB, kind, keyB, replay, func(secure.ClientHello) (secure.Config, error) { return b, nil })
+					ch, err := Accept(ctx, recB, noise.Carrier(kind), keyB, replay, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 					if err != nil {
 						acceptErr <- err
 						return
@@ -180,12 +180,11 @@ func TestHandshakeAllTransportsHideIDsAndKeys(t *testing.T) {
 				wire = append(wire, recB.recorded.Bytes()...)
 				recB.mu.Unlock()
 
-				pubAX, _ := secure.Ed25519PublicToX25519(pubA)
-				pubBX, _ := secure.Ed25519PublicToX25519(pubB)
-				for _, id := range []model.ID{a.Network, a.Edge, a.Local, a.Peer} {
-					rawID, _ := hex.DecodeString(string(id))
-					if bytes.Contains(wire, rawID) || bytes.Contains(wire, []byte(id)) {
-						t.Fatalf("%s wire leaked ID %s", kind, id)
+				pubAX, _ := noise.Ed25519PublicToX25519(pubA)
+				pubBX, _ := noise.Ed25519PublicToX25519(pubB)
+				for _, id := range [][16]byte{a.Network, a.Edge, a.Local, a.Peer} {
+					if bytes.Contains(wire, id[:]) || bytes.Contains(wire, []byte(hex.EncodeToString(id[:]))) {
+						t.Fatalf("%s wire leaked ID %x", kind, id)
 					}
 				}
 				for _, k := range [][]byte{pubA, pubB, pubAX[:], pubBX[:], msg} {
@@ -211,7 +210,7 @@ func TestPacketChannelBatchWithLegacyReceiver(t *testing.T) {
 				seedA, seedB := make([]byte, ed25519.SeedSize), make([]byte, ed25519.SeedSize)
 				seedA[0], seedB[0] = 1, 2
 				keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
-				a := secure.Config{Network: testutil.ID(1), Edge: testutil.ID(2), Local: testutil.ID(3), Peer: testutil.ID(4), Transport: model.TCP, Cipher: cipher, Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey)}
+				a := noise.Config{Network: testutil.ID(1).Wire(), Edge: testutil.ID(2).Wire(), Local: testutil.ID(3).Wire(), Peer: testutil.ID(4).Wire(), Carrier: noise.TCP, KEX: noise.X25519, Suite: noise.Suite(cipher), Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey)}
 				b := a
 				b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, keyA.Public().(ed25519.PublicKey)
 				x, y := net.Pipe()
@@ -228,7 +227,7 @@ func TestPacketChannelBatchWithLegacyReceiver(t *testing.T) {
 				}
 				accepted := make(chan result, 1)
 				go func() {
-					channel, err := Accept(ctx, legacyChannelTransport{Conn: transport.NewStream(y)}, model.TCP, keyB, nil, func(secure.ClientHello) (secure.Config, error) { return b, nil })
+					channel, err := Accept(ctx, legacyChannelTransport{Conn: transport.NewStream(y)}, noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 					accepted <- result{channel, err}
 				}()
 				sender, err := Dial(ctx, outgoing, a)
@@ -318,7 +317,7 @@ func TestReceiveOwnedBatchRejectsForgedOversizedBatchOnUDP(t *testing.T) {
 	seedA, seedB := make([]byte, ed25519.SeedSize), make([]byte, ed25519.SeedSize)
 	seedA[0], seedB[0] = 7, 8
 	keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
-	a := secure.Config{Network: testutil.ID(1), Edge: testutil.ID(2), Local: testutil.ID(3), Peer: testutil.ID(4), Transport: model.UDP, Cipher: model.ChaCha20Poly1305, Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey)}
+	a := noise.Config{Network: testutil.ID(1).Wire(), Edge: testutil.ID(2).Wire(), Local: testutil.ID(3).Wire(), Peer: testutil.ID(4).Wire(), Carrier: noise.UDP, KEX: noise.X25519, Suite: noise.ChaChaPoly, Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey)}
 	b := a
 	b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, keyA.Public().(ed25519.PublicKey)
 
@@ -328,7 +327,7 @@ func TestReceiveOwnedBatchRejectsForgedOversizedBatchOnUDP(t *testing.T) {
 	batches := make(chan []*packetbuf.Buffer, 2)
 	accepted := make(chan *Channel, 1)
 	go func() {
-		ch, err := Accept(ctx, &oversizedBatchTransport{Conn: transport.NewStream(y), batches: batches}, model.UDP, keyB, nil, func(secure.ClientHello) (secure.Config, error) { return b, nil })
+		ch, err := Accept(ctx, &oversizedBatchTransport{Conn: transport.NewStream(y), batches: batches}, noise.UDP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
 		if err != nil {
 			t.Error(err)
 			return

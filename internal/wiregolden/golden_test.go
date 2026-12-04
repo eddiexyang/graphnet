@@ -22,8 +22,8 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/peer"
-	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -116,12 +116,12 @@ func (s *samples) check(t *testing.T, file string) {
 	}
 }
 
-func config(kex model.KeyExchange, suite model.CipherSuite, kind model.Transport, initiator bool) secure.Config {
-	c := secure.Config{Network: networkID, Edge: edgeID, Transport: kind, KeyExchange: kex, Cipher: suite, Timestamp: timestamp}
+func config(kex model.KeyExchange, suite model.CipherSuite, kind model.Transport, initiator bool) noise.Config {
+	c := noise.Config{Network: networkID.Wire(), Edge: edgeID.Wire(), Carrier: noise.Carrier(kind), KEX: noise.KEX(kex), Suite: noise.Suite(suite), Timestamp: timestamp}
 	if initiator {
-		c.Local, c.Peer, c.Identity, c.PeerIdentity, c.Initiator = initiatorID, responderID, initiatorKey, responderKey.Public().(ed25519.PublicKey), true
+		c.Local, c.Peer, c.Identity, c.PeerIdentity, c.Initiator = initiatorID.Wire(), responderID.Wire(), initiatorKey, responderKey.Public().(ed25519.PublicKey), true
 	} else {
-		c.Local, c.Peer, c.Identity, c.PeerIdentity = responderID, initiatorID, responderKey, initiatorKey.Public().(ed25519.PublicKey)
+		c.Local, c.Peer, c.Identity, c.PeerIdentity = responderID.Wire(), initiatorID.Wire(), responderKey, initiatorKey.Public().(ed25519.PublicKey)
 	}
 	return c
 }
@@ -139,7 +139,7 @@ func TestHandshakeAndSession(t *testing.T) {
 		for _, suite := range suites {
 			name := string(kex) + "/" + string(suite)
 			cryptotest.SetGlobalRandom(t, 1)
-			hs, err := secure.NewHandshake(config(kex, suite, model.UDP, true))
+			hs, err := noise.NewHandshake(config(kex, suite, model.UDP, true))
 			if err != nil {
 				t.Fatal(name, err)
 			}
@@ -147,7 +147,7 @@ func TestHandshakeAndSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(name, err)
 			}
-			msg2, rs, err := secure.RespondHandshake(responderKey, msg1, nil, func(secure.ClientHello) (secure.Config, error) {
+			msg2, rs, err := noise.RespondHandshake(responderKey, msg1, nil, func(noise.ClientHello) (noise.Config, error) {
 				return config(kex, suite, model.UDP, false), nil
 			})
 			if err != nil {
@@ -252,7 +252,7 @@ func TestStreamCarrier(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		accepted := make(chan *peer.Channel, 1)
 		go func() {
-			ch, err := peer.Accept(ctx, transport.NewStream(cb), model.TCP, responderKey, nil, func(secure.ClientHello) (secure.Config, error) {
+			ch, err := peer.Accept(ctx, transport.NewStream(cb), noise.TCP, responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
 				return config(model.KEXX25519, suite, model.TCP, false), nil
 			})
 			if err != nil {
@@ -353,7 +353,7 @@ func TestUDPCarrier(t *testing.T) {
 			accepted <- nil
 			return
 		}
-		ch, err := peer.Accept(ctx, d, model.UDP, responderKey, nil, func(secure.ClientHello) (secure.Config, error) {
+		ch, err := peer.Accept(ctx, d, noise.UDP, responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
 			return config(model.KEXX25519, model.ChaCha20Poly1305, model.UDP, false), nil
 		})
 		if err != nil {

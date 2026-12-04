@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	quic "github.com/eddiexyang/quic-go"
 )
 
@@ -182,8 +183,8 @@ func TestPassivePunchAnswersNoProbe(t *testing.T) {
 	wireMu.Lock()
 	recorded := bytes.Clone(wire.Bytes())
 	wireMu.Unlock()
-	pubAX, _ := ed25519PubToX25519(pubA)
-	pubBX, _ := ed25519PubToX25519(pubB)
+	pubAX, _ := noise.Ed25519PublicToX25519(pubA)
+	pubBX, _ := noise.Ed25519PublicToX25519(pubB)
 	for _, forbidden := range [][]byte{
 		{'H', 'G', 'W', 1},
 		pubA,

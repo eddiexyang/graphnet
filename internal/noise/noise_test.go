@@ -1,4 +1,4 @@
-package secure
+package noise
 
 import (
 	"bytes"
@@ -10,15 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/testutil"
-	"github.com/flynn/noise"
+	flynn "github.com/flynn/noise"
 	"golang.org/x/crypto/curve25519"
 )
 
-func noiseCipherStateForTest(t testing.TB, key [32]byte) *noise.CipherState {
+func noiseCipherStateForTest(t testing.TB, key [32]byte) *flynn.CipherState {
 	t.Helper()
-	return noise.UnsafeNewCipherState(noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashBLAKE2s), key, 0)
+	return flynn.UnsafeNewCipherState(flynn.NewCipherSuite(flynn.DH25519, flynn.CipherChaChaPoly, flynn.HashBLAKE2s), key, 0)
 }
 
 func configs(t testing.TB) (Config, Config) {
@@ -31,7 +29,7 @@ func configs(t testing.TB) (Config, Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := Config{Network: testutil.ID(1), Edge: testutil.ID(2), Local: testutil.ID(3), Peer: testutil.ID(4), Transport: model.UDP, Cipher: model.ChaCha20Poly1305, Identity: akey, PeerIdentity: bpub, Initiator: true}
+	a := Config{Network: testID(1), Edge: testID(2), Local: testID(3), Peer: testID(4), Carrier: UDP, KEX: X25519, Suite: ChaChaPoly, Identity: akey, PeerIdentity: bpub, Initiator: true}
 	b := a
 	b.Local, b.Peer = a.Peer, a.Local
 	b.Identity = bkey
@@ -99,9 +97,9 @@ func TestAuthenticatedSessions(t *testing.T) {
 	}
 }
 
-func runTestAuthenticatedSessions(t *testing.T, suite model.CipherSuite) {
+func runTestAuthenticatedSessions(t *testing.T, suite Suite) {
 	a, b := configs(t)
-	a.Cipher, b.Cipher = suite, suite
+	a.Suite, b.Suite = suite, suite
 	as, bs := establish(t, a, b)
 	payload := []byte("overlay packet")
 	encrypted, err := as.Seal(payload)
@@ -154,10 +152,10 @@ func TestHandshakeHidesIDsAndKeysOnWire(t *testing.T) {
 	wire := append(append([]byte{}, msg1...), msg2...)
 	aPubX, _ := Ed25519PublicToX25519(a.Identity.Public().(ed25519.PublicKey))
 	bPubX, _ := Ed25519PublicToX25519(b.Identity.Public().(ed25519.PublicKey))
-	for _, id := range []model.ID{a.Network, a.Edge, a.Local, a.Peer} {
-		rawID, _ := hex.DecodeString(string(id))
-		if bytes.Contains(wire, rawID) || bytes.Contains(wire, []byte(id)) {
-			t.Fatalf("wire bytes leaked ID %s", id)
+	for _, id := range [][16]byte{a.Network, a.Edge, a.Local, a.Peer} {
+		rawID := id[:]
+		if bytes.Contains(wire, rawID) || bytes.Contains(wire, []byte(hex.EncodeToString(id[:]))) {
+			t.Fatalf("wire bytes leaked ID %x", id)
 		}
 	}
 	for _, keyBytes := range [][]byte{
@@ -183,13 +181,13 @@ func TestHandshakeBindsIdentityTopologyTransportAndTimestamp(t *testing.T) {
 			case "wrong_initiator_key":
 				b.PeerIdentity = otherPub
 			case "network":
-				b.Network = testutil.ID(99)
+				b.Network = testID(99)
 			case "edge":
-				b.Edge = testutil.ID(99)
+				b.Edge = testID(99)
 			case "node":
-				b.Peer = testutil.ID(99)
+				b.Peer = testID(99)
 			case "transport":
-				b.Transport = model.TCP
+				b.Carrier = TCP
 			}
 			initiator, err := NewHandshake(a)
 			if err != nil {
@@ -297,28 +295,28 @@ func TestReplayWindowAndForgery(t *testing.T) {
 	}
 }
 
-var supportedTestKeyExchanges = []model.KeyExchange{
-	model.KEXX25519,
-	model.KEXX25519MLKEM768,
-	model.KEXX25519MLKEM1024,
-	model.KEXMLKEM768,
-	model.KEXMLKEM1024,
+var supportedTestKeyExchanges = []KEX{
+	X25519,
+	X25519MLKEM768,
+	X25519MLKEM1024,
+	MLKEM768,
+	MLKEM1024,
 }
 
 func TestAllKeyExchangesStatefulAndStateless(t *testing.T) {
-	wantSizes := map[model.KeyExchange][2]int{
-		model.KEXX25519:          {171, 48},
-		model.KEXX25519MLKEM768:  {1356, 1136},
-		model.KEXX25519MLKEM1024: {1740, 1616},
-		model.KEXMLKEM768:        {1356, 1136},
-		model.KEXMLKEM1024:       {1740, 1616},
+	wantSizes := map[KEX][2]int{
+		X25519:          {171, 48},
+		X25519MLKEM768:  {1356, 1136},
+		X25519MLKEM1024: {1740, 1616},
+		MLKEM768:        {1356, 1136},
+		MLKEM1024:       {1740, 1616},
 	}
 	for _, kex := range supportedTestKeyExchanges {
 		for _, suite := range supportedTestCiphers {
 			t.Run(string(kex)+"/"+string(suite), func(t *testing.T) {
 				a, b := configs(t)
-				a.KeyExchange, b.KeyExchange = kex, kex
-				a.Cipher, b.Cipher = suite, suite
+				a.KEX, b.KEX = kex, kex
+				a.Suite, b.Suite = suite, suite
 
 				// Stateful responder path.
 				as, bs := establish(t, a, b)
@@ -367,8 +365,8 @@ func TestAllKeyExchangesStatefulAndStateless(t *testing.T) {
 				if err != nil {
 					t.Fatalf("RespondHandshake: %v", err)
 				}
-				if seenHello.KeyExchange != kex {
-					t.Fatalf("decoded ClientHello.KeyExchange = %q, want %q", seenHello.KeyExchange, kex)
+				if seenHello.KEX != kex {
+					t.Fatalf("decoded ClientHello.KEX = %q, want %q", seenHello.KEX, kex)
 				}
 				sizes := wantSizes[kex]
 				if len(msg1) != sizes[0] || len(msg2) != sizes[1] {
@@ -396,10 +394,10 @@ func TestAllKeyExchangesStatefulAndStateless(t *testing.T) {
 				wire := append(append([]byte{}, msg1...), msg2...)
 				aPubX, _ := Ed25519PublicToX25519(a.Identity.Public().(ed25519.PublicKey))
 				bPubX, _ := Ed25519PublicToX25519(b.Identity.Public().(ed25519.PublicKey))
-				for _, id := range []model.ID{a.Network, a.Edge, a.Local, a.Peer} {
-					rawID, _ := hex.DecodeString(string(id))
-					if bytes.Contains(wire, rawID) || bytes.Contains(wire, []byte(id)) {
-						t.Fatalf("wire leaked ID %s", id)
+				for _, id := range [][16]byte{a.Network, a.Edge, a.Local, a.Peer} {
+					rawID := id[:]
+					if bytes.Contains(wire, rawID) || bytes.Contains(wire, []byte(hex.EncodeToString(id[:]))) {
+						t.Fatalf("wire leaked ID %x", id)
 					}
 				}
 				for _, kb := range [][]byte{a.Identity.Public().(ed25519.PublicKey), b.Identity.Public().(ed25519.PublicKey), aPubX[:], bPubX[:]} {
@@ -412,17 +410,6 @@ func TestAllKeyExchangesStatefulAndStateless(t *testing.T) {
 	}
 }
 
-func TestKeyExchangeDefaultInteroperability(t *testing.T) {
-	a, b := configs(t)
-	a.KeyExchange = ""
-	b.KeyExchange = model.KEXX25519
-	establish(t, a, b)
-
-	a.KeyExchange = model.KEXX25519
-	b.KeyExchange = ""
-	establish(t, a, b)
-}
-
 func TestKeyExchangeMismatchAndTampering(t *testing.T) {
 	for _, left := range supportedTestKeyExchanges {
 		for _, right := range supportedTestKeyExchanges {
@@ -431,7 +418,7 @@ func TestKeyExchangeMismatchAndTampering(t *testing.T) {
 			}
 			t.Run(string(left)+"->"+string(right), func(t *testing.T) {
 				a, b := configs(t)
-				a.KeyExchange, b.KeyExchange = left, right
+				a.KEX, b.KEX = left, right
 				initH, err := NewHandshake(a)
 				if err != nil {
 					t.Fatal(err)
@@ -455,10 +442,10 @@ func TestKeyExchangeMismatchAndTampering(t *testing.T) {
 	}
 
 	// Tampering with msg1 or msg2 in PQ modes must fail authentication.
-	for _, kex := range []model.KeyExchange{model.KEXX25519MLKEM768, model.KEXX25519MLKEM1024, model.KEXMLKEM768, model.KEXMLKEM1024} {
+	for _, kex := range []KEX{X25519MLKEM768, X25519MLKEM1024, MLKEM768, MLKEM1024} {
 		t.Run("tamper/"+string(kex), func(t *testing.T) {
 			a, b := configs(t)
-			a.KeyExchange, b.KeyExchange = kex, kex
+			a.KEX, b.KEX = kex, kex
 			initH, err := NewHandshake(a)
 			if err != nil {
 				t.Fatal(err)
@@ -493,11 +480,11 @@ func TestKeyExchangeDerivationSeparation(t *testing.T) {
 	bindA := bytes.Repeat([]byte{0x11}, 32)
 	bindB := bytes.Repeat([]byte{0x22}, 32)
 
-	sealSample := func(kex model.KeyExchange, k1, k2 [32]byte, pq, bind []byte) ([]byte, [32]byte) {
+	sealSample := func(kex KEX, k1, k2 [32]byte, pq, bind []byte) ([]byte, [32]byte) {
 		t.Helper()
 		cs1 := noiseCipherStateForTest(t, k1)
 		cs2 := noiseCipherStateForTest(t, k2)
-		s, err := deriveSession(kex, model.ChaCha20Poly1305, true, cs1, cs2, pq, bind)
+		s, err := deriveSession(kex, ChaChaPoly, true, cs1, cs2, pq, bind)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -509,7 +496,7 @@ func TestKeyExchangeDerivationSeparation(t *testing.T) {
 	}
 
 	// Hybrid modes MUST change keys when EITHER classical k1/k2 OR pqSecret changes.
-	for _, kex := range []model.KeyExchange{model.KEXX25519MLKEM768, model.KEXX25519MLKEM1024} {
+	for _, kex := range []KEX{X25519MLKEM768, X25519MLKEM1024} {
 		basePkt, baseSub := sealSample(kex, k1A, k2A, pqA, bindA)
 		diffClassPkt, diffClassSub := sealSample(kex, k1B, k2B, pqA, bindA)
 		if bytes.Equal(basePkt, diffClassPkt) || baseSub == diffClassSub {
@@ -526,7 +513,7 @@ func TestKeyExchangeDerivationSeparation(t *testing.T) {
 	}
 
 	// Pure ML-KEM modes MUST NOT depend on classical k1/k2, and MUST depend on pqSecret & binding.
-	for _, kex := range []model.KeyExchange{model.KEXMLKEM768, model.KEXMLKEM1024} {
+	for _, kex := range []KEX{MLKEM768, MLKEM1024} {
 		basePkt, baseSub := sealSample(kex, k1A, k2A, pqA, bindA)
 		diffClassPkt, diffClassSub := sealSample(kex, k1B, k2B, pqA, bindA)
 		if !bytes.Equal(basePkt, diffClassPkt) || baseSub != diffClassSub {
@@ -542,3 +529,5 @@ func TestKeyExchangeDerivationSeparation(t *testing.T) {
 		}
 	}
 }
+
+func testID(n byte) [16]byte { return [16]byte{15: n} }

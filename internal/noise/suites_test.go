@@ -1,4 +1,4 @@
-package secure
+package noise
 
 import (
 	"bytes"
@@ -7,11 +7,10 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/eddiexyang/graphnet/internal/model"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-var supportedTestCiphers = []model.CipherSuite{model.AES128GCM, model.AES256GCM, model.ChaCha20Poly1305, model.XChaCha20Poly1305}
+var supportedTestCiphers = []Suite{AES128GCM, AES256GCM, ChaChaPoly, XChaChaPoly}
 
 func TestCipherMatchesStandardAEAD(t *testing.T) {
 	var key [32]byte
@@ -23,9 +22,9 @@ func TestCipherMatchesStandardAEAD(t *testing.T) {
 			var reference cipher.AEAD
 			var err error
 			switch suite {
-			case model.AES128GCM, model.AES256GCM:
+			case AES128GCM, AES256GCM:
 				keyLen := 32
-				if suite == model.AES128GCM {
+				if suite == AES128GCM {
 					keyLen = 16
 				}
 				block, blockErr := aes.NewCipher(key[:keyLen])
@@ -33,9 +32,9 @@ func TestCipherMatchesStandardAEAD(t *testing.T) {
 					t.Fatal(blockErr)
 				}
 				reference, err = cipher.NewGCM(block)
-			case model.ChaCha20Poly1305:
+			case ChaChaPoly:
 				reference, err = chacha20poly1305.New(key[:])
-			case model.XChaCha20Poly1305:
+			case XChaChaPoly:
 				reference, err = chacha20poly1305.NewX(key[:])
 			}
 			if err != nil {
@@ -44,7 +43,7 @@ func TestCipherMatchesStandardAEAD(t *testing.T) {
 			actual := cipherFunction(suite).Cipher(key)
 			for _, sequence := range []uint64{0, 1, 255, 256, MaxMessages - 1, ^uint64(0)} {
 				nonce := make([]byte, reference.NonceSize())
-				if suite == model.AES128GCM || suite == model.AES256GCM {
+				if suite == AES128GCM || suite == AES256GCM {
 					binary.BigEndian.PutUint64(nonce[len(nonce)-8:], sequence)
 				} else {
 					binary.LittleEndian.PutUint64(nonce[len(nonce)-8:], sequence)
@@ -75,7 +74,7 @@ func TestCipherMismatchCannotEstablishSession(t *testing.T) {
 			}
 			t.Run(string(left)+"/"+string(right), func(t *testing.T) {
 				a, b := configs(t)
-				a.Cipher, b.Cipher = left, right
+				a.Suite, b.Suite = left, right
 				initiator, err := NewHandshake(a)
 				if err != nil {
 					t.Fatal(err)

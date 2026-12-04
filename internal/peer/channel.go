@@ -12,9 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -34,7 +33,7 @@ const (
 // retransmitted UDP handshake messages as well as application traffic.
 type Channel struct {
 	conn           transport.Conn
-	session        *secure.Session
+	session        *noise.Session
 	sendMu         sync.Mutex
 	sendBuffer     []byte
 	sendMessages   [128][]byte
@@ -73,9 +72,9 @@ func (c *Channel) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
 // Resolve authorizes the exact incoming Network/Edge/Node tuple decrypted from
 // Message 1 and returns its configured identities and cipher suite.
-type Resolve func(secure.ClientHello) (secure.Config, error)
+type Resolve func(noise.ClientHello) (noise.Config, error)
 
-func Dial(parent context.Context, conn transport.Conn, config secure.Config) (channel *Channel, err error) {
+func Dial(parent context.Context, conn transport.Conn, config noise.Config) (channel *Channel, err error) {
 	defer func() {
 		if err != nil {
 			conn.Close()
@@ -88,7 +87,7 @@ func Dial(parent context.Context, conn transport.Conn, config secure.Config) (ch
 		setLocalHP(conn, config.Identity.Public().(ed25519.PublicKey))
 	}
 	setPeerHP(conn, config.PeerIdentity)
-	handshake, err := secure.NewHandshake(config)
+	handshake, err := noise.NewHandshake(config)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +112,7 @@ func Dial(parent context.Context, conn transport.Conn, config secure.Config) (ch
 	return &Channel{conn: conn, session: session, unreliable: unreliable, ignore: [][]byte{reply}}, nil
 }
 
-func Accept(parent context.Context, conn transport.Conn, kind model.Transport, identity ed25519.PrivateKey, replay *secure.ReplayFilter, resolve Resolve) (channel *Channel, err error) {
+func Accept(parent context.Context, conn transport.Conn, kind noise.Carrier, identity ed25519.PrivateKey, replay *noise.ReplayFilter, resolve Resolve) (channel *Channel, err error) {
 	defer func() {
 		if err != nil {
 			conn.Close()
@@ -128,17 +127,17 @@ func Accept(parent context.Context, conn transport.Conn, kind model.Transport, i
 	if err != nil {
 		return nil, err
 	}
-	if len(first) <= 1 || len(first) > secure.MaxHandshake+1 || first[0] != helloKind {
+	if len(first) <= 1 || len(first) > noise.MaxHandshake+1 || first[0] != helloKind {
 		return nil, errors.New("invalid peer handshake initiation")
 	}
 	var peerIdentity ed25519.PublicKey
-	replyBody, session, err := secure.RespondHandshake(identity, first[1:], replay, func(hello secure.ClientHello) (secure.Config, error) {
+	replyBody, session, err := noise.RespondHandshake(identity, first[1:], replay, func(hello noise.ClientHello) (noise.Config, error) {
 		if kind == "" {
-			if hello.Transport != model.WS && hello.Transport != model.WSS {
-				return secure.Config{}, errors.New("hello transport does not match WebSocket listener")
+			if hello.Carrier != noise.WS && hello.Carrier != noise.WSS {
+				return noise.Config{}, errors.New("hello transport does not match WebSocket listener")
 			}
-		} else if hello.Transport != kind {
-			return secure.Config{}, errors.New("hello transport does not match listener")
+		} else if hello.Carrier != kind {
+			return noise.Config{}, errors.New("hello transport does not match listener")
 		}
 		cfg, err := resolve(hello)
 		if err == nil {
@@ -183,7 +182,7 @@ func exchange(ctx context.Context, conn transport.Conn, unreliable bool, out []b
 			}
 			return nil, err
 		}
-		if len(raw) > 1 && len(raw) <= secure.MaxHandshake+1 && raw[0] == want {
+		if len(raw) > 1 && len(raw) <= noise.MaxHandshake+1 && raw[0] == want {
 			return raw, nil
 		}
 		if unreliable && bytes.Equal(raw, duplicate) {
@@ -248,7 +247,7 @@ func (c *Channel) SendBatch(ctx context.Context, payloads [][]byte) error {
 		if len(payload) == 0 || len(payload) > wire.MaxPlaintext {
 			return errors.New("invalid peer message size")
 		}
-		needed += headroom + 1 + secure.Overhead + len(payload)
+		needed += headroom + 1 + noise.Overhead + len(payload)
 	}
 	if cap(c.sendBuffer) < needed {
 		c.sendBuffer = make([]byte, needed)
@@ -257,7 +256,7 @@ func (c *Channel) SendBatch(ctx context.Context, payloads [][]byte) error {
 	messages := c.sendMessages[:len(payloads)]
 	offset := 0
 	for i, payload := range payloads {
-		head := 1 + secure.Overhead + len(payload)
+		head := 1 + noise.Overhead + len(payload)
 		end := offset + headroom + head
 		if headroom != 0 {
 			binary.BigEndian.PutUint32(c.sendBuffer[offset:], uint32(head))
@@ -340,7 +339,7 @@ func (c *Channel) decodeBatches(ctx context.Context, receive func(context.Contex
 			count := 0
 			for i, err := range errs {
 				if err != nil {
-					if errors.Is(err, secure.ErrReplay) || c.unreliable && !errors.Is(err, secure.ErrRekey) {
+					if errors.Is(err, noise.ErrReplay) || c.unreliable && !errors.Is(err, noise.ErrRekey) {
 						continue
 					}
 					clear(raws)
@@ -382,7 +381,7 @@ func (c *Channel) decode(ctx context.Context, raw []byte) ([]byte, error) {
 	if encrypted(raw) {
 		plaintext, err := c.session.OpenInPlace(raw[1:])
 		if err != nil {
-			if errors.Is(err, secure.ErrReplay) || c.unreliable && !errors.Is(err, secure.ErrRekey) {
+			if errors.Is(err, noise.ErrReplay) || c.unreliable && !errors.Is(err, noise.ErrRekey) {
 				return nil, nil
 			}
 			return nil, err
@@ -444,7 +443,7 @@ func (c *Channel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer, e
 			for i, decodeErr := range errs {
 				if decodeErr != nil {
 					buffers[i].Data = nil
-					if !errors.Is(decodeErr, secure.ErrReplay) && !(c.unreliable && !errors.Is(decodeErr, secure.ErrRekey)) {
+					if !errors.Is(decodeErr, noise.ErrReplay) && !(c.unreliable && !errors.Is(decodeErr, noise.ErrRekey)) {
 						err = decodeErr
 					}
 					continue

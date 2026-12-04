@@ -8,7 +8,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/sha512"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"filippo.io/edwards25519"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/hashicorp/yamux"
 	"golang.org/x/crypto/curve25519"
 )
@@ -40,42 +39,18 @@ type PunchMux struct {
 	socket      net.Conn
 }
 
-func ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, error) {
-	var out [32]byte
-	if len(pub) != ed25519.PublicKeySize {
-		return out, errors.New("invalid Ed25519 public key")
-	}
-	pt, err := new(edwards25519.Point).SetBytes(pub)
+// punchKeys returns local's X25519 private key and its Ed25519 public key.
+func punchKeys(local ed25519.PrivateKey) ([32]byte, ed25519.PublicKey, error) {
+	privX, _, err := noise.Ed25519PrivateToX25519(local)
 	if err != nil {
-		return out, err
+		return privX, nil, err
 	}
-	if new(edwards25519.Point).MultByCofactor(pt).Equal(edwards25519.NewIdentityPoint()) == 1 {
-		return out, errors.New("low-order Ed25519 public key")
-	}
-	copy(out[:], pt.BytesMontgomery())
-	return out, nil
-}
-
-func ed25519PrivToX25519(priv ed25519.PrivateKey) ([32]byte, ed25519.PublicKey, error) {
-	var out [32]byte
-	if len(priv) != ed25519.PrivateKeySize || !bytes.Equal(ed25519.NewKeyFromSeed(priv.Seed()), priv) {
-		return out, nil, errors.New("invalid Ed25519 private key")
-	}
-	pub := priv.Public().(ed25519.PublicKey)
-	if _, err := ed25519PubToX25519(pub); err != nil {
-		return out, nil, err
-	}
-	h := sha512.Sum512(priv.Seed())
-	copy(out[:], h[:32])
-	out[0] &= 248
-	out[31] &= 127
-	out[31] |= 64
-	return out, pub, nil
+	return privX, local.Public().(ed25519.PublicKey), nil
 }
 
 func punchPairKey(localPrivX [32]byte, peerPub ed25519.PublicKey) ([32]byte, error) {
 	var key [32]byte
-	peerX, err := ed25519PubToX25519(peerPub)
+	peerX, err := noise.Ed25519PublicToX25519(peerPub)
 	if err != nil {
 		return key, err
 	}
@@ -129,7 +104,7 @@ func MatchPunchPreface(local ed25519.PrivateKey, preface []byte, peers []ed25519
 	if len(preface) < PunchPrefaceSize {
 		return nil, false
 	}
-	privX, localPub, err := ed25519PrivToX25519(local)
+	privX, localPub, err := punchKeys(local)
 	if err != nil {
 		return nil, false
 	}
@@ -165,7 +140,7 @@ func NewPunchMux(ctx context.Context, conn net.Conn, local ed25519.PrivateKey, c
 		return nil, err
 	}
 	defer func() { cleanup() }()
-	privX, localPub, err := ed25519PrivToX25519(local)
+	privX, localPub, err := punchKeys(local)
 	if err != nil {
 		return nil, err
 	}

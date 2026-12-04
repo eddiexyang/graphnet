@@ -16,6 +16,9 @@ func NewID() ID {
 	return ID(hex.EncodeToString(b[:]))
 }
 
+// IDFromWire returns the ID that the 16 bytes b encode.
+func IDFromWire(b [16]byte) ID { return ID(hex.EncodeToString(b[:])) }
+
 // Wire returns the 16 bytes that id encodes. id must be valid.
 func (id ID) Wire() (out [16]byte) {
 	hex.Decode(out[:], []byte(id))

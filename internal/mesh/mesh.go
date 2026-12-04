@@ -19,9 +19,9 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/peer"
-	"github.com/eddiexyang/graphnet/internal/secure"
 	"github.com/eddiexyang/graphnet/internal/transport"
 	quic "github.com/eddiexyang/quic-go"
 )
@@ -57,7 +57,7 @@ type Mesh struct {
 	extensionSlots     chan struct{}
 	dns                *endpointDNS
 	identity           ed25519.PrivateKey
-	replay             secure.ReplayFilter
+	replay             noise.ReplayFilter
 	ctx                context.Context
 	cancel             context.CancelFunc
 	listener           net.Listener
@@ -261,7 +261,7 @@ func (m *Mesh) Apply(snapshot model.Snapshot) error {
 	m.groups = next
 	admittedPeers := map[[32]byte]bool{}
 	for _, g := range next {
-		if peerX, err := secure.Ed25519PublicToX25519(g.policy.Load().peer.PublicKey); err == nil {
+		if peerX, err := noise.Ed25519PublicToX25519(g.policy.Load().peer.PublicKey); err == nil {
 			admittedPeers[peerX] = true
 		}
 	}
@@ -347,8 +347,8 @@ func (m *Mesh) Counters() map[string]uint64 {
 	return map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
 }
 
-func (m *Mesh) secure(cfg *policy, kind model.Transport) secure.Config {
-	return secure.Config{Network: cfg.network, Edge: cfg.peer.Edge.ID, Local: cfg.self, Peer: cfg.peer.Node.ID, Transport: kind, KeyExchange: cfg.keyExchange, Cipher: cfg.cipher, Identity: m.identity, PeerIdentity: cfg.peer.PublicKey}
+func (m *Mesh) secure(cfg *policy, kind model.Transport) noise.Config {
+	return noise.Config{Network: cfg.network.Wire(), Edge: cfg.peer.Edge.ID.Wire(), Local: cfg.self.Wire(), Peer: cfg.peer.Node.ID.Wire(), Carrier: noise.Carrier(kind), KEX: noise.KEX(cfg.keyExchange.Effective()), Suite: noise.Suite(cfg.cipher), Identity: m.identity, PeerIdentity: cfg.peer.PublicKey}
 }
 func (m *Mesh) acceptTCP() {
 	defer m.wg.Done()
@@ -403,24 +403,24 @@ func (m *Mesh) accept(conn transport.Conn, kind model.Transport) {
 		defer cancel()
 		var selected *group
 		actualKind := kind
-		channel, err := peer.Accept(ctx, conn, kind, m.identity, &m.replay, func(hello secure.ClientHello) (secure.Config, error) {
+		channel, err := peer.Accept(ctx, conn, noise.Carrier(kind), m.identity, &m.replay, func(hello noise.ClientHello) (noise.Config, error) {
 			resolvedKind := kind
 			if resolvedKind == "" {
 				ws, ok := conn.(*transport.WebSocket)
-				if !ok || !m.allowsEndpoint(hello.Transport, ws.EndpointPath()) {
-					return secure.Config{}, errors.New("WebSocket endpoint policy denied")
+				if !ok || !m.allowsEndpoint(model.Transport(hello.Carrier), ws.EndpointPath()) {
+					return noise.Config{}, errors.New("WebSocket endpoint policy denied")
 				}
-				resolvedKind = hello.Transport
+				resolvedKind = model.Transport(hello.Carrier)
 			}
 			m.mu.Lock()
-			g := m.groups[key{hello.Network, hello.Initiator}]
+			g := m.groups[key{model.IDFromWire(hello.Network), model.IDFromWire(hello.Initiator)}]
 			m.mu.Unlock()
 			if g == nil {
-				return secure.Config{}, errors.New("unconfigured peer")
+				return noise.Config{}, errors.New("unconfigured peer")
 			}
 			cfg := g.policy.Load()
-			if cfg.self != hello.Responder || cfg.peer.Edge.ID != hello.Edge || !slices.Contains(cfg.peer.Edge.Transports, resolvedKind) {
-				return secure.Config{}, errors.New("edge policy denied")
+			if cfg.self.Wire() != hello.Responder || cfg.peer.Edge.ID.Wire() != hello.Edge || !slices.Contains(cfg.peer.Edge.Transports, resolvedKind) {
+				return noise.Config{}, errors.New("edge policy denied")
 			}
 			selected = g
 			actualKind = resolvedKind

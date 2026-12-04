@@ -1,5 +1,4 @@
-// Package secure authenticates configured peers and encrypts packet sessions.
-package secure
+package noise
 
 import (
 	"bytes"
@@ -7,18 +6,14 @@ import (
 	"crypto/hkdf"
 	"crypto/mlkem"
 	"crypto/sha256"
-	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"time"
 
-	"filippo.io/edwards25519"
-	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/flynn/noise"
+	flynn "github.com/flynn/noise"
 )
 
 const (
@@ -30,21 +25,24 @@ const (
 )
 
 var (
-	prologueBytes      = []byte("GraphNet/peer/v2")
-	wireTransports     = []model.Transport{model.UDP, model.TCP, model.QUIC, model.WS, model.WSS}
-	wireCiphers        = []model.CipherSuite{model.ChaCha20Poly1305, model.AES256GCM, model.AES128GCM, model.XChaCha20Poly1305}
-	wireV3KeyExchanges = []model.KeyExchange{model.KEXX25519MLKEM768, model.KEXX25519MLKEM1024, model.KEXMLKEM768, model.KEXMLKEM1024}
-	lastTimestamp      atomic.Uint64
+	prologueBytes = []byte("GraphNet/peer/v2")
+	wireCarriers  = []Carrier{UDP, TCP, QUIC, WS, WSS}
+	wireSuites    = []Suite{ChaChaPoly, AES256GCM, AES128GCM, XChaChaPoly}
+	wireV3KEXs    = []KEX{X25519MLKEM768, X25519MLKEM1024, MLKEM768, MLKEM1024}
+	lastTimestamp atomic.Uint64
+	errZeroID     = errors.New("zero ID is reserved")
 )
 
+// Config is one side's handshake policy. IDs are the 16 bytes the hello
+// carries; zero is reserved.
 type Config struct {
-	Network      model.ID
-	Edge         model.ID
-	Local        model.ID
-	Peer         model.ID
-	Transport    model.Transport
-	KeyExchange  model.KeyExchange
-	Cipher       model.CipherSuite
+	Network      [16]byte
+	Edge         [16]byte
+	Local        [16]byte
+	Peer         [16]byte
+	Carrier      Carrier
+	KEX          KEX
+	Suite        Suite
 	Identity     ed25519.PrivateKey
 	PeerIdentity ed25519.PublicKey
 	Initiator    bool
@@ -56,115 +54,12 @@ type Config struct {
 
 // ClientHello is the encrypted Message-1 payload decrypted by the responder.
 type ClientHello struct {
-	Network, Edge, Initiator, Responder model.ID
-	Transport                           model.Transport
-	KeyExchange                         model.KeyExchange
-	Cipher                              model.CipherSuite
+	Network, Edge, Initiator, Responder [16]byte
+	Carrier                             Carrier
+	KEX                                 KEX
+	Suite                               Suite
 	Timestamp                           uint64
 	PeerStatic                          [32]byte
-}
-
-const (
-	// HandshakeReorderWindow allows concurrent multi-path handshakes from one
-	// peer to arrive out of order without rejecting the slower path, while
-	// bounding seen ephemeral public keys per peer.
-	HandshakeReorderWindow = uint64(5 * time.Second)
-	maxRecentEphemerals    = 64
-)
-
-type peerReplayState struct {
-	highest uint64
-	ring    [maxRecentEphemerals][32]byte
-	next    int
-	count   int
-}
-
-// ReplayFilter rejects replayed or stale initiator handshakes using a sliding
-// timestamp floor combined with initiator ephemeral-key deduplication.
-type ReplayFilter struct {
-	mu    sync.Mutex
-	peers map[[32]byte]*peerReplayState
-}
-
-func (r *ReplayFilter) Accept(peerStatic, ephemeral [32]byte, timestamp uint64) bool {
-	if timestamp == 0 || ephemeral == ([32]byte{}) {
-		return false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.peers == nil {
-		r.peers = map[[32]byte]*peerReplayState{}
-	}
-	st := r.peers[peerStatic]
-	if st == nil {
-		st = &peerReplayState{}
-		r.peers[peerStatic] = st
-	}
-	for i := 0; i < st.count; i++ {
-		if st.ring[i] == ephemeral {
-			return false
-		}
-	}
-	if st.highest > HandshakeReorderWindow && timestamp <= st.highest-HandshakeReorderWindow {
-		return false
-	}
-	st.ring[st.next] = ephemeral
-	st.next = (st.next + 1) % maxRecentEphemerals
-	if st.count < maxRecentEphemerals {
-		st.count++
-	}
-	if timestamp > st.highest {
-		st.highest = timestamp
-	}
-	return true
-}
-
-// Prune removes state for peer static keys no longer present in keep.
-func (r *ReplayFilter) Prune(keep map[[32]byte]bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for k := range r.peers {
-		if !keep[k] {
-			delete(r.peers, k)
-		}
-	}
-}
-
-// Ed25519PublicToX25519 converts an Ed25519 public key (Edwards form) to its
-// birationally equivalent Curve25519 Montgomery u-coordinate, rejecting
-// torsion/small-order points.
-func Ed25519PublicToX25519(pub ed25519.PublicKey) ([32]byte, error) {
-	var out [32]byte
-	if len(pub) != ed25519.PublicKeySize {
-		return out, errors.New("invalid Ed25519 public key length")
-	}
-	pt, err := new(edwards25519.Point).SetBytes(pub)
-	if err != nil {
-		return out, errors.New("invalid Ed25519 curve point")
-	}
-	if new(edwards25519.Point).MultByCofactor(pt).Equal(edwards25519.NewIdentityPoint()) == 1 {
-		return out, errors.New("low-order Ed25519 public key")
-	}
-	copy(out[:], pt.BytesMontgomery())
-	return out, nil
-}
-
-// Ed25519PrivateToX25519 derives the clamped X25519 static keypair matching
-// priv's Ed25519 identity.
-func Ed25519PrivateToX25519(priv ed25519.PrivateKey) (privX, pubX [32]byte, err error) {
-	if len(priv) != ed25519.PrivateKeySize || !bytes.Equal(ed25519.NewKeyFromSeed(priv.Seed()), priv) {
-		return privX, pubX, errors.New("invalid private identity")
-	}
-	pubX, err = Ed25519PublicToX25519(priv.Public().(ed25519.PublicKey))
-	if err != nil {
-		return privX, pubX, err
-	}
-	digest := sha512.Sum512(priv.Seed())
-	copy(privX[:], digest[:32])
-	privX[0] &= 248
-	privX[31] &= 127
-	privX[31] |= 64
-	return privX, pubX, nil
 }
 
 func nextHandshakeTimestamp() uint64 {
@@ -178,17 +73,17 @@ func nextHandshakeTimestamp() uint64 {
 	}
 }
 
-func generateKEM(kex model.KeyExchange) (decap func([]byte) ([]byte, error), encapPub []byte, err error) {
-	switch kex.Effective() {
-	case model.KEXX25519:
+func generateKEM(kex KEX) (decap func([]byte) ([]byte, error), encapPub []byte, err error) {
+	switch kex {
+	case X25519:
 		return nil, nil, nil
-	case model.KEXX25519MLKEM768, model.KEXMLKEM768:
+	case X25519MLKEM768, MLKEM768:
 		dk, err := mlkem.GenerateKey768()
 		if err != nil {
 			return nil, nil, err
 		}
 		return dk.Decapsulate, dk.EncapsulationKey().Bytes(), nil
-	case model.KEXX25519MLKEM1024, model.KEXMLKEM1024:
+	case X25519MLKEM1024, MLKEM1024:
 		dk, err := mlkem.GenerateKey1024()
 		if err != nil {
 			return nil, nil, err
@@ -199,15 +94,15 @@ func generateKEM(kex model.KeyExchange) (decap func([]byte) ([]byte, error), enc
 	}
 }
 
-func parseEncapKey(kex model.KeyExchange, raw []byte) (func() ([]byte, []byte), error) {
+func parseEncapKey(kex KEX, raw []byte) (func() ([]byte, []byte), error) {
 	switch kex {
-	case model.KEXX25519MLKEM768, model.KEXMLKEM768:
+	case X25519MLKEM768, MLKEM768:
 		ek, err := mlkem.NewEncapsulationKey768(raw)
 		if err != nil {
 			return nil, err
 		}
 		return ek.Encapsulate, nil
-	case model.KEXX25519MLKEM1024, model.KEXMLKEM1024:
+	case X25519MLKEM1024, MLKEM1024:
 		ek, err := mlkem.NewEncapsulationKey1024(raw)
 		if err != nil {
 			return nil, err
@@ -221,24 +116,22 @@ func parseEncapKey(kex model.KeyExchange, raw []byte) (func() ([]byte, []byte), 
 func encodeClientHello(cfg Config, ts uint64, encapPub []byte) ([]byte, error) {
 	var out [helloPayloadSize]byte
 	out[0] = handshakeVersionV2
-	for i, id := range []model.ID{cfg.Network, cfg.Edge, cfg.Local, cfg.Peer} {
-		if err := id.Validate(); err != nil {
-			return nil, err
+	for i, id := range [][16]byte{cfg.Network, cfg.Edge, cfg.Local, cfg.Peer} {
+		if id == [16]byte{} {
+			return nil, errZeroID
 		}
-		if _, err := hex.Decode(out[1+i*16:17+i*16], []byte(id)); err != nil {
-			return nil, err
-		}
+		copy(out[1+i*16:17+i*16], id[:])
 	}
 	tIdx := -1
-	for i, t := range wireTransports {
-		if cfg.Transport == t {
+	for i, t := range wireCarriers {
+		if cfg.Carrier == t {
 			tIdx = i
 			break
 		}
 	}
 	cIdx := -1
-	for i, c := range wireCiphers {
-		if cfg.Cipher == c {
+	for i, c := range wireSuites {
+		if cfg.Suite == c {
 			cIdx = i
 			break
 		}
@@ -250,15 +143,15 @@ func encodeClientHello(cfg Config, ts uint64, encapPub []byte) ([]byte, error) {
 	out[66] = byte(cIdx)
 	binary.BigEndian.PutUint64(out[67:75], ts)
 
-	kex := cfg.KeyExchange.Effective()
-	if kex == model.KEXX25519 {
+	kex := cfg.KEX
+	if kex == X25519 {
 		if len(encapPub) != 0 {
 			return nil, errors.New("unexpected ML-KEM encapsulation key")
 		}
 		return out[:], nil
 	}
 	kIdx := -1
-	for i, candidate := range wireV3KeyExchanges {
+	for i, candidate := range wireV3KEXs {
 		if kex == candidate {
 			kIdx = i
 			break
@@ -286,31 +179,31 @@ func decodeClientHello(raw []byte, peerStatic []byte) (ClientHello, func() ([]by
 		if len(raw) != helloPayloadSize {
 			return h, nil, errors.New("invalid v2 peer hello length")
 		}
-		h.KeyExchange = model.KEXX25519
+		h.KEX = X25519
 	case handshakeVersionV3:
-		if len(raw) <= helloV3HeaderSize || int(raw[helloPayloadSize]) >= len(wireV3KeyExchanges) {
+		if len(raw) <= helloV3HeaderSize || int(raw[helloPayloadSize]) >= len(wireV3KEXs) {
 			return h, nil, errors.New("unsupported peer key exchange")
 		}
-		h.KeyExchange = wireV3KeyExchanges[raw[helloPayloadSize]]
+		h.KEX = wireV3KEXs[raw[helloPayloadSize]]
 		var err error
-		encap, err = parseEncapKey(h.KeyExchange, raw[helloV3HeaderSize:])
+		encap, err = parseEncapKey(h.KEX, raw[helloV3HeaderSize:])
 		if err != nil {
 			return h, nil, err
 		}
 	default:
 		return h, nil, errors.New("unsupported peer handshake version")
 	}
-	if int(raw[65]) >= len(wireTransports) || int(raw[66]) >= len(wireCiphers) {
+	if int(raw[65]) >= len(wireCarriers) || int(raw[66]) >= len(wireSuites) {
 		return h, nil, errors.New("unsupported peer transport or cipher")
 	}
-	for i, dst := range []*model.ID{&h.Network, &h.Edge, &h.Initiator, &h.Responder} {
-		*dst = model.ID(hex.EncodeToString(raw[1+i*16 : 17+i*16]))
-		if err := dst.Validate(); err != nil {
-			return ClientHello{}, nil, err
+	for i, dst := range []*[16]byte{&h.Network, &h.Edge, &h.Initiator, &h.Responder} {
+		*dst = [16]byte(raw[1+i*16 : 17+i*16])
+		if *dst == [16]byte{} {
+			return ClientHello{}, nil, errZeroID
 		}
 	}
-	h.Transport = wireTransports[raw[65]]
-	h.Cipher = wireCiphers[raw[66]]
+	h.Carrier = wireCarriers[raw[65]]
+	h.Suite = wireSuites[raw[66]]
 	h.Timestamp = binary.BigEndian.Uint64(raw[67:75])
 	if h.Timestamp == 0 {
 		return ClientHello{}, nil, errors.New("zero handshake timestamp")
@@ -320,32 +213,32 @@ func decodeClientHello(raw []byte, peerStatic []byte) (ClientHello, func() ([]by
 }
 
 func validatePolicyConfig(cfg Config) error {
-	for _, id := range []model.ID{cfg.Network, cfg.Edge, cfg.Local, cfg.Peer} {
-		if err := id.Validate(); err != nil {
-			return err
+	for _, id := range [][16]byte{cfg.Network, cfg.Edge, cfg.Local, cfg.Peer} {
+		if id == [16]byte{} {
+			return errZeroID
 		}
 	}
-	if cfg.Local == cfg.Peer || !cfg.Transport.Valid() || !cfg.KeyExchange.Valid() || !cfg.Cipher.Valid() {
+	if cfg.Local == cfg.Peer || !cfg.Carrier.valid() || !cfg.KEX.valid() || !cfg.Suite.valid() {
 		return errors.New("invalid peer handshake policy")
 	}
 	return nil
 }
 
-func deriveSession(kex model.KeyExchange, suite model.CipherSuite, initiator bool, first, second *noise.CipherState, pqSecret, binding []byte) (*Session, error) {
+func deriveSession(kex KEX, suite Suite, initiator bool, first, second *flynn.CipherState, pqSecret, binding []byte) (*Session, error) {
 	if first == nil || second == nil {
 		return nil, errors.New("incomplete Noise split")
 	}
 	k1, k2 := first.UnsafeKey(), second.UnsafeKey()
 	var ikm1, ikm2 []byte
 	var domain string
-	switch kex.Effective() {
-	case model.KEXX25519:
+	switch kex {
+	case X25519:
 		if len(pqSecret) != 0 {
 			return nil, errors.New("unexpected ML-KEM secret for x25519")
 		}
 		ikm1, ikm2 = k1[:], k2[:]
 		domain = "GraphNet/peer/v2/"
-	case model.KEXX25519MLKEM768, model.KEXX25519MLKEM1024:
+	case X25519MLKEM768, X25519MLKEM1024:
 		if len(pqSecret) != mlkem.SharedKeySize {
 			return nil, errors.New("invalid ML-KEM shared secret length")
 		}
@@ -359,13 +252,13 @@ func deriveSession(kex model.KeyExchange, suite model.CipherSuite, initiator boo
 			clear(mix2[:])
 		}()
 		ikm1, ikm2 = mix1[:], mix2[:]
-		domain = "GraphNet/peer/v3/" + string(kex.Effective()) + "/"
-	case model.KEXMLKEM768, model.KEXMLKEM1024:
+		domain = "GraphNet/peer/v3/" + string(kex) + "/"
+	case MLKEM768, MLKEM1024:
 		if len(pqSecret) != mlkem.SharedKeySize {
 			return nil, errors.New("invalid ML-KEM shared secret length")
 		}
 		ikm1, ikm2 = pqSecret, pqSecret
-		domain = "GraphNet/peer/v3/" + string(kex.Effective()) + "/"
+		domain = "GraphNet/peer/v3/" + string(kex) + "/"
 	default:
 		return nil, errors.New("unsupported key exchange")
 	}
@@ -408,7 +301,7 @@ func deriveSession(kex model.KeyExchange, suite model.CipherSuite, initiator boo
 }
 
 type Handshake struct {
-	state     *noise.HandshakeState
+	state     *flynn.HandshakeState
 	config    Config
 	localPubX [32]byte
 	decap     func([]byte) ([]byte, error)
@@ -427,12 +320,12 @@ func NewHandshake(config Config) (*Handshake, error) {
 	if err != nil {
 		return nil, err
 	}
-	nc := noise.Config{
-		CipherSuite:   noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashBLAKE2s),
-		Pattern:       noise.HandshakeIK,
+	nc := flynn.Config{
+		CipherSuite:   flynn.NewCipherSuite(flynn.DH25519, flynn.CipherChaChaPoly, flynn.HashBLAKE2s),
+		Pattern:       flynn.HandshakeIK,
 		Initiator:     config.Initiator,
 		Prologue:      prologueBytes,
-		StaticKeypair: noise.DHKey{Private: privX[:], Public: pubX[:]},
+		StaticKeypair: flynn.DHKey{Private: privX[:], Public: pubX[:]},
 	}
 	if config.Initiator {
 		peerX, err := Ed25519PublicToX25519(config.PeerIdentity)
@@ -446,7 +339,7 @@ func NewHandshake(config Config) (*Handshake, error) {
 	} else if len(config.PeerIdentity) != ed25519.PublicKeySize {
 		return nil, errors.New("invalid peer identity")
 	}
-	state, err := noise.NewHandshakeState(nc)
+	state, err := flynn.NewHandshakeState(nc)
 	if err != nil {
 		return nil, err
 	}
@@ -466,12 +359,12 @@ func RespondHandshake(identity ed25519.PrivateKey, msg1 []byte, replay *ReplayFi
 	if err != nil {
 		return nil, nil, err
 	}
-	state, err := noise.NewHandshakeState(noise.Config{
-		CipherSuite:   noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashBLAKE2s),
-		Pattern:       noise.HandshakeIK,
+	state, err := flynn.NewHandshakeState(flynn.Config{
+		CipherSuite:   flynn.NewCipherSuite(flynn.DH25519, flynn.CipherChaChaPoly, flynn.HashBLAKE2s),
+		Pattern:       flynn.HandshakeIK,
 		Initiator:     false,
 		Prologue:      prologueBytes,
-		StaticKeypair: noise.DHKey{Private: privX[:], Public: pubX[:]},
+		StaticKeypair: flynn.DHKey{Private: privX[:], Public: pubX[:]},
 	})
 	if err != nil {
 		return nil, nil, err
@@ -507,7 +400,7 @@ func RespondHandshake(identity ed25519.PrivateKey, msg1 []byte, replay *ReplayFi
 	if err != nil {
 		return nil, nil, err
 	}
-	session, err := deriveSession(cfg.KeyExchange, cfg.Cipher, false, first, second, pqSecret, state.ChannelBinding())
+	session, err := deriveSession(cfg.KEX, cfg.Suite, false, first, second, pqSecret, state.ChannelBinding())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -525,7 +418,7 @@ func verifyResponderPolicy(cfg Config, hello ClientHello, localPubX [32]byte) er
 	if subtle.ConstantTimeCompare(peerX[:], hello.PeerStatic[:]) != 1 || subtle.ConstantTimeCompare(localPubX[:], peerX[:]) == 1 {
 		return errors.New("peer identity authentication failed")
 	}
-	if cfg.Network != hello.Network || cfg.Edge != hello.Edge || cfg.Local != hello.Responder || cfg.Peer != hello.Initiator || cfg.Transport != hello.Transport || cfg.KeyExchange.Effective() != hello.KeyExchange.Effective() || cfg.Cipher != hello.Cipher {
+	if cfg.Network != hello.Network || cfg.Edge != hello.Edge || cfg.Local != hello.Responder || cfg.Peer != hello.Initiator || cfg.Carrier != hello.Carrier || cfg.KEX != hello.KEX || cfg.Suite != hello.Suite {
 		return errors.New("peer handshake policy mismatch")
 	}
 	return nil
@@ -540,7 +433,7 @@ func (h *Handshake) Write() ([]byte, *Session, error) {
 			h.failed = true
 			return nil, nil, errors.New("unexpected initiator write step")
 		}
-		decap, encapPub, err := generateKEM(h.config.KeyExchange)
+		decap, encapPub, err := generateKEM(h.config.KEX)
 		if err != nil {
 			h.failed = true
 			return nil, nil, err
@@ -578,7 +471,7 @@ func (h *Handshake) Write() ([]byte, *Session, error) {
 		return nil, nil, err
 	}
 	h.finished = true
-	session, err := deriveSession(h.config.KeyExchange, h.config.Cipher, false, first, second, pqSecret, h.state.ChannelBinding())
+	session, err := deriveSession(h.config.KEX, h.config.Suite, false, first, second, pqSecret, h.state.ChannelBinding())
 	if err != nil {
 		h.failed = true
 		return nil, nil, err
@@ -621,7 +514,7 @@ func (h *Handshake) Read(message []byte) (*Session, error) {
 			defer clear(pqSecret)
 		}
 		h.finished = true
-		session, err := deriveSession(h.config.KeyExchange, h.config.Cipher, true, first, second, pqSecret, h.state.ChannelBinding())
+		session, err := deriveSession(h.config.KEX, h.config.Suite, true, first, second, pqSecret, h.state.ChannelBinding())
 		if err != nil {
 			h.failed = true
 			return nil, err

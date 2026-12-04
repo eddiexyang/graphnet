@@ -1,4 +1,4 @@
-package secure
+package noise
 
 import (
 	"bytes"
