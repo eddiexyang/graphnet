@@ -64,7 +64,7 @@ func CandidateID(edge, initiator model.ID, endpoint model.ID, family int, method
 }
 
 // Candidates enumerates every allowed remote endpoint/family/method combination.
-// DNS endpoints retain distinct v4/v6 templates. The Mesh expands each template
+// DNS endpoints retain distinct v4/v6 templates. The edge Manager expands each template
 // with ResolveCandidate so every answer has its own retry/session lifecycle.
 func Candidates(local model.ID, peer model.Peer, now time.Time) []Candidate {
 	result := []Candidate{}

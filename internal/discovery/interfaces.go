@@ -62,7 +62,7 @@ func interfaceEndpoints(identity []byte, port uint16, interfaces []net.Interface
 			if !ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast() {
 				continue
 			}
-			// This is the owner's zone. Mesh translates it into each dialing
+			// This is the owner's zone. The edge Manager translates it into each dialing
 			// node's local zone; duplicate addresses on different NICs stay distinct.
 			if ip.Is6() && ip.IsLinkLocalUnicast() {
 				if !validZoneName(iface.Name) {
