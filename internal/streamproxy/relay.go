@@ -1,4 +1,3 @@
-// Package streamproxy terminates TCP at access boundaries and relays bytes.
 package streamproxy
 
 import (
