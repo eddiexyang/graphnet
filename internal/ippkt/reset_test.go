@@ -1,4 +1,4 @@
-package packet
+package ippkt
 
 import (
 	"encoding/binary"
@@ -58,14 +58,14 @@ func TestTCPReset(t *testing.T) {
 			}
 			var pseudo []byte
 			if pair[0].Addr().Is4() {
-				if ipChecksum(reset[:20]) != 0 {
+				if Checksum(reset[:20]) != 0 {
 					t.Fatal("IPv4 header checksum")
 				}
 				pseudo = append(append(pseudo, reset[12:20]...), 0, 6, 0, byte(len(tcp)))
 			} else {
 				pseudo = append(append(pseudo, reset[8:40]...), 0, 0, 0, byte(len(tcp)), 0, 0, 0, 6)
 			}
-			if ipChecksum(append(pseudo, tcp...)) != 0 {
+			if Checksum(append(pseudo, tcp...)) != 0 {
 				t.Fatalf("%s: TCP checksum", tc.name)
 			}
 		}

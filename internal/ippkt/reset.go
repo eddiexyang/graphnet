@@ -1,4 +1,4 @@
-package packet
+package ippkt
 
 import "encoding/binary"
 
@@ -54,7 +54,7 @@ func TCPReset(raw []byte) []byte {
 	if header == 20 {
 		out[9] = 6
 		binary.BigEndian.PutUint16(out[10:12], 0)
-		binary.BigEndian.PutUint16(out[10:12], ipChecksum(out[:20]))
+		binary.BigEndian.PutUint16(out[10:12], Checksum(out[:20]))
 		pseudo = append(append(pseudo, out[12:20]...), 0, 6)
 		pseudo = binary.BigEndian.AppendUint16(pseudo, uint16(len(reply)))
 	} else {
@@ -63,6 +63,6 @@ func TCPReset(raw []byte) []byte {
 		pseudo = binary.BigEndian.AppendUint32(pseudo, uint32(len(reply)))
 		pseudo = append(pseudo, 0, 0, 0, 6)
 	}
-	binary.BigEndian.PutUint16(reply[16:18], ipChecksum(append(pseudo, reply...)))
+	binary.BigEndian.PutUint16(reply[16:18], Checksum(append(pseudo, reply...)))
 	return out
 }

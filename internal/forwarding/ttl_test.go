@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 )
@@ -90,14 +90,14 @@ func TestTraceroute(t *testing.T) {
 						t.Fatal("mutated source")
 					}
 					if ttl <= 1 {
-						info, err := packet.InspectAddresses(payload)
+						info, err := ippkt.InspectAddresses(payload)
 						if err != nil || delivered != n.Nodes[0].ID || info.Source != n.Nodes[1].Address || info.Destination != n.Nodes[0].Address {
 							t.Fatalf("expiry at B: %s %v %v", delivered, info, err)
 						}
 						if !bytes.Equal(payload[h+8:], raw) {
 							t.Fatal("quote changed")
 						}
-					} else if delivered != n.Nodes[2].ID || packet.IPHopLimit(payload) != ttl-1 {
+					} else if delivered != n.Nodes[2].ID || ippkt.IPHopLimit(payload) != ttl-1 {
 						t.Fatal("destination delivery", delivered)
 					}
 				}

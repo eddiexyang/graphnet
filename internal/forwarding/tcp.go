@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/netip"
 
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -21,7 +21,7 @@ func (r *Router) TCPIngress(networkID model.ID, raw []byte) error {
 // metadata. The MTU still bounds each resulting IP segment; ordinary access
 // packets retain their full-packet MTU bound.
 func (r *Router) TCPIngressGSO(networkID model.ID, raw []byte, segmentSize int) error {
-	if segmentSize <= 0 || segmentSize > len(raw) || len(raw) > 65535 || !packet.IsTCP(raw) {
+	if segmentSize <= 0 || segmentSize > len(raw) || len(raw) > 65535 || !ippkt.IsTCP(raw) {
 		return ErrMTU
 	}
 	return r.tcpIngress(networkID, raw, segmentSize)
@@ -35,7 +35,7 @@ func (r *Router) tcpIngress(networkID model.ID, raw []byte, segmentSize int) err
 	if segmentSize > n.mtu {
 		return ErrMTU
 	}
-	info, err := packet.InspectAddresses(raw)
+	info, err := ippkt.InspectAddresses(raw)
 	if err != nil {
 		return err
 	}
@@ -57,7 +57,7 @@ func (r *Router) NextHop(networkID model.ID, destination netip.Addr) (next model
 // TCPNextHop is NextHop for a TCP connection, with its exit and equal-cost
 // next hop chosen by the connection's flow hash.
 func (r *Router) TCPNextHop(networkID model.ID, from, to netip.AddrPort) (next model.ID, local bool, err error) {
-	return r.nextHop(networkID, to.Addr(), func() uint64 { return packet.TCPFlowHash(from, to) })
+	return r.nextHop(networkID, to.Addr(), func() uint64 { return ippkt.TCPFlowHash(from, to) })
 }
 
 func (r *Router) nextHop(networkID model.ID, destination netip.Addr, flow func() uint64) (next model.ID, local bool, err error) {
@@ -86,7 +86,7 @@ func (r *Router) TCPExit(networkID model.ID, from, to netip.AddrPort) (model.ID,
 	if n == nil {
 		return "", ErrNetwork
 	}
-	dest, err := n.exit(to.Addr(), func() uint64 { return packet.TCPFlowHash(from, to) })
+	dest, err := n.exit(to.Addr(), func() uint64 { return ippkt.TCPFlowHash(from, to) })
 	if err != nil {
 		return "", err
 	}
@@ -141,7 +141,7 @@ func (r *Router) TCPEnds(networkID model.ID, from, to netip.AddrPort) (source, d
 	if owner == nil {
 		return "", "", ErrSource
 	}
-	exit, err := n.exit(to.Addr(), func() uint64 { return packet.TCPFlowHash(from, to) })
+	exit, err := n.exit(to.Addr(), func() uint64 { return ippkt.TCPFlowHash(from, to) })
 	if err != nil {
 		return "", "", err
 	}
@@ -156,7 +156,7 @@ func (r *Router) TCPTimeExceeded(ctx context.Context, networkID model.ID, from, 
 	if n == nil {
 		return ErrNetwork
 	}
-	return r.timeExceeded(ctx, n, packet.SYNHeader(from, to, seq, 1))
+	return r.timeExceeded(ctx, n, ippkt.SYNHeader(from, to, seq, 1))
 }
 
 // TCPRoute uses the same weighted/live table and address ownership as datagrams.
@@ -178,7 +178,7 @@ func (r *Router) TCPRoute(request TCPConn, ingress model.ID) (next model.ID, loc
 	if dest.id == n.self.ID {
 		return "", true, nil
 	}
-	next, ok := n.next(dest.id, func() uint64 { return packet.TCPFlowHash(request.From, request.To) })
+	next, ok := n.next(dest.id, func() uint64 { return ippkt.TCPFlowHash(request.From, request.To) })
 	if !ok {
 		return "", false, ErrUnreachable
 	}
@@ -199,7 +199,7 @@ func (r *Router) TCPOutput(ctx context.Context, networkID model.ID, raw []byte) 
 	if n == nil {
 		return ErrNetwork
 	}
-	info, err := packet.InspectAddresses(raw)
+	info, err := ippkt.InspectAddresses(raw)
 	if err != nil {
 		return err
 	}
@@ -207,7 +207,7 @@ func (r *Router) TCPOutput(ctx context.Context, networkID model.ID, raw []byte) 
 	if n.admits(self, info.Destination) {
 		return r.deliver(ctx, networkID, raw)
 	}
-	flow := func() uint64 { info, _ := packet.InspectIP(raw); return info.Flow }
+	flow := func() uint64 { info, _ := ippkt.InspectIP(raw); return info.Flow }
 	dest, err := n.exit(info.Destination, flow)
 	if err != nil {
 		return err
@@ -274,7 +274,7 @@ func (r *Router) TCPOutputBatch(ctx context.Context, networkID model.ID, packets
 		count = 0
 	}
 	for _, raw := range packets {
-		info, err := packet.InspectAddresses(raw)
+		info, err := ippkt.InspectAddresses(raw)
 		if err != nil {
 			flush()
 			result = errors.Join(result, err)

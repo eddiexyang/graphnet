@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
@@ -24,8 +25,8 @@ func buildICMPv4Echo(src, dst netip.Addr, ttl uint8, id, seq uint16, payload []b
 	binary.BigEndian.PutUint16(pkt[24:26], id)
 	binary.BigEndian.PutUint16(pkt[26:28], seq)
 	copy(pkt[28:], payload)
-	binary.BigEndian.PutUint16(pkt[22:24], rawInternetChecksum(pkt[20:]))
-	binary.BigEndian.PutUint16(pkt[10:12], rawInternetChecksum(pkt[:20]))
+	binary.BigEndian.PutUint16(pkt[22:24], ippkt.Checksum(pkt[20:]))
+	binary.BigEndian.PutUint16(pkt[10:12], ippkt.Checksum(pkt[:20]))
 	return pkt
 }
 
@@ -39,7 +40,7 @@ func buildGREv4(src, dst netip.Addr, ttl uint8, payload []byte) []byte {
 	copy(pkt[16:20], dst.AsSlice())
 	binary.BigEndian.PutUint16(pkt[22:24], 0x0800)
 	copy(pkt[24:], payload)
-	binary.BigEndian.PutUint16(pkt[10:12], rawInternetChecksum(pkt[:20]))
+	binary.BigEndian.PutUint16(pkt[10:12], ippkt.Checksum(pkt[:20]))
 	return pkt
 }
 
@@ -68,10 +69,10 @@ func TestClientRawIPTracerouteEchoAndGRE(t *testing.T) {
 		if reply[9] == 1 && len(reply) >= 28 && reply[20] == 8 {
 			reply[20] = 0 // Echo Reply
 			reply[22], reply[23] = 0, 0
-			binary.BigEndian.PutUint16(reply[22:24], rawInternetChecksum(reply[20:]))
+			binary.BigEndian.PutUint16(reply[22:24], ippkt.Checksum(reply[20:]))
 		}
 		reply[10], reply[11] = 0, 0
-		binary.BigEndian.PutUint16(reply[10:12], rawInternetChecksum(reply[:20]))
+		binary.BigEndian.PutUint16(reply[10:12], ippkt.Checksum(reply[:20]))
 		go func() {
 			if err := cn.runtimes[2].SendIP(ctx, netID, reply); err != nil {
 				t.Logf("node2 SendIP err: %v", err)
@@ -124,7 +125,7 @@ func TestClientRawIPTracerouteEchoAndGRE(t *testing.T) {
 		if src != node2Addr || dst != tunSrc {
 			t.Fatalf("echo reply addrs = %s -> %s, want %s -> %s", src, dst, node2Addr, tunSrc)
 		}
-		if rawInternetChecksum(echo[:20]) != 0 || rawInternetChecksum(echo[20:]) != 0 {
+		if ippkt.Checksum(echo[:20]) != 0 || ippkt.Checksum(echo[20:]) != 0 {
 			t.Fatalf("invalid echo reply checksums")
 		}
 		if binary.BigEndian.Uint16(echo[24:26]) != 0x1234 || binary.BigEndian.Uint16(echo[26:28]) != 1 {
@@ -167,7 +168,7 @@ func TestClientRawIPTracerouteEchoAndGRE(t *testing.T) {
 		if src != node0Addr || dst != tunSrc {
 			t.Fatalf("time exceeded addrs = %s -> %s, want %s -> %s", src, dst, node0Addr, tunSrc)
 		}
-		if rawInternetChecksum(rep[:20]) != 0 || rawInternetChecksum(rep[20:]) != 0 {
+		if ippkt.Checksum(rep[:20]) != 0 || ippkt.Checksum(rep[20:]) != 0 {
 			t.Fatalf("invalid outer IPv4/ICMP checksums")
 		}
 		inner := rep[28:]
@@ -175,7 +176,7 @@ func TestClientRawIPTracerouteEchoAndGRE(t *testing.T) {
 		if innerSrc != tunSrc || innerDst != node2Addr {
 			t.Fatalf("quoted inner addrs = %s -> %s, want %s -> %s", innerSrc, innerDst, tunSrc, node2Addr)
 		}
-		if rawInternetChecksum(inner[:20]) != 0 {
+		if ippkt.Checksum(inner[:20]) != 0 {
 			t.Fatalf("invalid quoted inner IPv4 checksum")
 		}
 	}
@@ -195,7 +196,7 @@ func TestClientRawIPTracerouteEchoAndGRE(t *testing.T) {
 		if src != node2Addr || dst != tunSrc {
 			t.Fatalf("GRE reply addrs = %s -> %s, want %s -> %s", src, dst, node2Addr, tunSrc)
 		}
-		if rawInternetChecksum(rep[:20]) != 0 {
+		if ippkt.Checksum(rep[:20]) != 0 {
 			t.Fatalf("invalid GRE IPv4 header checksum")
 		}
 		if !bytes.Equal(rep[24:], grePayload) {
@@ -224,7 +225,7 @@ func TestRawIPv6ICMPRewrite(t *testing.T) {
 	binary.BigEndian.PutUint16(req[44:46], 0xabcd)
 	binary.BigEndian.PutUint16(req[46:48], 3)
 	copy(req[48:], []byte("test"))
-	origCsum := icmpv6Checksum(req[8:24], req[24:40], req[40:])
+	origCsum := ippkt.ICMPv6Checksum(req[8:24], req[24:40], req[40:])
 	binary.BigEndian.PutUint16(req[42:44], origCsum)
 
 	// Outbound SNAT to localOverlay.
@@ -232,7 +233,7 @@ func TestRawIPv6ICMPRewrite(t *testing.T) {
 	if !rewriteOutboundPacket(out, clientSrc, localOverlay) {
 		t.Fatal("rewriteOutboundPacket failed")
 	}
-	if icmpv6Checksum(out[8:24], out[24:40], out[40:]) != 0 {
+	if ippkt.ICMPv6Checksum(out[8:24], out[24:40], out[40:]) != 0 {
 		t.Fatal("invalid outbound ICMPv6 checksum after SNAT")
 	}
 
@@ -246,7 +247,7 @@ func TestRawIPv6ICMPRewrite(t *testing.T) {
 	copy(te[24:40], localOverlay.AsSlice())
 	te[40] = 3 // Time Exceeded
 	copy(te[48:], out)
-	binary.BigEndian.PutUint16(te[42:44], icmpv6Checksum(te[8:24], te[24:40], te[40:]))
+	binary.BigEndian.PutUint16(te[42:44], ippkt.ICMPv6Checksum(te[8:24], te[24:40], te[40:]))
 
 	// Inbound reverse-NAT back to clientSrc.
 	if !rewriteInboundPacket(te, localOverlay, clientSrc) {
@@ -255,7 +256,7 @@ func TestRawIPv6ICMPRewrite(t *testing.T) {
 	if netip.AddrFrom16([16]byte(te[24:40])) != clientSrc {
 		t.Fatal("outer IPv6 dst not restored")
 	}
-	if icmpv6Checksum(te[8:24], te[24:40], te[40:]) != 0 {
+	if ippkt.ICMPv6Checksum(te[8:24], te[24:40], te[40:]) != 0 {
 		t.Fatal("invalid outer ICMPv6 checksum after reverse-NAT")
 	}
 	quoted := te[48:]

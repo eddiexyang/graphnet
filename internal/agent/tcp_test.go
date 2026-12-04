@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/testutil"
@@ -197,7 +197,7 @@ func (d *kernelTUN) ReadOwnedOffloadBatch(buffers [][]byte, sizes, segmentSizes 
 	}
 	for i := range n {
 		raw := buffers[i][:sizes[i]]
-		if !packet.IsTCP(raw) {
+		if !ippkt.IsTCP(raw) {
 			continue
 		}
 		p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(raw)})

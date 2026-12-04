@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -455,7 +455,7 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 	limit := min(len(frames), len(l.data)-l.dataCount)
 	tcpBacked := l.tcpBacked()
 	for i, frame := range frames[:limit] {
-		if tcpBacked && frame[6] == wire.OverlayIP && packet.IsTCP(frame[wire.OverlayHeaderSize:]) {
+		if tcpBacked && frame[6] == wire.OverlayIP && ippkt.IsTCP(frame[wire.OverlayHeaderSize:]) {
 			l.tcpPackets.Add(1)
 			if owners != nil {
 				owners[i].Release()

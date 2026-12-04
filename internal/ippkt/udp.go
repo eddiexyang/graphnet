@@ -1,4 +1,4 @@
-package packet
+package ippkt
 
 import (
 	"encoding/binary"
@@ -28,7 +28,7 @@ func UDP(source, destination netip.AddrPort, payload []byte) []byte {
 		s, d := source.Addr().As4(), destination.Addr().As4()
 		copy(out[12:16], s[:])
 		copy(out[16:20], d[:])
-		binary.BigEndian.PutUint16(out[10:12], ipChecksum(out[:20]))
+		binary.BigEndian.PutUint16(out[10:12], Checksum(out[:20]))
 		pseudo = append(append(append(pseudo, s[:]...), d[:]...), 0, 17)
 		pseudo = binary.BigEndian.AppendUint16(pseudo, uint16(len(udp)))
 	} else {
@@ -41,7 +41,7 @@ func UDP(source, destination netip.AddrPort, payload []byte) []byte {
 		pseudo = binary.BigEndian.AppendUint32(pseudo, uint32(len(udp)))
 		pseudo = append(pseudo, 0, 0, 0, 17)
 	}
-	checksum := ipChecksum(append(pseudo, udp...))
+	checksum := Checksum(append(pseudo, udp...))
 	if checksum == 0 {
 		checksum = 0xffff
 	}

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/eddiexyang/graphnet/internal/packet"
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -38,7 +38,7 @@ func decodeOffloadPacket(virtio, raw []byte, buffers [][]byte, sizes, segmentSiz
 	mss := int(binary.LittleEndian.Uint16(virtio[4:6]))
 	start := int(binary.LittleEndian.Uint16(virtio[6:8]))
 	offset := int(binary.LittleEndian.Uint16(virtio[8:10]))
-	info, err := packet.InspectAddresses(raw)
+	info, err := ippkt.InspectAddresses(raw)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %w", errInvalidOffloadFrame, err)
 	}
@@ -52,7 +52,7 @@ func decodeOffloadPacket(virtio, raw []byte, buffers [][]byte, sizes, segmentSiz
 			binary.BigEndian.PutUint16(raw[start+offset:], 0)
 			binary.BigEndian.PutUint16(raw[start+offset:], ^checksum.Checksum(raw[start:], initial))
 		}
-		if borrow && packet.IsTCP(raw) {
+		if borrow && ippkt.IsTCP(raw) {
 			buffers[0], sizes[0] = raw, len(raw)
 			return 1, nil
 		}

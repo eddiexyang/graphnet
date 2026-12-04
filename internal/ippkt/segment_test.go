@@ -1,4 +1,4 @@
-package packet
+package ippkt
 
 import (
 	"bytes"
@@ -44,14 +44,14 @@ func validTCP(t *testing.T, raw []byte) {
 	tcp := raw[offset:]
 	pseudo := uint32(6) + uint32(len(tcp))
 	if raw[0]>>4 == 4 {
-		if fold(sum(raw[:offset], 0)) != 0xffff {
+		if Fold(Sum(raw[:offset], 0)) != 0xffff {
 			t.Fatal("bad IPv4 checksum")
 		}
-		pseudo = sum(raw[12:20], pseudo)
+		pseudo = Sum(raw[12:20], pseudo)
 	} else {
-		pseudo = sum(raw[8:40], pseudo)
+		pseudo = Sum(raw[8:40], pseudo)
 	}
-	if fold(sum(tcp, pseudo)) != 0xffff {
+	if Fold(Sum(tcp, pseudo)) != 0xffff {
 		t.Fatal("bad TCP checksum")
 	}
 }

@@ -11,8 +11,8 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -163,7 +163,7 @@ func (r *Router) carriesTCP(network, next model.ID) bool {
 // is local (from is nil), or back toward the source Node from, unless that
 // path also starts on a TCP-backed Link.
 func (r *Router) refuseTCP(ctx context.Context, n *network, raw []byte, from, to *node) error {
-	reset := packet.TCPReset(raw)
+	reset := ippkt.TCPReset(raw)
 	if reset == nil {
 		return ErrTCPOverTCP
 	}
@@ -173,7 +173,7 @@ func (r *Router) refuseTCP(ctx context.Context, n *network, raw []byte, from, to
 	if from == nil {
 		return errors.Join(ErrTCPOverTCP, r.deliver(ctx, n.id, reset))
 	}
-	next, ok := n.next(from.id, func() uint64 { info, _ := packet.InspectIP(reset); return info.Flow })
+	next, ok := n.next(from.id, func() uint64 { info, _ := ippkt.InspectIP(reset); return info.Flow })
 	if !ok || r.carriesTCP(n.id, next) {
 		return ErrTCPOverTCP
 	}
@@ -332,7 +332,7 @@ func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*pack
 	if len(raw) > n.mtu {
 		return nil, "", ErrMTU
 	}
-	info, err := packet.InspectIP(raw)
+	info, err := ippkt.InspectIP(raw)
 	if err != nil {
 		return nil, "", err
 	}
@@ -351,7 +351,7 @@ func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*pack
 	if !ok {
 		return nil, "", ErrUnreachable
 	}
-	if packet.IsTCP(raw) && r.carriesTCP(n.id, nextHop) {
+	if ippkt.IsTCP(raw) && r.carriesTCP(n.id, nextHop) {
 		return nil, "", r.refuseTCP(ctx, n, raw, nil, nil)
 	}
 	// Room for the two-byte prefix of a Link's IP message.
@@ -492,7 +492,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 		forward(n.id, nextHop)
 		return nil
 	}
-	info, err := packet.InspectAddresses(raw)
+	info, err := ippkt.InspectAddresses(raw)
 	if err != nil {
 		return err
 	}
@@ -508,7 +508,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 	if p.HopLimit <= 1 {
 		return wire.ErrHopLimit
 	}
-	nextHop, ok := n.next(destination.id, func() uint64 { flow, _ := packet.InspectIP(raw); return flow.Flow })
+	nextHop, ok := n.next(destination.id, func() uint64 { flow, _ := ippkt.InspectIP(raw); return flow.Flow })
 	if !ok {
 		return ErrUnreachable
 	}
@@ -516,23 +516,23 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 		return fmt.Errorf("route would return packet to ingress neighbor")
 	}
 	// The hop limit ends here before a stream could carry the packet on.
-	if packet.IPHopLimit(raw) <= 1 {
+	if ippkt.IPHopLimit(raw) <= 1 {
 		return r.timeExceeded(ctx, n, raw)
 	}
-	if intercept := r.tcpIntercept.Load(); intercept != nil && packet.IsTCP(raw) && (*intercept)(n.id, raw, nextHop) {
+	if intercept := r.tcpIntercept.Load(); intercept != nil && ippkt.IsTCP(raw) && (*intercept)(n.id, raw, nextHop) {
 		return nil
 	}
-	if packet.IsTCP(raw) && r.carriesTCP(n.id, nextHop) {
+	if ippkt.IsTCP(raw) && r.carriesTCP(n.id, nextHop) {
 		return r.refuseTCP(ctx, n, raw, source, destination)
 	}
 	frame[3]--
-	packet.DecrementIPHopLimit(frame[wire.OverlayHeaderSize:])
+	ippkt.DecrementIPHopLimit(frame[wire.OverlayHeaderSize:])
 	forward(n.id, nextHop)
 	return nil
 }
 
 func (r *Router) timeExceeded(ctx context.Context, n *network, raw []byte) error {
-	reply := packet.TimeExceeded(raw, n.self.Address)
+	reply := ippkt.TimeExceeded(raw, n.self.Address)
 	if reply == nil {
 		return nil
 	}
@@ -552,12 +552,12 @@ func (r *Router) RebuildHeader(header []byte, networkWire [16]byte, hopLimit uin
 	if n == nil {
 		return false
 	}
-	info, err := packet.InspectAddresses(payload)
+	info, err := ippkt.InspectAddresses(payload)
 	if err != nil {
 		return false
 	}
 	source := n.sourceOwner(info.Source)
-	destination, err := n.exit(info.Destination, func() uint64 { flow, _ := packet.InspectIP(payload); return flow.Flow })
+	destination, err := n.exit(info.Destination, func() uint64 { flow, _ := ippkt.InspectIP(payload); return flow.Flow })
 	if source == nil || err != nil {
 		return false
 	}

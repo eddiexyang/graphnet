@@ -19,10 +19,10 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/gateway"
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/linkstate"
 	"github.com/eddiexyang/graphnet/internal/mesh"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/transport"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
@@ -540,7 +540,7 @@ func (r *DataPlane) readTunnelPackets(network model.ID, device *runtimeTunnel, b
 		// TCP is forwarded as packets. Consecutive datagrams stay batched.
 		start := 0
 		for i, raw := range packets[:n] {
-			if !packet.IsTCP(raw) {
+			if !ippkt.IsTCP(raw) {
 				continue
 			}
 			if start < i {

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 )
 
@@ -46,7 +46,7 @@ func TestMixedCarriersDeliver(t *testing.T) {
 			from := netip.AddrPortFrom(nodes[0].Address, 5000)
 			to := netip.AddrPortFrom(nodes[2].Address, 5001)
 			message := bytes.Repeat([]byte("across carriers "), 50)
-			got := sendUDP(t, devices[0], devices[2], packet.UDP(from, to, message))
+			got := sendUDP(t, devices[0], devices[2], ippkt.UDP(from, to, message))
 			if source, destination, payload, ok := testutil.UDPDatagram(got); !ok || source != from || destination != to || !bytes.Equal(payload, message) {
 				t.Fatal("the datagram changed")
 			}

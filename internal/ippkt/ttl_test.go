@@ -1,4 +1,4 @@
-package packet
+package ippkt
 
 import (
 	"encoding/binary"
@@ -23,7 +23,7 @@ func TestTimeExceeded(t *testing.T) {
 			raw[0], raw[8], raw[9] = 0x45, 2, 17
 			binary.BigEndian.PutUint16(raw[2:4], uint16(len(raw)))
 			copy(raw[12:20], []byte{10, 0, 0, 1, 10, 0, 0, 3})
-			binary.BigEndian.PutUint16(raw[10:12], ipChecksum(raw[:20]))
+			binary.BigEndian.PutUint16(raw[10:12], Checksum(raw[:20]))
 		}
 		DecrementIPHopLimit(raw)
 		if IPHopLimit(raw) != 1 {
@@ -43,17 +43,17 @@ func TestTimeExceeded(t *testing.T) {
 			binary.BigEndian.PutUint32(pseudo[32:36], uint32(len(reply)-h))
 			pseudo[39] = 58
 			copy(pseudo[40:], reply[h:])
-			if ipChecksum(pseudo) != 0 {
+			if Checksum(pseudo) != 0 {
 				t.Fatal("v6 checksum")
 			}
 			raw[6], raw[40] = 58, 1
 		} else {
-			if len(reply) != 576 || reply[20] != 11 || ipChecksum(reply[:20]) != 0 || ipChecksum(reply[20:]) != 0 || ipChecksum(raw[:20]) != 0 {
+			if len(reply) != 576 || reply[20] != 11 || Checksum(reply[:20]) != 0 || Checksum(reply[20:]) != 0 || Checksum(raw[:20]) != 0 {
 				t.Fatal("v4 checksum/type/bounds")
 			}
 			raw[9], raw[20] = 1, 3
 			raw[10], raw[11] = 0, 0
-			binary.BigEndian.PutUint16(raw[10:12], ipChecksum(raw[:20]))
+			binary.BigEndian.PutUint16(raw[10:12], Checksum(raw[:20]))
 		}
 		if TimeExceeded(raw, source) != nil {
 			t.Fatal("error to error")
@@ -97,11 +97,11 @@ func TestTimeExceededExtensionsAndFragments(t *testing.T) {
 	binary.BigEndian.PutUint16(raw[2:4], uint16(len(raw)))
 	copy(raw[12:20], []byte{10, 0, 0, 1, 10, 0, 0, 3})
 	raw[20], raw[21] = 1, 1 // NOP options followed by end-of-options.
-	fix := func() { raw[10], raw[11] = 0, 0; binary.BigEndian.PutUint16(raw[10:12], ipChecksum(raw[:24])) }
+	fix := func() { raw[10], raw[11] = 0, 0; binary.BigEndian.PutUint16(raw[10:12], Checksum(raw[:24])) }
 	fix()
 	DecrementIPHopLimit(raw)
 	source = netip.MustParseAddr("10.0.0.2")
-	if ipChecksum(raw[:24]) != 0 || TimeExceeded(raw, source) == nil {
+	if Checksum(raw[:24]) != 0 || TimeExceeded(raw, source) == nil {
 		t.Fatal("IPv4 options checksum/reply")
 	}
 	binary.BigEndian.PutUint16(raw[6:8], 1)

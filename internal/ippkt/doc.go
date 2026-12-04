@@ -1,0 +1,3 @@
+// Package ippkt inspects and builds IP packets: addresses, flows, TCP
+// segments, resets, hop limits and ICMP errors.
+package ippkt

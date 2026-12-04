@@ -4,8 +4,8 @@ import (
 	"net/netip"
 
 	"github.com/eddiexyang/graphnet/internal/gateway"
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 )
 
 func gatewayEntries(state *runtimeState) []gateway.Entry {
@@ -89,7 +89,7 @@ func snatDestination(state *runtimeState, network model.ID, addr netip.Addr) boo
 // another network this Agent belongs to without an explicit advertisement of
 // that target network's prefix.
 func crossNetwork(state *runtimeState, network model.ID, raw []byte) bool {
-	info, err := packet.InspectAddresses(raw)
+	info, err := ippkt.InspectAddresses(raw)
 	if err != nil {
 		return false
 	}

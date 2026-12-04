@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -27,7 +27,7 @@ func FuzzFromPeer(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	ip := packet.UDP(netipPort(n.Nodes[0].Address, 1), netipPort(n.Nodes[2].Address, 2), []byte("payload"))
+	ip := ippkt.UDP(netipPort(n.Nodes[0].Address, 1), netipPort(n.Nodes[2].Address, 2), []byte("payload"))
 	frame, _ := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.ID.Wire(), Source: n.Nodes[0].ID.Wire(), Destination: n.Nodes[2].ID.Wire(), HopLimit: 9}, ip)
 	f.Add(frame)
 	f.Fuzz(func(t *testing.T, raw []byte) {

@@ -1,4 +1,4 @@
-package packet
+package ippkt
 
 import (
 	"encoding/binary"
@@ -111,42 +111,23 @@ func SegmentTCP(raw []byte, mss int, emit func([]byte) error) error {
 			binary.BigEndian.PutUint16(out[2:4], uint16(len(out)))
 			binary.BigEndian.PutUint16(out[4:6], binary.BigEndian.Uint16(raw[4:6])+uint16(i))
 			binary.BigEndian.PutUint16(out[10:12], 0)
-			binary.BigEndian.PutUint16(out[10:12], ^fold(sum(out[:offset], 0)))
+			binary.BigEndian.PutUint16(out[10:12], ^Fold(Sum(out[:offset], 0)))
 		} else {
 			binary.BigEndian.PutUint16(out[4:6], uint16(len(out)-40))
 		}
 		binary.BigEndian.PutUint16(tcp[16:18], 0)
 		pseudo := uint32(6) + uint32(len(tcp))
 		if v4 {
-			pseudo = sum(out[12:20], pseudo)
+			pseudo = Sum(out[12:20], pseudo)
 		} else {
-			pseudo = sum(out[8:40], pseudo)
+			pseudo = Sum(out[8:40], pseudo)
 		}
-		binary.BigEndian.PutUint16(tcp[16:18], ^fold(sum(tcp, pseudo)))
+		binary.BigEndian.PutUint16(tcp[16:18], ^Fold(Sum(tcp, pseudo)))
 		if err := emit(out); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func sum(b []byte, initial uint32) uint32 {
-	s := initial
-	for len(b) >= 2 {
-		s += uint32(binary.BigEndian.Uint16(b))
-		b = b[2:]
-	}
-	if len(b) == 1 {
-		s += uint32(b[0]) << 8
-	}
-	return s
-}
-
-func fold(s uint32) uint16 {
-	for s > 0xffff {
-		s = s>>16 + s&0xffff
-	}
-	return uint16(s)
 }
 
 // TCPHeaderLength returns the IP and TCP header bytes before the TCP payload.

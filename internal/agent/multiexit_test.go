@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -274,7 +274,7 @@ func datagramExit(t *testing.T, devices []*kernelTUN, state model.State, from ui
 	source := netip.AddrPortFrom(state.Networks[0].Nodes[0].Address, from)
 	destination := netip.AddrPortFrom(exitServer, 5001)
 	message := []byte(fmt.Sprintf("datagram from %d", from))
-	raw := packet.UDP(source, destination, message)
+	raw := ippkt.UDP(source, destination, message)
 	for attempt := 0; attempt < 50; attempt++ {
 		devices[0].packets <- kernelPacket{raw: bytes.Clone(raw)}
 		select {

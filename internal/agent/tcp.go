@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/packet"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
@@ -123,14 +123,14 @@ func (r *DataPlane) captureTCP(state *runtimeState, network model.ID, raw []byte
 	if tcp == nil {
 		return false
 	}
-	source, destination, flags, ok := packet.TCPFlow(raw)
+	source, destination, flags, ok := ippkt.TCPFlow(raw)
 	if !ok {
 		return false
 	}
 	if tcp.flows.has(source, destination) {
 		return true
 	}
-	if flags&(packet.TCPSyn|packet.TCPAck|packet.TCPRst) != packet.TCPSyn {
+	if flags&(ippkt.TCPSyn|ippkt.TCPAck|ippkt.TCPRst) != ippkt.TCPSyn {
 		return false
 	}
 	if next == "" {
@@ -146,11 +146,11 @@ func (r *DataPlane) captureTCP(state *runtimeState, network model.ID, raw []byte
 	// A SYN from the local TUN is at its source, which spends no hop in the
 	// packet path; a transit SYN already spent this Node's. Either way the
 	// stream carries the hop limit the next relay would see.
-	hops := packet.IPHopLimit(raw)
+	hops := ippkt.IPHopLimit(raw)
 	if fromTUN {
 		hops = uint8(min(int(hops)+1, 255))
 	}
-	seq, _ := packet.TCPSeq(raw)
+	seq, _ := ippkt.TCPSeq(raw)
 	tcp.flows.addSYN(source, destination, hops, seq)
 	return true
 }
@@ -173,12 +173,12 @@ func (r *DataPlane) forwardTCP(state *runtimeState, network model.ID, raw []byte
 	}
 	mss := 65535
 	if segmentSize > 0 {
-		if header, ok := packet.TCPHeaderLength(raw); ok && segmentSize > header {
+		if header, ok := ippkt.TCPHeaderLength(raw); ok && segmentSize > header {
 			mss = segmentSize - header
 		}
 	}
 	var segments [][]byte
-	err := packet.SegmentTCP(raw, mss, func(segment []byte) error {
+	err := ippkt.SegmentTCP(raw, mss, func(segment []byte) error {
 		segments = append(segments, segment)
 		return nil
 	})
@@ -264,7 +264,7 @@ func (r *DataPlane) newTCP(network model.ID, fingerprint string, mtu int, offloa
 				if p.GSOOptions.Type != stack.GSONone && p.GSOOptions.MSS > 0 {
 					mss = int(p.GSOOptions.MSS)
 				}
-				return packet.SegmentTCP(view.AsSlice(), mss, func(segment []byte) error {
+				return ippkt.SegmentTCP(view.AsSlice(), mss, func(segment []byte) error {
 					return state.router.TCPOutput(r.ctx, network, segment)
 				})
 			}
@@ -300,7 +300,7 @@ func (r *DataPlane) newTCP(network model.ID, fingerprint string, mtu int, offloa
 }
 
 func (r *DataPlane) accessPacket(state *runtimeState, ctx context.Context, network model.ID, raw []byte) error {
-	if packet.IsTCP(raw) && state.router.TCPIngress(network, raw) == nil && r.captureTCP(state, network, raw, "") {
+	if ippkt.IsTCP(raw) && state.router.TCPIngress(network, raw) == nil && r.captureTCP(state, network, raw, "") {
 		state.tcp[network].engine.Inject(raw)
 		return nil
 	}

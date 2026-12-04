@@ -1,4 +1,4 @@
-package packet
+package ippkt
 
 import (
 	"encoding/binary"
@@ -21,7 +21,7 @@ func DecrementIPHopLimit(raw []byte) {
 	}
 	raw[8]--
 	raw[10], raw[11] = 0, 0
-	binary.BigEndian.PutUint16(raw[10:12], ipChecksum(raw[:int(raw[0]&15)*4]))
+	binary.BigEndian.PutUint16(raw[10:12], Checksum(raw[:int(raw[0]&15)*4]))
 }
 
 // TimeExceeded quotes the original packet, bounded by the IP minimum MTU.
@@ -36,7 +36,7 @@ func TimeExceeded(raw []byte, source netip.Addr) []byte {
 	header, limit := 20, 576
 	if source.Is4() {
 		offset := int(raw[0]&15) * 4
-		if ipChecksum(raw[:offset]) != 0 || binary.BigEndian.Uint16(raw[6:8])&0x1fff != 0 || raw[12] == 0 {
+		if Checksum(raw[:offset]) != 0 || binary.BigEndian.Uint16(raw[6:8])&0x1fff != 0 || raw[12] == 0 {
 			return nil
 		}
 		if raw[9] == 1 {
@@ -92,37 +92,17 @@ func TimeExceeded(raw []byte, source netip.Addr) []byte {
 		s, d := source.As4(), info.Source.As4()
 		copy(out[12:16], s[:])
 		copy(out[16:20], d[:])
-		binary.BigEndian.PutUint16(out[10:12], ipChecksum(out[:20]))
-		binary.BigEndian.PutUint16(msg[2:4], ipChecksum(msg))
+		binary.BigEndian.PutUint16(out[10:12], Checksum(out[:20]))
+		binary.BigEndian.PutUint16(msg[2:4], Checksum(msg))
 	} else {
 		out[0], out[6], out[7], msg[0] = 0x60, 58, 64, 3
 		binary.BigEndian.PutUint16(out[4:6], uint16(len(msg)))
 		s, d := source.As16(), info.Source.As16()
 		copy(out[8:24], s[:])
 		copy(out[24:40], d[:])
-		pseudo := make([]byte, 40+len(msg))
-		copy(pseudo, out[8:40])
-		binary.BigEndian.PutUint32(pseudo[32:36], uint32(len(msg)))
-		pseudo[39] = 58
-		copy(pseudo[40:], msg)
-		binary.BigEndian.PutUint16(msg[2:4], ipChecksum(pseudo))
+		binary.BigEndian.PutUint16(msg[2:4], ICMPv6Checksum(out[8:24], out[24:40], msg))
 	}
 	return out
-}
-
-func ipChecksum(raw []byte) uint16 {
-	var sum uint32
-	for len(raw) >= 2 {
-		sum += uint32(binary.BigEndian.Uint16(raw))
-		raw = raw[2:]
-	}
-	if len(raw) > 0 {
-		sum += uint32(raw[0]) << 8
-	}
-	for sum>>16 != 0 {
-		sum = sum&0xffff + sum>>16
-	}
-	return ^uint16(sum)
 }
 
 // TCPSeq returns the sequence number of a validated TCP packet.
@@ -152,7 +132,7 @@ func SYNHeader(from, to netip.AddrPort, seq uint32, hopLimit uint8) []byte {
 		src, dst := from.Addr().As4(), to.Addr().As4()
 		copy(ip[12:16], src[:])
 		copy(ip[16:20], dst[:])
-		binary.BigEndian.PutUint16(ip[10:12], ipChecksum(ip))
+		binary.BigEndian.PutUint16(ip[10:12], Checksum(ip))
 		return append(ip, tcp...)
 	}
 	ip := make([]byte, 40, 60)

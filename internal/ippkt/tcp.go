@@ -1,4 +1,4 @@
-package packet
+package ippkt
 
 import "encoding/binary"
 

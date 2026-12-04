@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 )
 
 const (
@@ -380,7 +382,7 @@ func rewriteOutboundPacket(pkt []byte, oldSrc, newSrc netip.Addr) bool {
 		}
 		copy(pkt[12:16], newSrc.AsSlice())
 		pkt[10], pkt[11] = 0, 0
-		binary.BigEndian.PutUint16(pkt[10:12], rawInternetChecksum(pkt[:ihl]))
+		binary.BigEndian.PutUint16(pkt[10:12], ippkt.Checksum(pkt[:ihl]))
 		return true
 	case 6:
 		if len(pkt) < 40 {
@@ -393,7 +395,7 @@ func rewriteOutboundPacket(pkt []byte, oldSrc, newSrc netip.Addr) bool {
 		copy(pkt[8:24], newSrc.AsSlice())
 		if proto == 58 && len(pkt) >= upperOff+4 {
 			pkt[upperOff+2], pkt[upperOff+3] = 0, 0
-			binary.BigEndian.PutUint16(pkt[upperOff+2:upperOff+4], icmpv6Checksum(pkt[8:24], pkt[24:40], pkt[upperOff:]))
+			binary.BigEndian.PutUint16(pkt[upperOff+2:upperOff+4], ippkt.ICMPv6Checksum(pkt[8:24], pkt[24:40], pkt[upperOff:]))
 		}
 		return true
 	default:
@@ -413,7 +415,7 @@ func rewriteInboundPacket(pkt []byte, local, clientSrc netip.Addr) bool {
 		}
 		copy(pkt[16:20], clientSrc.AsSlice())
 		pkt[10], pkt[11] = 0, 0
-		binary.BigEndian.PutUint16(pkt[10:12], rawInternetChecksum(pkt[:ihl]))
+		binary.BigEndian.PutUint16(pkt[10:12], ippkt.Checksum(pkt[:ihl]))
 		if pkt[9] == 1 && len(pkt) >= ihl+8 && isICMPv4Error(pkt[ihl]) {
 			inner := pkt[ihl+8:]
 			if len(inner) >= 20 && inner[0]>>4 == 4 {
@@ -421,9 +423,9 @@ func rewriteInboundPacket(pkt []byte, local, clientSrc netip.Addr) bool {
 				if innerIHL >= 20 && len(inner) >= innerIHL && netip.AddrFrom4([4]byte(inner[12:16])) == local {
 					copy(inner[12:16], clientSrc.AsSlice())
 					inner[10], inner[11] = 0, 0
-					binary.BigEndian.PutUint16(inner[10:12], rawInternetChecksum(inner[:innerIHL]))
+					binary.BigEndian.PutUint16(inner[10:12], ippkt.Checksum(inner[:innerIHL]))
 					pkt[ihl+2], pkt[ihl+3] = 0, 0
-					binary.BigEndian.PutUint16(pkt[ihl+2:ihl+4], rawInternetChecksum(pkt[ihl:]))
+					binary.BigEndian.PutUint16(pkt[ihl+2:ihl+4], ippkt.Checksum(pkt[ihl:]))
 				}
 			}
 		}
@@ -444,71 +446,16 @@ func rewriteInboundPacket(pkt []byte, local, clientSrc netip.Addr) bool {
 					copy(inner[8:24], clientSrc.AsSlice())
 					if innerProto, innerOff, innerOK := ipUpperInfo(inner); innerOK && innerProto == 58 && len(inner) >= innerOff+4 {
 						oldCsum := binary.BigEndian.Uint16(inner[innerOff+2 : innerOff+4])
-						newCsum := checksumAdjustBytes(oldCsum, local.AsSlice(), clientSrc.AsSlice())
+						newCsum := ippkt.AdjustChecksum(oldCsum, local.AsSlice(), clientSrc.AsSlice())
 						binary.BigEndian.PutUint16(inner[innerOff+2:innerOff+4], newCsum)
 					}
 				}
 			}
 			pkt[upperOff+2], pkt[upperOff+3] = 0, 0
-			binary.BigEndian.PutUint16(pkt[upperOff+2:upperOff+4], icmpv6Checksum(pkt[8:24], pkt[24:40], pkt[upperOff:]))
+			binary.BigEndian.PutUint16(pkt[upperOff+2:upperOff+4], ippkt.ICMPv6Checksum(pkt[8:24], pkt[24:40], pkt[upperOff:]))
 		}
 		return true
 	default:
 		return false
 	}
-}
-
-func rawInternetChecksum(data []byte) uint16 {
-	var sum uint32
-	for len(data) >= 2 {
-		sum += uint32(binary.BigEndian.Uint16(data[:2]))
-		data = data[2:]
-	}
-	if len(data) != 0 {
-		sum += uint32(data[0]) << 8
-	}
-	for sum>>16 != 0 {
-		sum = (sum & 0xffff) + (sum >> 16)
-	}
-	return ^uint16(sum)
-}
-
-func icmpv6Checksum(src, dst, payload []byte) uint16 {
-	var sum uint32
-	add := func(b []byte) {
-		for len(b) >= 2 {
-			sum += uint32(binary.BigEndian.Uint16(b[:2]))
-			b = b[2:]
-		}
-		if len(b) != 0 {
-			sum += uint32(b[0]) << 8
-		}
-	}
-	add(src)
-	add(dst)
-	var pseudo [8]byte
-	binary.BigEndian.PutUint32(pseudo[0:4], uint32(len(payload)))
-	pseudo[7] = 58
-	add(pseudo[:])
-	add(payload)
-	for sum>>16 != 0 {
-		sum = (sum & 0xffff) + (sum >> 16)
-	}
-	return ^uint16(sum)
-}
-
-// checksumAdjustBytes applies RFC 1624 incremental checksum adjustment when
-// replacing even-length oldBytes with newBytes inside the covered data.
-func checksumAdjustBytes(csum uint16, oldBytes, newBytes []byte) uint16 {
-	sum := uint32(^csum)
-	for i := 0; i+1 < len(oldBytes) && i+1 < len(newBytes); i += 2 {
-		oldVal := uint32(binary.BigEndian.Uint16(oldBytes[i : i+2]))
-		newVal := uint32(binary.BigEndian.Uint16(newBytes[i : i+2]))
-		sum += (^oldVal) & 0xffff
-		sum += newVal
-	}
-	for sum>>16 != 0 {
-		sum = (sum & 0xffff) + (sum >> 16)
-	}
-	return ^uint16(sum)
 }
