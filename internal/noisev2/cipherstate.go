@@ -1,4 +1,4 @@
-package noise
+package noisev2
 
 import (
 	"encoding/binary"

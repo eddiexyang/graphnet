@@ -18,7 +18,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/noise"
+	"github.com/eddiexyang/graphnet/internal/noisev2"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	quic "github.com/eddiexyang/quic-go"
 )
@@ -54,7 +54,7 @@ type Manager struct {
 	extensionSlots     chan struct{}
 	dns                *endpointDNS
 	identity           ed25519.PrivateKey
-	replay             noise.ReplayFilter
+	replay             noisev2.ReplayFilter
 	ctx                context.Context
 	cancel             context.CancelFunc
 	listener           net.Listener
@@ -258,7 +258,7 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 	m.edges = next
 	admittedPeers := map[[32]byte]bool{}
 	for _, g := range next {
-		if peerX, err := noise.Ed25519PublicToX25519(g.policy.Load().peer.PublicKey); err == nil {
+		if peerX, err := noisev2.Ed25519PublicToX25519(g.policy.Load().peer.PublicKey); err == nil {
 			admittedPeers[peerX] = true
 		}
 	}
@@ -344,6 +344,6 @@ func (m *Manager) Counters() map[string]uint64 {
 	return map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
 }
 
-func (m *Manager) noiseConfig(cfg *policy, kind model.Transport) noise.Config {
-	return noise.Config{Network: cfg.network.Wire(), Edge: cfg.peer.Edge.ID.Wire(), Local: cfg.self.Wire(), Peer: cfg.peer.Node.ID.Wire(), Carrier: noise.Carrier(kind), KEX: noise.KEX(cfg.keyExchange.Effective()), Suite: noise.Suite(cfg.cipher), Identity: m.identity, PeerIdentity: cfg.peer.PublicKey}
+func (m *Manager) noiseConfig(cfg *policy, kind model.Transport) noisev2.Config {
+	return noisev2.Config{Network: cfg.network.Wire(), Edge: cfg.peer.Edge.ID.Wire(), Local: cfg.self.Wire(), Peer: cfg.peer.Node.ID.Wire(), Carrier: noisev2.Carrier(kind), KEX: noisev2.KEX(cfg.keyExchange.Effective()), Suite: noisev2.Suite(cfg.cipher), Identity: m.identity, PeerIdentity: cfg.peer.PublicKey}
 }

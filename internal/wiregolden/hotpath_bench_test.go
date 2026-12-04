@@ -11,15 +11,15 @@ import (
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/noise"
+	"github.com/eddiexyang/graphnet/internal/noisev2"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 )
 
 // Hot-path benchmarks compared before and after the refactor with benchstat:
 // allocs/op must not increase.
 
-func sessions(b *testing.B, suite model.CipherSuite) (*noise.Session, *noise.Session) {
-	hs, err := noise.NewHandshake(config(model.KEXX25519, suite, model.UDP, true))
+func sessions(b *testing.B, suite model.CipherSuite) (*noisev2.Session, *noisev2.Session) {
+	hs, err := noisev2.NewHandshake(config(model.KEXX25519, suite, model.UDP, true))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func sessions(b *testing.B, suite model.CipherSuite) (*noise.Session, *noise.Ses
 	if err != nil {
 		b.Fatal(err)
 	}
-	msg2, rs, err := noise.RespondHandshake(responderKey, msg1, nil, func(noise.ClientHello) (noise.Config, error) {
+	msg2, rs, err := noisev2.RespondHandshake(responderKey, msg1, nil, func(noisev2.ClientHello) (noisev2.Config, error) {
 		return config(model.KEXX25519, suite, model.UDP, false), nil
 	})
 	if err != nil {
@@ -130,7 +130,7 @@ func channelPair(b *testing.B, kind model.Transport) (*link.NoiseChannel, *link.
 			res <- nil
 			return
 		}
-		ch, err := link.AcceptChannel(ctx, c, noise.Carrier(kind), responderKey, nil, func(noise.ClientHello) (noise.Config, error) {
+		ch, err := link.AcceptChannel(ctx, c, noisev2.Carrier(kind), responderKey, nil, func(noisev2.ClientHello) (noisev2.Config, error) {
 			return config(model.KEXX25519, model.AES128GCM, kind, false), nil
 		})
 		if err != nil {

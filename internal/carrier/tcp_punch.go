@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/noise"
+	"github.com/eddiexyang/graphnet/internal/noisev2"
 	"github.com/hashicorp/yamux"
 	"golang.org/x/crypto/curve25519"
 )
@@ -41,7 +41,7 @@ type PunchMux struct {
 
 // punchKeys returns local's X25519 private key and its Ed25519 public key.
 func punchKeys(local ed25519.PrivateKey) ([32]byte, ed25519.PublicKey, error) {
-	privX, _, err := noise.Ed25519PrivateToX25519(local)
+	privX, _, err := noisev2.Ed25519PrivateToX25519(local)
 	if err != nil {
 		return privX, nil, err
 	}
@@ -50,7 +50,7 @@ func punchKeys(local ed25519.PrivateKey) ([32]byte, ed25519.PublicKey, error) {
 
 func punchPairKey(localPrivX [32]byte, peerPub ed25519.PublicKey) ([32]byte, error) {
 	var key [32]byte
-	peerX, err := noise.Ed25519PublicToX25519(peerPub)
+	peerX, err := noisev2.Ed25519PublicToX25519(peerPub)
 	if err != nil {
 		return key, err
 	}

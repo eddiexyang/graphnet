@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
-	"github.com/eddiexyang/graphnet/internal/noise"
+	"github.com/eddiexyang/graphnet/internal/noisev2"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -20,7 +20,7 @@ import (
 // pooled packetbuf storage only for the active record in flight.
 type NoiseSubstream struct {
 	raw        *carrier.QUICSubstream
-	cipher     *noise.SubstreamCipher
+	cipher     *noisev2.SubstreamCipher
 	sendMu     sync.Mutex
 	readMu     sync.Mutex
 	hdr        [4]byte
@@ -29,7 +29,7 @@ type NoiseSubstream struct {
 	pendingOff int
 }
 
-func newSubstream(raw *carrier.QUICSubstream, session *noise.Session) (*NoiseSubstream, error) {
+func newSubstream(raw *carrier.QUICSubstream, session *noisev2.Session) (*NoiseSubstream, error) {
 	cipher, err := session.NewSubstreamCipher(raw.StreamID())
 	if err != nil {
 		raw.Close()
@@ -80,7 +80,7 @@ func (s *NoiseSubstream) Close() error {
 
 var substreamBatchPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, (64<<10)+8*(4+1+noise.SubstreamTagSize))
+		b := make([]byte, (64<<10)+8*(4+1+noisev2.SubstreamTagSize))
 		return &b
 	},
 }
@@ -97,7 +97,7 @@ func (s *NoiseSubstream) SendRecordChunks(kind byte, bodies [][]byte) (bool, err
 	}
 	total := 0
 	for _, body := range bodies {
-		total += 4 + 1 + len(body) + noise.SubstreamTagSize
+		total += 4 + 1 + len(body) + noisev2.SubstreamTagSize
 	}
 	var raw []byte
 	var pooled *[]byte
@@ -117,7 +117,7 @@ func (s *NoiseSubstream) SendRecordChunks(kind byte, bodies [][]byte) (bool, err
 	used := 0
 	var sealed uint64
 	for _, body := range bodies {
-		recLen := 4 + 1 + len(body) + noise.SubstreamTagSize
+		recLen := 4 + 1 + len(body) + noisev2.SubstreamTagSize
 		if _, err := s.cipher.SealRecordInPlace(raw[used:used:used+recLen], kind, body); err != nil {
 			s.cipher.UndoSealN(sealed)
 			return false, err
@@ -136,7 +136,7 @@ func (s *NoiseSubstream) SendRecordChunks(kind byte, bodies [][]byte) (bool, err
 // SendRecord encrypts and writes one record using pooled storage, reporting
 // whether any byte was written to the underlying stream before an error occurred.
 func (s *NoiseSubstream) SendRecord(kind byte, body []byte) (bool, error) {
-	total := 4 + 1 + len(body) + noise.SubstreamTagSize
+	total := 4 + 1 + len(body) + noisev2.SubstreamTagSize
 	buf := packetbuf.Get(total)
 	defer buf.Release()
 
@@ -178,7 +178,7 @@ func (s *NoiseSubstream) SendRecordBatch(kind byte, bodies [][]byte) error {
 	}
 
 	for _, body := range bodies {
-		recLen := 4 + 1 + len(body) + noise.SubstreamTagSize
+		recLen := 4 + 1 + len(body) + noisev2.SubstreamTagSize
 		if recLen > batchCap {
 			if err := flush(); err != nil {
 				return err
@@ -230,7 +230,7 @@ func (s *NoiseSubstream) ReceiveOwnedRecord() (byte, []byte, *packetbuf.Buffer, 
 
 	if s.pending == nil {
 		size := int(binary.BigEndian.Uint32(s.hdr[:]))
-		if size < 1+noise.SubstreamTagSize || size > wire.MaxPlaintext+noise.SubstreamTagSize {
+		if size < 1+noisev2.SubstreamTagSize || size > wire.MaxPlaintext+noisev2.SubstreamTagSize {
 			s.hdrRead = 0
 			return 0, nil, nil, errors.New("invalid substream frame size")
 		}

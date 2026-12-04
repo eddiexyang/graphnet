@@ -16,7 +16,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
-	"github.com/eddiexyang/graphnet/internal/noise"
+	"github.com/eddiexyang/graphnet/internal/noisev2"
 )
 
 // connIngress receives already-classified connections from the main
@@ -275,12 +275,12 @@ func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
 		defer cancel()
 		var selected *Edge
 		actualKind := kind
-		channel, err := link.AcceptChannel(ctx, conn, noise.Carrier(kind), m.identity, &m.replay, func(hello noise.ClientHello) (noise.Config, error) {
+		channel, err := link.AcceptChannel(ctx, conn, noisev2.Carrier(kind), m.identity, &m.replay, func(hello noisev2.ClientHello) (noisev2.Config, error) {
 			resolvedKind := kind
 			if resolvedKind == "" {
 				ws, ok := conn.(*carrier.WebSocket)
 				if !ok || !m.allowsEndpoint(model.Transport(hello.Carrier), ws.EndpointPath()) {
-					return noise.Config{}, errors.New("WebSocket endpoint policy denied")
+					return noisev2.Config{}, errors.New("WebSocket endpoint policy denied")
 				}
 				resolvedKind = model.Transport(hello.Carrier)
 			}
@@ -288,11 +288,11 @@ func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
 			g := m.edges[key{model.IDFromWire(hello.Network), model.IDFromWire(hello.Initiator)}]
 			m.mu.Unlock()
 			if g == nil {
-				return noise.Config{}, errors.New("unconfigured peer")
+				return noisev2.Config{}, errors.New("unconfigured peer")
 			}
 			cfg := g.policy.Load()
 			if cfg.self.Wire() != hello.Responder || cfg.peer.Edge.ID.Wire() != hello.Edge || !slices.Contains(cfg.peer.Edge.Transports, resolvedKind) {
-				return noise.Config{}, errors.New("edge policy denied")
+				return noisev2.Config{}, errors.New("edge policy denied")
 			}
 			selected = g
 			actualKind = resolvedKind

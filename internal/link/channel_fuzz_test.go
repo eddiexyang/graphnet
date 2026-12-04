@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
-	"github.com/eddiexyang/graphnet/internal/noise"
+	"github.com/eddiexyang/graphnet/internal/noisev2"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -19,14 +19,14 @@ func FuzzRespondHandshake(f *testing.F) {
 	seedA, seedB := make([]byte, ed25519.SeedSize), make([]byte, ed25519.SeedSize)
 	seedA[0], seedB[0] = 1, 2
 	keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
-	a := noise.Config{Network: testutil.ID(1).Wire(), Edge: testutil.ID(2).Wire(), Local: testutil.ID(3).Wire(), Peer: testutil.ID(4).Wire(), Carrier: noise.UDP, KEX: noise.X25519, Suite: noise.ChaChaPoly, Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey), Initiator: true}
+	a := noisev2.Config{Network: testutil.ID(1).Wire(), Edge: testutil.ID(2).Wire(), Local: testutil.ID(3).Wire(), Peer: testutil.ID(4).Wire(), Carrier: noisev2.UDP, KEX: noisev2.X25519, Suite: noisev2.ChaChaPoly, Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey), Initiator: true}
 	b := a
 	b.Local, b.Peer, b.Identity, b.PeerIdentity, b.Initiator = a.Peer, a.Local, keyB, keyA.Public().(ed25519.PublicKey), false
-	initHS, _ := noise.NewHandshake(a)
+	initHS, _ := noisev2.NewHandshake(a)
 	msg1, _, _ := initHS.Write()
 	f.Add(msg1)
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		noise.RespondHandshake(keyB, bytes.Clone(raw), nil, func(noise.ClientHello) (noise.Config, error) {
+		noisev2.RespondHandshake(keyB, bytes.Clone(raw), nil, func(noisev2.ClientHello) (noisev2.Config, error) {
 			return b, nil
 		})
 	})
@@ -53,13 +53,13 @@ func channelPair(tb testing.TB) (*NoiseChannel, *NoiseChannel) {
 	seedA, seedB := make([]byte, ed25519.SeedSize), make([]byte, ed25519.SeedSize)
 	seedA[0], seedB[0] = 1, 2
 	keyA, keyB := ed25519.NewKeyFromSeed(seedA), ed25519.NewKeyFromSeed(seedB)
-	a := noise.Config{Network: testutil.ID(1).Wire(), Edge: testutil.ID(2).Wire(), Local: testutil.ID(3).Wire(), Peer: testutil.ID(4).Wire(), Carrier: noise.TCP, KEX: noise.X25519, Suite: noise.ChaChaPoly, Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey)}
+	a := noisev2.Config{Network: testutil.ID(1).Wire(), Edge: testutil.ID(2).Wire(), Local: testutil.ID(3).Wire(), Peer: testutil.ID(4).Wire(), Carrier: noisev2.TCP, KEX: noisev2.X25519, Suite: noisev2.ChaChaPoly, Identity: keyA, PeerIdentity: keyB.Public().(ed25519.PublicKey)}
 	b := a
 	b.Local, b.Peer, b.Identity, b.PeerIdentity = a.Peer, a.Local, keyB, keyA.Public().(ed25519.PublicKey)
 	x, y := net.Pipe()
 	accepted := make(chan *NoiseChannel, 1)
 	go func() {
-		channel, _ := AcceptChannel(ctx, carrier.NewStream(y), noise.TCP, keyB, nil, func(noise.ClientHello) (noise.Config, error) { return b, nil })
+		channel, _ := AcceptChannel(ctx, carrier.NewStream(y), noisev2.TCP, keyB, nil, func(noisev2.ClientHello) (noisev2.Config, error) { return b, nil })
 		accepted <- channel
 	}()
 	sender, err := DialChannel(ctx, carrier.NewStream(x), a)
