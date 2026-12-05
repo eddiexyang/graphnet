@@ -30,7 +30,7 @@ func (c Candidate) NeedsScope() bool {
 }
 
 // ScopeIdentity binds a dialing interface to its current advertised endpoint.
-// It is independent of process/interface enumeration order and live sessions,
+// It is independent of process/interface enumeration order and live Links,
 // but changes on endpoint replacement so stale handshakes cannot reinstall it.
 func ScopeIdentity(endpoint model.Endpoint) string {
 	if endpoint.ID == "" {

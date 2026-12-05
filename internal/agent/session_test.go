@@ -224,10 +224,10 @@ func TestTCPSessionSurvivesLinkFlap(t *testing.T) {
 
 // Toward an Agent without sessions, as the first hop or the egress, the
 // connection uses a plain stream.
-func TestTCPSessionMixedVersions(t *testing.T) {
-	for name, legacy := range map[string]int{"first hop": 1, "egress": 2} {
+func TestTCPSessionWithoutResume(t *testing.T) {
+	for name, without := range map[string]int{"first hop": 1, "egress": 2} {
 		t.Run(name, func(t *testing.T) {
-			agents, devices, state := graphAgents(t, model.TCP, streamOptions{legacy: map[int]bool{legacy: true}}, 3, 2)
+			agents, devices, state := graphAgents(t, model.TCP, streamOptions{noResume: map[int]bool{without: true}}, 3, 2)
 			sessionExchange(t, devices, state, 2, 2<<20, 4<<20, func() {
 				if ingressCount(agents[0]) != 0 {
 					t.Error("a session crossed an Agent without sessions")

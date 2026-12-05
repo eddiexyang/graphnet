@@ -17,8 +17,9 @@ func (m *Manager) EnableStreams(handler StreamHandler) {
 	m.mu.Unlock()
 }
 
-// DisableResume carries streams without TCP sessions, as Agents before them
-// did. It is called before this Manager is published to the dataplane.
+// DisableResume offers and confirms no resume capability, so streams cross
+// this Manager's Links without TCP sessions. It is called before this
+// Manager is published to the dataplane.
 func (m *Manager) DisableResume() {
 	m.mu.Lock()
 	m.noResume = true

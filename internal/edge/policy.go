@@ -9,7 +9,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
-// Candidate IDs describe a stable preference. Bind the introduction separately
+// Candidate IDs describe a stable preference. Bind the HELLO separately
 // to the exact current endpoint URL/source so an old completed handshake cannot
 // claim the replacement endpoint merely by reusing its unchanged ID.
 func endpointFingerprint(endpoint model.Endpoint) [16]byte {
@@ -38,7 +38,7 @@ func observedMethodAllowed(cfg *policy, candidate link.Candidate) bool {
 
 // A configured endpoint authorizes its own live paths, including DNS answers
 // retained across refresh. A vanished STUN lease may renew only an already
-// healthy session; disabling its method/transport still revokes it.
+// healthy Link; disabling its method/transport still revokes it.
 func candidateConfigured(cfg *policy, candidate link.Candidate, healthy bool) bool {
 	if !cfg.peer.Edge.Enabled || !slices.Contains(cfg.peer.Edge.Transports, candidate.Endpoint.Transport) {
 		return false

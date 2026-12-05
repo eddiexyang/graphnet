@@ -9,12 +9,13 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
-// Fresh observations authorize new direct or punch attempts. A healthy
-// authenticated session is stronger evidence than a STUN lease and lets that SAME candidate renew keys
-// during controller/STUN outages. Once all sessions for it fail, the retained
-// candidate is discarded; an expired mapping alone never authorizes a new dial.
-// DNS targets withdrawn by a successful refresh follow the same healthy-session
-// retention rule, provided their configured endpoint and method remain allowed.
+// Fresh observations authorize new direct or punch attempts. A healthy Link
+// is stronger evidence than a STUN lease and lets that same candidate renew
+// keys during controller or STUN outages. Once all Links for it fail, the
+// retained candidate is discarded; an expired mapping alone never authorizes
+// a new dial. DNS targets withdrawn by a successful refresh follow the same
+// healthy-Link retention rule, provided their configured endpoint and method
+// remain allowed.
 func (g *Edge) candidates(cfg *policy, outgoing bool) []link.Candidate {
 	if !cfg.peer.Edge.Enabled {
 		return nil
@@ -56,8 +57,8 @@ func (g *Edge) candidates(cfg *policy, outgoing bool) []link.Candidate {
 			continue
 		}
 		if candidate.Target.IsValid() {
-			// DNS withdrawal does not tear down a live authenticated session.
-			// Only its dialing side retains the old target for session renewal.
+			// DNS withdrawal does not tear down a live Link. Only its
+			// dialing side retains the old target for renewing it.
 			if outgoing {
 				for _, base := range bases {
 					resolved, err := link.ResolveCandidate(base, candidate.Target)

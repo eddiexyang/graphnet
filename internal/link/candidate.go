@@ -56,7 +56,7 @@ func ResolveCandidate(base Candidate, address netip.Addr) (Candidate, error) {
 }
 
 // CandidateID identifies a dialing direction and endpoint policy, independently
-// of live sockets, RTT samples, temporary NAT ports and handshake session keys.
+// of live sockets, RTT samples, temporary NAT ports and handshake keys.
 func CandidateID(edge, initiator model.ID, endpoint model.ID, family int, method Method) string {
 	raw := []byte(string(edge) + "/" + string(initiator) + "/" + string(endpoint) + "/" + string(rune('0'+family)) + "/" + string(method))
 	sum := sha256.Sum256(raw)
@@ -65,7 +65,7 @@ func CandidateID(edge, initiator model.ID, endpoint model.ID, family int, method
 
 // Candidates enumerates every allowed remote endpoint/family/method combination.
 // DNS endpoints retain distinct v4/v6 templates. The edge Manager expands each template
-// with ResolveCandidate so every answer has its own retry/session lifecycle.
+// with ResolveCandidate so every answer has its own retry and Link lifecycle.
 func Candidates(local model.ID, peer model.Peer, now time.Time) []Candidate {
 	result := []Candidate{}
 	if !peer.Edge.Enabled {

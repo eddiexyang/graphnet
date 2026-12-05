@@ -63,7 +63,6 @@ type Options struct {
 	Heartbeat, Timeout, WriteTimeout, RenewAfter time.Duration
 	// Accepted Links leave liveness probing to the dialer: received pings
 	// prove liveness, and own pings only sample RTT every acceptedProbe.
-	// The ping format is unchanged, so older peers keep probing as before.
 	Accepted bool
 	// The capabilities below are those both ends confirmed in HELLO and
 	// HELLO_ACK before the Link starts.

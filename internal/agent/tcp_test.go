@@ -292,8 +292,9 @@ type streamOptions struct {
 	// withoutLinkState applies configurations without topology, so Agents
 	// forward on the compiled routes.
 	withoutLinkState bool
-	// legacy Agents carry streams without TCP sessions, as older versions do.
-	legacy map[int]bool
+	// noResume Agents offer no resume capability and carry streams without
+	// TCP sessions.
+	noResume map[int]bool
 	// snatDial overrides the host TCP dialer for SNAT gateway egress.
 	snatDial func(ctx context.Context, network, address string) (net.Conn, error)
 }
@@ -336,7 +337,7 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 		if i == 0 && clientFixtureEnabled() {
 			configured.Embedded = true
 		}
-		configured.legacyStreams = options.legacy[i]
+		configured.noResume = options.noResume[i]
 		configured.snatDial = options.snatDial
 		configured.TunnelFactory = func(cfg tunnel.Config) (tunnel.Device, error) {
 			device, err := newKernelTUN(cfg, true)
@@ -367,9 +368,9 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 	}
 	// Each Edge chooses streams or packets when a connection starts. Start
 	// after every Edge has a healthy Link and, where offered, stream support.
-	legacyNode := map[model.ID]bool{}
+	noResumeNode := map[model.ID]bool{}
 	for i, node := range state.Networks[0].Nodes {
-		legacyNode[node.ID] = options.legacy[i]
+		noResumeNode[node.ID] = options.noResume[i]
 	}
 	deadline := time.Now().Add(30 * time.Second)
 	for {
@@ -391,7 +392,7 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 					}
 					if streams {
 						ready = ready && current.edges.StreamsAvailable(network.ID, peer.Node.ID)
-						if !options.legacy[i] && !legacyNode[peer.Node.ID] {
+						if !options.noResume[i] && !noResumeNode[peer.Node.ID] {
 							ready = ready && current.edges.ResumeAvailable(network.ID, peer.Node.ID)
 						}
 					}

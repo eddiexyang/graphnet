@@ -31,7 +31,7 @@ func (g *Edge) candidateConnectedLocked(candidate string) bool {
 	return false
 }
 
-// Only the common-Link selector decides which session survives. Comparing both
+// Only the common-Link selector decides which Link survives. Comparing both
 // authenticated observations handles NAT and wildcard UDP sockets without
 // guessing a local source address or merging distinct IP/protocol paths.
 func (g *Edge) deduplicate() {
@@ -88,7 +88,7 @@ func (g *Edge) deduplicate() {
 			if l.ID() == winner.ID() {
 				continue
 			}
-			// While all sessions are renewing, keep them until a fresh healthy
+			// While all Links are renewing, keep them until a fresh healthy
 			// replacement appears rather than suppressing rekey attempts.
 			if winner.RenewalDue() {
 				continue
@@ -165,7 +165,7 @@ func (g *Edge) handleRetirement(winner *link.Link, message link.Retirement) {
 	g.replaceLocked(old, winner)
 	g.retiring[old.ID()].acked = true
 	// Record suppression before acknowledging. A lost ACK is retried on winner;
-	// both sides remember the result even after the redundant UDP session closes.
+	// both sides remember the result even after the redundant UDP Link closes.
 	winner.SendRetirement(old.ID(), true)
 	closeLink = old
 }
