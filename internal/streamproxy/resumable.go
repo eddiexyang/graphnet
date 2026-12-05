@@ -43,6 +43,10 @@ const (
 var orphanLifetime = 30 * time.Second
 
 var ErrUnknownSession = errors.New("egress has no such TCP session")
+
+// ErrRefused is a later node's answer that the target or its next hop is
+// unavailable.
+var ErrRefused = errors.New("TCP stream target refused")
 var ErrStaleGen = errors.New("TCP session generation superseded")
 var ErrSessionEnded = errors.New("egress ended the TCP session")
 
@@ -90,7 +94,7 @@ func ResponseError(status byte) error {
 	case wire.ProxyHopLimit:
 		return ErrHopLimit
 	default:
-		return errors.New("TCP stream target refused")
+		return ErrRefused
 	}
 }
 

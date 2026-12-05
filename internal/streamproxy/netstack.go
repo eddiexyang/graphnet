@@ -2,6 +2,7 @@ package streamproxy
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -45,6 +46,16 @@ type Engine struct {
 	conns       map[*accessConn]netip.Addr
 	wg          sync.WaitGroup
 	flowHook    atomic.Pointer[func(from, to netip.AddrPort, open bool)]
+	// Connections reset because a later node refused them, or because this
+	// node could not carry them on.
+	refusedRemote atomic.Uint64
+	refusedLocal  atomic.Uint64
+}
+
+// Refused reports the connections reset because a later node refused them
+// and those reset because this node could not carry them on.
+func (e *Engine) Refused() (remote, local uint64) {
+	return e.refusedRemote.Load(), e.refusedLocal.Load()
 }
 
 // AbortUnadmitted resets any active local socket whose local host address is
@@ -243,7 +254,15 @@ func (e *Engine) forward(request *tcp.ForwarderRequest) {
 	if err != nil {
 		// A SYN without a route or out of hops is dropped, not reset: the
 		// client retransmits, or a hop already sent it ICMP Time Exceeded.
-		request.Complete(!errors.Is(err, ErrNoRoute) && !errors.Is(err, ErrHopLimit))
+		reset := !errors.Is(err, ErrNoRoute) && !errors.Is(err, ErrHopLimit)
+		request.Complete(reset)
+		switch {
+		case !reset:
+		case errors.Is(err, ErrRefused):
+			e.refusedRemote.Add(1)
+		default:
+			e.refusedLocal.Add(1)
+		}
 		return
 	}
 	defer remote.Close()
@@ -296,8 +315,65 @@ func (e *Engine) Inject(raw []byte) {
 // InjectOwned consumes the reader's packet reference. Its storage and checksum
 // state already belong to the stack, so asynchronous TCP processing is safe.
 func (e *Engine) InjectOwned(p *stack.PacketBuffer) {
+	e.reopen(p)
 	e.ingress.inject(p)
 	p.DecRef()
+}
+
+// reopen lets a SYN open a new connection while the stack still holds the
+// previous one with the same addresses and ports in TIME-WAIT. The stack
+// hands such a SYN only to a listening endpoint, and connections here are
+// forwarded, not listened for: a client that reuses its port at once, as one
+// binding a fixed port does, would get no answer until TIME-WAIT ends. A
+// listening Linux socket accepts it; so does this end. The old endpoint's
+// reset carries an acknowledgement the new SYN's sender cannot accept, so it
+// discards the reset.
+func (e *Engine) reopen(p *stack.PacketBuffer) {
+	id, protocol, ok := synID(p)
+	if !ok {
+		return
+	}
+	if ep, ok := e.stack.FindTransportEndpoint(protocol, tcp.ProtocolNumber, id, 1).(*tcp.Endpoint); ok && tcp.EndpointState(ep.State()) == tcp.StateTimeWait {
+		ep.Abort()
+	}
+}
+
+// synID returns the endpoint a TCP SYN without ACK is for, as the stack
+// identifies it: local is the destination.
+func synID(p *stack.PacketBuffer) (stack.TransportEndpointID, tcpip.NetworkProtocolNumber, bool) {
+	var id stack.TransportEndpointID
+	data := p.Data()
+	first, ok := data.PullUp(1)
+	if !ok {
+		return id, 0, false
+	}
+	var raw, segment []byte
+	var protocol tcpip.NetworkProtocolNumber
+	switch first[0] >> 4 {
+	case 4:
+		if raw, ok = data.PullUp(header.IPv4MinimumSize); !ok || raw[9] != uint8(tcp.ProtocolNumber) || binary.BigEndian.Uint16(raw[6:8])&0x3fff != 0 {
+			return id, 0, false
+		}
+		length := int(raw[0]&0xf) * 4
+		if raw, ok = data.PullUp(length + header.TCPMinimumSize); !ok {
+			return id, 0, false
+		}
+		protocol, segment = ipv4.ProtocolNumber, raw[length:]
+		id.RemoteAddress, id.LocalAddress = tcpip.AddrFrom4Slice(raw[12:16]), tcpip.AddrFrom4Slice(raw[16:20])
+	case 6:
+		if raw, ok = data.PullUp(header.IPv6MinimumSize + header.TCPMinimumSize); !ok || raw[6] != uint8(tcp.ProtocolNumber) {
+			return id, 0, false
+		}
+		protocol, segment = ipv6.ProtocolNumber, raw[header.IPv6MinimumSize:]
+		id.RemoteAddress, id.LocalAddress = tcpip.AddrFrom16Slice(raw[8:24]), tcpip.AddrFrom16Slice(raw[24:40])
+	default:
+		return id, 0, false
+	}
+	if header.TCPFlags(segment[13])&(header.TCPFlagSyn|header.TCPFlagAck|header.TCPFlagRst) != header.TCPFlagSyn {
+		return id, 0, false
+	}
+	id.RemotePort, id.LocalPort = binary.BigEndian.Uint16(segment[0:2]), binary.BigEndian.Uint16(segment[2:4])
+	return id, protocol, true
 }
 func (e *Engine) SetMTU(mtu int) { e.link.SetMTU(uint32(mtu)) }
 

@@ -403,6 +403,13 @@ func (r *DataPlane) Counters() map[string]uint64 {
 	}
 	counters := state.edges.Counters()
 	counters["mtu_dropped"] = r.mtuDropped.Load()
+	var remote, local uint64
+	for _, tcp := range state.tcp {
+		byRemote, byLocal := tcp.engine.Refused()
+		remote, local = remote+byRemote, local+byLocal
+	}
+	counters["tcp_access_refused_remote"] = remote
+	counters["tcp_access_refused_local"] = local
 	for k, v := range r.sessionCounters() {
 		counters[k] = v
 	}
