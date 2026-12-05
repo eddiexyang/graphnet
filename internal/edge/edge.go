@@ -153,7 +153,7 @@ func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, se
 			ErrorCode: link.SubstreamErrorCode,
 		}
 	}
-	if g.manager.linkStateEnabled() {
+	if g.manager.linkStateHandler() != nil {
 		options.LinkState = g
 	}
 	options.SizeProbe = streamTransport(t)

@@ -13,15 +13,13 @@ type StreamHandler func(context.Context, model.ID, model.ID, hop.Hop)
 
 // EnableStreams is called before this Manager is published to the dataplane.
 func (m *Manager) EnableStreams(handler StreamHandler) {
-	m.mu.Lock()
-	m.streamHandler = handler
-	m.mu.Unlock()
+	m.streamHandler.Store(&handler)
 }
 
+// streamsEnabled must not take m.mu: Edges call it while holding their own
+// lock, and Manager.Apply takes Edge locks while holding m.mu.
 func (m *Manager) streamsEnabled() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.streamHandler != nil
+	return m.streamHandler.Load() != nil
 }
 
 // Streams need ordered, reliable delivery from the Link's transport.
@@ -90,7 +88,7 @@ func (m *Manager) acceptMuxStream(g *Edge, s *muxStream) {
 
 func (m *Manager) acceptConnStream(g *Edge, s hop.Hop) {
 	m.mu.Lock()
-	handler := m.streamHandler
+	handler := m.streamHandler.Load()
 	if handler == nil || m.closed {
 		m.mu.Unlock()
 		s.Abort()
@@ -102,6 +100,6 @@ func (m *Manager) acceptConnStream(g *Edge, s hop.Hop) {
 		defer m.wg.Done()
 		defer s.Close()
 		cfg := g.policy.Load()
-		handler(g.ctx, cfg.network, cfg.peer.Node.ID, s)
+		(*handler)(g.ctx, cfg.network, cfg.peer.Node.ID, s)
 	}()
 }

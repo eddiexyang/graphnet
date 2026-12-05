@@ -39,6 +39,23 @@ func (r *recorder) has(kind, reason string) bool {
 // not know B's key.
 func observedPair(t *testing.T, seed byte, transport model.Transport, change func(*model.NetworkConfig), stranger bool) (a, b *edge.Manager, ra, rb *recorder) {
 	t.Helper()
+	ra, rb = &recorder{}, &recorder{}
+	a, b, snapshots := managerPair(t, seed, edge.Options{Record: ra.add}, edge.Options{Record: rb.add})
+	snapA, snapB := snapshots(1, transport, change, stranger)
+	if err := a.Apply(snapA); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Apply(snapB); err != nil {
+		t.Fatal(err)
+	}
+	return a, b, ra, rb
+}
+
+// managerPair runs Managers A, which listens, and B, which dials it. Its
+// snapshots are A's and B's at revision with an Edge on transport; change
+// adjusts B's view of the network, and stranger makes A not know B's key.
+func managerPair(t *testing.T, seed byte, optionsA, optionsB edge.Options) (a, b *edge.Manager, snapshots func(revision uint64, transport model.Transport, change func(*model.NetworkConfig), stranger bool) (model.Snapshot, model.Snapshot)) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	var seedA, seedB, seedC [ed25519.SeedSize]byte
@@ -48,43 +65,38 @@ func observedPair(t *testing.T, seed byte, transport model.Transport, change fun
 		packetbuf.ReleaseAll(owners)
 		return nil
 	}
-	ra, rb = &recorder{}, &recorder{}
-	a, err := edge.New(ctx, keyA, "127.0.0.1", 0, receive, noHeaders{}, edge.Options{Record: ra.add})
+	a, err := edge.New(ctx, keyA, "127.0.0.1", 0, receive, noHeaders{}, optionsA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { a.Close() })
-	b, err = edge.New(ctx, keyB, "127.0.0.1", 0, receive, noHeaders{}, edge.Options{Record: rb.add})
+	b, err = edge.New(ctx, keyB, "127.0.0.1", 0, receive, noHeaders{}, optionsB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.Close() })
 	netID, agentA, agentB, nodeA, nodeB := testutil.ID(1), testutil.ID(11), testutil.ID(12), testutil.ID(10), testutil.ID(20)
-	endpoints := []model.Endpoint{{ID: testutil.ID(41), Transport: transport, Source: model.Manual, URL: fmt.Sprintf("%s://127.0.0.1:%d", transport, a.Port())}}
-	configured := model.Edge{ID: testutil.ID(30), A: nodeA, B: nodeB, Weight: 10, Enabled: true, Transports: []model.Transport{transport}, Methods: model.ConnectionMethods{IPv4Direct: true}}
 	addrA, addrB := netip.MustParseAddr("10.42.0.1"), netip.MustParseAddr("10.42.0.2")
 	directory := []model.Destination{{NodeID: nodeA, Address: addrA, Index: 1}, {NodeID: nodeB, Address: addrB, Index: 2}}
-	network := func(self, peer model.Node, key ed25519.PublicKey, peerEndpoints []model.Endpoint) model.NetworkConfig {
-		return model.NetworkConfig{ID: netID, Name: "net", CIDR: netip.MustParsePrefix("10.42.0.0/24"), MTU: 1280, Cipher: model.ChaCha20Poly1305, FailoverTime: 4000, Directory: directory, Self: self, Peers: []model.Peer{{Edge: configured, Node: peer, PublicKey: key, Endpoints: peerEndpoints}}}
-	}
 	nA, nB := model.Node{ID: nodeA, AgentID: agentA, Name: "A", Address: addrA, Index: 1}, model.Node{ID: nodeB, AgentID: agentB, Name: "B", Address: addrB, Index: 2}
-	knownB := keyB.Public().(ed25519.PublicKey)
-	if stranger {
-		knownB = ed25519.NewKeyFromSeed(seedC[:]).Public().(ed25519.PublicKey)
+	snapshots = func(revision uint64, transport model.Transport, change func(*model.NetworkConfig), stranger bool) (model.Snapshot, model.Snapshot) {
+		endpoints := []model.Endpoint{{ID: testutil.ID(41), Transport: transport, Source: model.Manual, URL: fmt.Sprintf("%s://127.0.0.1:%d", transport, a.Port())}}
+		configured := model.Edge{ID: testutil.ID(30), A: nodeA, B: nodeB, Weight: 10, Enabled: true, Transports: []model.Transport{transport}, Methods: model.ConnectionMethods{IPv4Direct: true}}
+		network := func(self, peer model.Node, key ed25519.PublicKey, peerEndpoints []model.Endpoint) model.NetworkConfig {
+			return model.NetworkConfig{ID: netID, Name: "net", CIDR: netip.MustParsePrefix("10.42.0.0/24"), MTU: 1280, Cipher: model.ChaCha20Poly1305, FailoverTime: 4000, Directory: directory, Self: self, Peers: []model.Peer{{Edge: configured, Node: peer, PublicKey: key, Endpoints: peerEndpoints}}}
+		}
+		knownB := keyB.Public().(ed25519.PublicKey)
+		if stranger {
+			knownB = ed25519.NewKeyFromSeed(seedC[:]).Public().(ed25519.PublicKey)
+		}
+		viewB := network(nB, nA, keyA.Public().(ed25519.PublicKey), endpoints)
+		if change != nil {
+			change(&viewB)
+		}
+		return model.Snapshot{Schema: model.SchemaVersion, Revision: revision, AgentID: agentA, ListenPort: a.Port(), Endpoints: endpoints, Networks: []model.NetworkConfig{network(nA, nB, knownB, nil)}},
+			model.Snapshot{Schema: model.SchemaVersion, Revision: revision, AgentID: agentB, ListenPort: b.Port(), Networks: []model.NetworkConfig{viewB}}
 	}
-	snapA := model.Snapshot{Schema: model.SchemaVersion, Revision: 1, AgentID: agentA, ListenPort: a.Port(), Endpoints: endpoints, Networks: []model.NetworkConfig{network(nA, nB, knownB, nil)}}
-	viewB := network(nB, nA, keyA.Public().(ed25519.PublicKey), endpoints)
-	if change != nil {
-		change(&viewB)
-	}
-	snapB := model.Snapshot{Schema: model.SchemaVersion, Revision: 1, AgentID: agentB, ListenPort: b.Port(), Networks: []model.NetworkConfig{viewB}}
-	if err := a.Apply(snapA); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Apply(snapB); err != nil {
-		t.Fatal(err)
-	}
-	return a, b, ra, rb
+	return a, b, snapshots
 }
 
 func waitUntil(t *testing.T, what string, ok func() bool) {

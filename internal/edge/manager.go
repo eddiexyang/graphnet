@@ -45,7 +45,7 @@ type Manager struct {
 	relayForwarded     atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
 	relayCopied        atomic.Uint64 // bytes a relay copied instead
 	stallResets        atomic.Uint64
-	streamHandler      StreamHandler
+	streamHandler      atomic.Pointer[StreamHandler]
 	linkState          atomic.Pointer[LinkStateHandler]
 	headers            link.Headers
 	extensionMu        sync.Mutex

@@ -19,12 +19,6 @@ func (m *Manager) EnableLinkState(h LinkStateHandler) {
 	m.linkState.Store(&h)
 }
 
-func (m *Manager) linkStateEnabled() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.linkState.Load() != nil && !m.closed
-}
-
 // linkStateHandler must not take m.mu: Edges call it while holding their own
 // lock, and Manager.Apply takes Edge locks while holding m.mu.
 func (m *Manager) linkStateHandler() *LinkStateHandler {
