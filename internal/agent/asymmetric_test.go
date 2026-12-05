@@ -23,10 +23,9 @@ func asymmetricPaths(transports func(edge int) model.Transport) func(*model.Stat
 	}
 }
 
-// Pure TCP and pure UDP paths carry the connection. A mixed path (A-B
-// streams, the rest packets) does not connect, on a0556b7 as on this code: the
-// segment end dials with the original tuple and its replies return through D
-// to A. Mixed paths may break (T3); they still send no TCP over TCP.
+// A connection whose two directions take different paths works, over TCP
+// Links, where it crosses as a stream, and over UDP Links, where it crosses
+// as packets.
 func TestTCPOnAsymmetricEqualCostPaths(t *testing.T) {
 	for _, carrier := range []model.Transport{model.TCP, model.UDP} {
 		t.Run(string(carrier), func(t *testing.T) {

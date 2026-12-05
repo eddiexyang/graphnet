@@ -16,7 +16,8 @@ var ports struct {
 // AgentPort returns a loopback port free for both TCP and UDP, as an Agent
 // listens on both. It is taken below the kernels' ephemeral ranges, where
 // the outgoing sockets of tests running in parallel packages cannot claim it
-// between this check and the Agent's listen, and never twice in a process.
+// between this check and the Agent's listen, never twice in a process, and,
+// where reservePort can, never by two test processes at once.
 func AgentPort(t testing.TB) uint16 {
 	t.Helper()
 	ports.Lock()
@@ -26,7 +27,7 @@ func AgentPort(t testing.TB) uint16 {
 	}
 	for range 1000 {
 		port := uint16(20000 + rand.IntN(12000))
-		if ports.used[port] {
+		if ports.used[port] || !reservePort(port) {
 			continue
 		}
 		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))

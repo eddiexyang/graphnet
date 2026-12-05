@@ -33,6 +33,7 @@ func TestTCPConnectionResetsOnExitChange(t *testing.T) {
 		s.Networks[0].Nodes[1].AdvertisedSubnets = []model.AdvertisedSubnet{{Prefix: prefix, GatewayMode: model.GatewayOff}}
 		s.Networks[0].Nodes[3].AdvertisedSubnets = []model.AdvertisedSubnet{{Prefix: prefix, GatewayMode: model.GatewayOff, Metric: 20}}
 	})
+	debugSessions(t, agents)
 	waitConverged(t, agents[0], state, 0)
 	server := tcpip.AddrFrom4(netip.MustParseAddr("192.168.0.7").As4())
 	accepted := make(chan int, 8)

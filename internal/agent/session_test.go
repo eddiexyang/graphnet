@@ -236,7 +236,7 @@ func TestTCPSessionEndsDuringReroute(t *testing.T) {
 			}
 			go func() {
 				defer conn.Close()
-				// Unread, the greeting makes the client's close a reset.
+				// Half read, the greeting makes the client's close a reset.
 				_, err := conn.Write([]byte("hi"))
 				var raw []byte
 				if err == nil {
@@ -264,9 +264,14 @@ func TestTCPSessionEndsDuringReroute(t *testing.T) {
 		if _, err := conn.Write(payload); err != nil {
 			t.Fatal(err)
 		}
-		// The end and the route change race.
+		// The end and the route change race. A reset needs unread bytes when
+		// the client closes: it takes one byte of the greeting and leaves the
+		// other.
 		if abort {
-			time.Sleep(20 * time.Millisecond) // the greeting arrives unread
+			conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+			if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		delay := time.Duration(mrand.Int64N(int64(200 * time.Millisecond)))
 		go func() {

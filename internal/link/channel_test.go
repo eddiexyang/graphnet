@@ -363,7 +363,7 @@ func receiveClose(t *testing.T, ctx context.Context, c *NoiseChannel) byte {
 func TestSharedConnectionCloseReasons(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	dialers, acceptors, raw := sharedLinks(t, ctx, 4)
+	dialers, acceptors, raw := sharedLinks(t, ctx, 5)
 
 	dialers[0].Close()
 	if r := receiveClose(t, ctx, acceptors[0]); r != wire.CloseNormal {
@@ -388,16 +388,31 @@ func TestSharedConnectionCloseReasons(t *testing.T) {
 		t.Errorf("protocol error: reason %d", r)
 	}
 
-	// Frames past the credit end their Link; its acceptor reads nothing
-	// until then.
+	// Frames past the credit end their Link, though each opens: they are
+	// sealed as dialer 3 seals them and sent past its credit while its
+	// acceptor reads nothing, so grants no more. Link 4's message after them
+	// arrives once the frames before it were taken in, the overrun seen. The
+	// acceptor may still read those that came before the overrun, then fails.
 	body := make([]byte, 8<<10)
+	body[0] = wire.MsgData
 	for range (256<<10)/len(body) + 4 {
-		if err := raw[3].Send(ctx, streamFrame(raw[3].Index(), body)); err != nil {
+		frame := make([]byte, wire.StreamHeaderSize, wire.StreamHeaderSize+len(body)+noise.TagSize)
+		wire.PutStreamHeader(frame, dialers[3].remoteIndex, len(body)+noise.TagSize)
+		frame = dialers[3].streamSeal.Seal(frame, frame[:wire.StreamHeaderSize], body)
+		if err := raw[3].Send(ctx, frame); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := acceptors[3].ReceiveOwnedBatch(ctx); !errors.Is(err, carrier.ErrCreditOverrun) {
-		t.Fatal("overrun:", err)
+	roundTrip(t, dialers[4], acceptors[4], [][]byte{{wire.MsgPing, 4}})
+	for {
+		buffers, err := acceptors[3].ReceiveOwnedBatch(ctx)
+		packetbuf.ReleaseAll(buffers)
+		if err != nil {
+			if !errors.Is(err, carrier.ErrCreditOverrun) {
+				t.Fatal("overrun:", err)
+			}
+			break
+		}
 	}
 	acceptors[3].Close()
 	if r := receiveClose(t, ctx, dialers[3]); r != wire.CloseCredit {
@@ -569,5 +584,42 @@ func TestSharedConnectionManyLinks(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+// Datagrams that do not open are dropped however many arrive in one batch:
+// only the authenticated message after them comes out, as sent.
+func TestUDPDropsForgedDatagrams(t *testing.T) {
+	p := channels(t, noise.UDP, noise.ChaChaPoly, noise.X25519)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	listener := p.dialer.RemoteAddr()
+	next := p.dialer.dgramSeal.Next()
+	for i := range packetbuf.BatchSize + 12 {
+		forged := make([]byte, wire.UDPDataHeaderSize, wire.UDPDataHeaderSize+64)
+		wire.PutUDPDataHeader(forged, p.dialer.remoteIndex, uint32(next+1+uint64(i)))
+		forged = append(forged, bytes.Repeat([]byte{0xaa}, 64)...)
+		if _, err := conn.WriteTo(forged, listener); err != nil {
+			t.Fatal(err)
+		}
+	}
+	message := []byte{wire.MsgPing, 9, 9, 9}
+	datagramFrom(t, p.dialer, next, conn, listener, message)
+	buffers, err := p.acceptor.ReceiveOwnedBatch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packetbuf.ReleaseAll(buffers)
+	if len(buffers) != 1 || !bytes.Equal(buffers[0].Data, message) {
+		var got [][]byte
+		for _, b := range buffers {
+			got = append(got, b.Data)
+		}
+		t.Fatalf("received %x, want only %x", got, message)
 	}
 }

@@ -33,6 +33,9 @@ func physicalInterfaces(interfaces []net.Interface) (map[int]bool, error) {
 	query := func(name string, operation uintptr) ([16]byte, error) {
 		var request [32]byte
 		copy(request[:16], name)
+		// x/sys/unix has no exported ioctl that takes an ifreq for an
+		// arbitrary request on Darwin.
+		//lint:ignore SA1019 the raw call is the only way to issue these requests.
 		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), operation, uintptr(unsafe.Pointer(&request)))
 		var result [16]byte
 		copy(result[:], request[16:])
