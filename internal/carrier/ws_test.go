@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,6 +19,20 @@ import (
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
+func selfSigned(t *testing.T) tls.Certificate {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
 func wsFrame(index uint32, body []byte) []byte {
 	out := make([]byte, wire.WSHeaderSize, wire.WSHeaderSize+len(body))
 	out[0], out[1], out[2], out[3] = byte(index>>24), byte(index>>16), byte(index>>8), byte(index)
@@ -27,15 +43,7 @@ func wsFrame(index uint32, body []byte) []byte {
 // and over wss, whose certificate it does not check: each frame is one binary
 // message in both directions.
 func TestWebSocketMessagesAndUnverifiedTLS(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverTLS, err := PeerServerTLS(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverTLS.NextProtos = []string{"http/1.1"}
+	serverTLS := &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"http/1.1"}}
 	for _, kind := range []string{"ws", "wss"} {
 		t.Run(kind, func(t *testing.T) {
 			accepted := make(chan *websocket.Conn, 1)

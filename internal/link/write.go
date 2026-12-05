@@ -137,10 +137,6 @@ func (l *Link) tcpBacked() bool {
 }
 
 func (l *Link) notifyData() {
-	if l.packetSubReady.Load() {
-		l.notifyPacketSub()
-		return
-	}
 	select {
 	case l.dataReady <- struct{}{}:
 	default:
@@ -218,10 +214,6 @@ func (l *Link) writeLoop() {
 			case <-l.streamWake:
 				count = l.pullStreams(messages[:limit], owners[:limit])
 			case <-l.dataReady:
-				if l.packetSubReady.Load() {
-					l.notifyPacketSub()
-					continue
-				}
 				l.queueMu.Lock()
 				for l.dataCount > 0 && count < limit {
 					data := l.takeData()

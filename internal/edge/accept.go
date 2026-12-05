@@ -216,18 +216,7 @@ func (m *Manager) acceptQUIC() {
 		if err != nil {
 			return
 		}
-		m.wg.Add(1)
-		go func() {
-			defer m.wg.Done()
-			ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
-			defer cancel()
-			l, err := conn.Accept(ctx)
-			if err != nil {
-				conn.Close()
-				return
-			}
-			m.accept(l, model.QUIC)
-		}()
+		m.accept(conn, model.QUIC)
 	}
 }
 func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
@@ -251,8 +240,11 @@ func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
 		defer func() { <-m.acceptSlots }()
 		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
 		defer cancel()
-		channel, err := link.AcceptChannel(ctx, conn, noiseCarrier(kind), m.identity, &m.replay, m.authorize)
-		if err != nil {
+		var channel *link.NoiseChannel
+		var err error
+		if q, ok := conn.(*carrier.QUIC); ok {
+			channel = link.QUICChannel(q)
+		} else if channel, err = link.AcceptChannel(ctx, conn, noiseCarrier(kind), m.identity, &m.replay, m.authorize); err != nil {
 			return
 		}
 		raw, err := channel.Receive(ctx)

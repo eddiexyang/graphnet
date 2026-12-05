@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/sockets"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -45,13 +46,16 @@ type UDP struct {
 	peers        map[uint32]*Datagram
 	inits        map[initKey]*Datagram
 	quic         *QUICHub
-	pending      int // Datagrams whose Link has not completed its handshake.
-	accept       chan *Datagram
-	done         chan struct{}
-	closeOnce    sync.Once
-	wg           sync.WaitGroup
-	stunMu       sync.Mutex
-	stunPending  map[[12]byte]*stunTransaction
+	// hooks are those of the sockets, for the sockets a QUIC connection
+	// migrates to.
+	hooks       sockets.Hooks
+	pending     int // Datagrams whose Link has not completed its handshake.
+	accept      chan *Datagram
+	done        chan struct{}
+	closeOnce   sync.Once
+	wg          sync.WaitGroup
+	stunMu      sync.Mutex
+	stunPending map[[12]byte]*stunTransaction
 }
 
 // Datagram is one Link's frames on the UDP socket, received under its own
@@ -74,11 +78,16 @@ type Datagram struct {
 // ListenUDP shares each address family's data socket between Links, QUIC
 // and STUN. The sockets use the hooks of ctx.
 func ListenUDP(ctx context.Context, address string) (*UDP, error) {
-	sockets, err := listenUDPSockets(ctx, address)
+	listened, err := listenUDPSockets(ctx, address)
 	if err != nil {
 		return nil, err
 	}
-	return newUDP(sockets)
+	hub, err := newUDP(listened)
+	if err != nil {
+		return nil, err
+	}
+	hub.hooks = sockets.From(ctx)
+	return hub, nil
 }
 
 func newUDP(sockets []*net.UDPConn) (*UDP, error) {
@@ -247,7 +256,6 @@ func (h *UDP) receivePackets(socket *net.UDPConn, packets []udpPacket) {
 		return
 	default:
 	}
-	now := time.Now()
 	var pending [packetbuf.BatchSize]*packetbuf.Buffer
 	var previous *Datagram
 	count := 0
@@ -265,14 +273,11 @@ func (h *UDP) receivePackets(socket *net.UDPConn, packets []udpPacket) {
 			continue
 		}
 		remote := netip.AddrPortFrom(p.remote.Addr().Unmap(), p.remote.Port())
-		if h.quic != nil {
-			if len(raw) == quicKnockSize && h.quic.knock(raw, remote, now) {
-				continue
-			}
-			if h.quic.admit(raw, remote, now) {
+		if raw[0]&0x40 != 0 {
+			if h.quic != nil {
 				h.quic.sockets[socket].pass(raw, p.remote)
-				continue
 			}
+			continue
 		}
 		var peer *Datagram
 		switch raw[0] {

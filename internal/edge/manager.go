@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -35,6 +36,7 @@ type policy struct {
 	endpoints   []model.Endpoint
 	// failover is the Network's failover time; see linkTiming.
 	failover time.Duration
+	mtu      int
 }
 type Manager struct {
 	// muxResent counts stream frames sent again after a Link change;
@@ -84,7 +86,9 @@ type Manager struct {
 
 // Options configures transport and mux receive windows for a Manager.
 type Options struct {
-	QUIC         carrier.QUICOptions
+	QUIC carrier.QUICOptions
+	// QUICResetKey keys QUIC stateless resets; see carrier.QUICConfig.
+	QUICResetKey [32]byte
 	StreamWindow uint64
 	// PreferredTransport, when set and allowed by an Edge, causes the dialer to
 	// use only this transport while healthy, falling back to other allowed
@@ -101,12 +105,13 @@ func New(parent context.Context, identity ed25519.PrivateKey, host string, port 
 		quicBudget = quic.NewStreamReceiveBudget(opts.StreamWindow)
 		opts.QUIC.StreamReceiveBudget = quicBudget
 	}
-	listener, udp, quicHub, err := listenTransports(parent, identity, host, port, carrier.ListenTCP, opts.QUIC)
+	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, quicBudget: quicBudget, preferredTransport: opts.PreferredTransport}
+	listener, udp, quicHub, err := listenTransports(parent, host, port, carrier.ListenTCP, carrier.QUICConfig{Identity: m.identity, ResetKey: opts.QUICResetKey, Authorize: m.authorize, Replay: &m.replay, Options: opts.QUIC})
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(parent)
-	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), ctx: ctx, cancel: cancel, listener: listener, udp: udp, receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, quicBudget: quicBudget, preferredTransport: opts.PreferredTransport}
+	m.ctx, m.cancel = context.WithCancel(parent)
+	m.listener, m.udp = listener, udp
 	m.extensionSlots = make(chan struct{}, 4)
 	m.dns = newEndpointDNS()
 	m.tcp = listener
@@ -195,6 +200,9 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 		}
 	}
 	m.dns.configure(hosts)
+	for _, network := range snapshot.Networks {
+		carrier.SetQUICMTU(network.MTU)
+	}
 	old := m.edges
 	next := make(map[key]*Edge)
 	retired := []*Edge{}
@@ -202,7 +210,7 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 	for _, network := range snapshot.Networks {
 		for _, p := range network.Peers {
 			k := key{network.ID, p.Node.ID}
-			cfg := &policy{network: network.ID, self: network.Self.ID, keyExchange: network.KeyExchange.Effective(), cipher: network.Cipher, peer: p, endpoints: snapshot.Endpoints, failover: model.FailoverDuration(network.FailoverTime)}
+			cfg := &policy{network: network.ID, self: network.Self.ID, keyExchange: network.KeyExchange.Effective(), cipher: network.Cipher, peer: p, endpoints: snapshot.Endpoints, failover: model.FailoverDuration(network.FailoverTime), mtu: network.MTU}
 			if existing := old[k]; existing != nil && compatible(existing.policy.Load(), cfg) {
 				retiredLinks = append(retiredLinks, existing.updatePolicy(cfg)...)
 				next[k] = existing
@@ -247,7 +255,7 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 	return nil
 }
 func compatible(a, b *policy) bool {
-	return a.network == b.network && a.self == b.self && a.keyExchange == b.keyExchange && a.cipher == b.cipher && a.peer.Node.ID == b.peer.Node.ID && a.peer.Edge.ID == b.peer.Edge.ID && bytes.Equal(a.peer.PublicKey, b.peer.PublicKey)
+	return a.network == b.network && a.mtu == b.mtu && a.self == b.self && a.keyExchange == b.keyExchange && a.cipher == b.cipher && a.peer.Node.ID == b.peer.Node.ID && a.peer.Edge.ID == b.peer.Edge.ID && bytes.Equal(a.peer.PublicKey, b.peer.PublicKey)
 }
 
 func (m *Manager) Send(ctx context.Context, network, remote model.ID, frame []byte) error {
@@ -304,4 +312,24 @@ func (m *Manager) Report() []model.LinkStatus {
 // Counters reports data-plane event totals for the Agent's report.
 func (m *Manager) Counters() map[string]uint64 {
 	return map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
+}
+
+// NetworkChanged moves every QUIC Link this side dialed to a fresh socket,
+// as when the device changed networks. A Link that fails to move is left to
+// its health checks.
+func (m *Manager) NetworkChanged(ctx context.Context) {
+	m.mu.Lock()
+	edges := slices.Collect(maps.Values(m.edges))
+	m.mu.Unlock()
+	var links []*link.Link
+	for _, g := range edges {
+		g.mu.Lock()
+		links = slices.AppendSeq(links, maps.Values(g.links))
+		g.mu.Unlock()
+	}
+	var wg sync.WaitGroup
+	for _, l := range links {
+		wg.Go(func() { l.Migrate(ctx) })
+	}
+	wg.Wait()
 }

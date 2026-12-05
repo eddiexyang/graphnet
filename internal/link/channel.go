@@ -33,10 +33,11 @@ const (
 	udpFraming    framing = iota // [type][receiver][counter low] + sealed
 	streamFraming                // [index][length] + sealed
 	wsFraming                    // [index] + sealed
+	quicFraming                  // the message; QUIC frames and protects it
 )
 
 func (f framing) header() int {
-	return [...]int{wire.UDPDataHeaderSize, wire.StreamHeaderSize, wire.WSHeaderSize}[f]
+	return [...]int{wire.UDPDataHeaderSize, wire.StreamHeaderSize, wire.WSHeaderSize, 0}[f]
 }
 
 // framingOf returns a carrier connection's framing and the index the peer
@@ -46,8 +47,6 @@ func framingOf(conn carrier.Conn) (framing, uint32, error) {
 	case *carrier.Datagram:
 		return udpFraming, c.Index(), nil
 	case *carrier.StreamLink:
-		return streamFraming, c.Index(), nil
-	case *carrier.QUICLink:
 		return streamFraming, c.Index(), nil
 	case *carrier.WebSocket:
 		return wsFraming, c.Index(), nil
@@ -98,7 +97,7 @@ type DialConfig struct {
 type Authorize func(noise.Initiation) (ed25519.PublicKey, error)
 
 // StreamIndex returns a fresh index for a Link this side opens on a TCP,
-// WebSocket or QUIC connection to peer.
+// WebSocket connection to peer.
 func StreamIndex(local, peer ed25519.PublicKey) uint32 {
 	lower := bytes.Compare(local, peer) < 0
 	for {
@@ -259,8 +258,7 @@ func respBody(f framing, index uint32, frame []byte) []byte {
 	return bytes.Clone(body)
 }
 
-// appendHandshakeFrame frames a handshake body on a TCP, QUIC or WebSocket
-// Link.
+// appendHandshakeFrame frames a handshake body on a TCP or WebSocket Link.
 func appendHandshakeFrame(dst []byte, f framing, index uint32, body []byte) []byte {
 	if f == wsFraming {
 		return append(binary.BigEndian.AppendUint32(dst, index), body...)
@@ -365,6 +363,11 @@ func newChannel(conn carrier.Conn, f framing, keys noise.Result, peer ed25519.Pu
 	return c, nil
 }
 
+// QUICChannel is the Link on a QUIC connection, whose handshake QUIC ran.
+func QUICChannel(q *carrier.QUIC) *NoiseChannel {
+	return &NoiseChannel{conn: q, framing: quicFraming, keys: q.Keys(), peer: bytes.Clone(q.Peer()), created: time.Now()}
+}
+
 // Share makes this Link one of several on its TCP connection, which its
 // HELLO showed to be hole-punched; the Links then send on credit. It must
 // be called before the Link starts.
@@ -415,6 +418,9 @@ func (c *NoiseChannel) sendExempt(ctx context.Context, payload []byte) error {
 }
 
 func (c *NoiseChannel) send(ctx context.Context, payloads [][]byte) error {
+	if c.framing == quicFraming {
+		return c.conn.(*carrier.QUIC).SendBatch(ctx, payloads)
+	}
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	header := c.framing.header()
@@ -543,6 +549,8 @@ func (c *NoiseChannel) open(ctx context.Context, frame []byte) ([]byte, error) {
 		default:
 			return nil, nil
 		}
+	case quicFraming:
+		plain = frame
 	default:
 		header := c.framing.header()
 		opened, err := c.streamOpen.Open(frame[:header], frame[header:])

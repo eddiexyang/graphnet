@@ -173,15 +173,24 @@ func SubstreamErrorCode(err error) (uint64, bool) {
 	return carrier.StreamErrorCode(err)
 }
 
+// Migrate moves a QUIC Link this side dialed to a fresh socket.
+func (c *NoiseChannel) Migrate(ctx context.Context) error {
+	q, ok := c.conn.(*carrier.QUIC)
+	if !ok {
+		return errors.New("only a QUIC Link migrates")
+	}
+	return q.Migrate(ctx)
+}
+
 // SupportsSubstreams reports a QUIC Link, whose connection carries other
 // streams beside stream 0.
 func (c *NoiseChannel) SupportsSubstreams() bool {
-	_, ok := c.conn.(*carrier.QUICLink)
+	_, ok := c.conn.(*carrier.QUIC)
 	return ok
 }
 
 func (c *NoiseChannel) OpenSubstream(ctx context.Context, urgency int8, incremental bool) (*RecordStream, error) {
-	q, ok := c.conn.(*carrier.QUICLink)
+	q, ok := c.conn.(*carrier.QUIC)
 	if !ok {
 		return nil, errors.New("carrier does not support substreams")
 	}
@@ -193,7 +202,7 @@ func (c *NoiseChannel) OpenSubstream(ctx context.Context, urgency int8, incremen
 }
 
 func (c *NoiseChannel) AcceptSubstream(ctx context.Context) (*RecordStream, error) {
-	q, ok := c.conn.(*carrier.QUICLink)
+	q, ok := c.conn.(*carrier.QUIC)
 	if !ok {
 		return nil, errors.New("carrier does not support substreams")
 	}

@@ -66,13 +66,10 @@ const (
 	HopFlagExplicit = 1 << 1
 )
 
-// QUIC substream record kinds. The packet substream uses 1..2; hop streams
-// use 10..11.
+// Record kinds on a QUIC hop stream: data, and FIN with one flags byte.
 const (
-	RecordPackets     = 1
-	RecordPacketFrame = 2
-	RecordHopData     = 10
-	RecordHopFin      = 11
+	RecordHopData = 10
+	RecordHopFin  = 11
 )
 
 // Before HELLO_ACK, neither side sends another message. CREDIT and CLOSE

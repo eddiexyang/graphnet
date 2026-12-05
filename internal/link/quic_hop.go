@@ -73,13 +73,6 @@ func (l *Link) SawStream(now time.Time) {
 	l.sawStream(now)
 }
 
-func (l *Link) notifyPacketSub() {
-	select {
-	case l.packetSubWake <- struct{}{}:
-	default:
-	}
-}
-
 // SendHopDelivered coalesces a native QUIC hop stream's session delivery state
 // for transmission on Stream 0 without blocking or dropping the latest offset.
 func (l *Link) SendHopDelivered(streamID, consumed, delivered uint64, finConsumed, explicit bool) {
@@ -149,28 +142,6 @@ func (l *Link) pullHopAcks(dst [][]byte) int {
 	return n
 }
 
-func (l *Link) startQUICSubstreams(openPacket bool) {
-	l.wg.Add(1)
-	go l.acceptSubstreamsLoop()
-	if openPacket {
-		l.wg.Add(1)
-		go l.openPacketSubstream()
-	}
-}
-
-func (l *Link) openPacketSubstream() {
-	defer l.wg.Done()
-	sub, err := l.OpenSubstream(l.ctx, 1, false)
-	if err != nil {
-		return
-	}
-	if _, err := sub.SendRecord(wire.RecordPackets, nil); err != nil {
-		sub.Close()
-		return
-	}
-	l.attachPacketSubstream(sub)
-}
-
 func (l *Link) acceptSubstreamsLoop() {
 	defer l.wg.Done()
 	if l.options.Substreams == nil || l.options.Substreams.Accept == nil {
@@ -194,14 +165,6 @@ func (l *Link) acceptSubstreamsLoop() {
 				return
 			}
 			switch kind {
-			case wire.RecordPackets:
-				owner.Release()
-				if len(body) != 0 || !l.options.Accepted {
-					sub.Close()
-					return
-				}
-				sub.SetPriority(1, false)
-				l.attachPacketSubstream(sub)
 			case wire.RecordHopData, wire.RecordHopFin:
 				sub.SetPriority(3, true)
 				if l.options.QUICStreamHandler == nil {
@@ -215,158 +178,5 @@ func (l *Link) acceptSubstreamsLoop() {
 				sub.Close()
 			}
 		}(sub)
-	}
-}
-
-func (l *Link) attachPacketSubstream(sub Substream) {
-	if !l.packetSubSet.CompareAndSwap(false, true) {
-		sub.Close()
-		return
-	}
-	context.AfterFunc(l.ctx, func() { _ = sub.Close() })
-	l.packetSubReady.Store(true)
-	l.queueMu.Lock()
-	hasData := l.dataCount > 0
-	l.queueMu.Unlock()
-	if hasData {
-		l.notifyPacketSub()
-	}
-	l.wg.Add(2)
-	go l.packetWriteLoop(sub)
-	go l.packetReadLoop(sub)
-}
-
-func (l *Link) packetWriteLoop(sub Substream) {
-	defer l.wg.Done()
-	defer sub.Close()
-	var messages [packetbuf.BatchSize][]byte
-	var owners [packetbuf.BatchSize]*packetbuf.Buffer
-	defer func() {
-		packetbuf.ReleaseAll(owners[:])
-	}()
-	for {
-		select {
-		case <-l.ctx.Done():
-			return
-		case <-l.packetSubWake:
-		}
-		for {
-			count := 0
-			l.queueMu.Lock()
-			for l.dataCount > 0 && count < len(messages) {
-				data := l.takeData()
-				if data.generation%2 == 0 || data.generation != l.dataGeneration.Load() {
-					l.dropped.Add(1)
-					data.buffer.Release()
-					continue
-				}
-				messages[count], owners[count] = data.raw, data.buffer
-				count++
-			}
-			more := l.dataCount > 0
-			l.queueMu.Unlock()
-			if count == 0 {
-				break
-			}
-			err := sub.SendRecordBatch(wire.RecordPacketFrame, messages[:count])
-			for i, raw := range messages[:count] {
-				if err == nil {
-					switch {
-					case raw[0] == wire.MsgData:
-						l.tx.Add(uint64(len(raw) - 1))
-					case raw[0] == wire.MsgIP:
-						l.tx.Add(uint64(len(raw) - 2 + wire.OverlayHeaderSize))
-					}
-				}
-				messages[i] = nil
-				owners[i].Release()
-				owners[i] = nil
-			}
-			if err != nil {
-				l.stop()
-				return
-			}
-			if !more {
-				break
-			}
-		}
-	}
-}
-
-func (l *Link) packetReadLoop(sub Substream) {
-	defer l.wg.Done()
-	var ready [packetbuf.BatchSize]*packetbuf.Buffer
-	count := 0
-	flush := func() {
-		if count == 0 {
-			return
-		}
-		l.dropped.Add(uint64(l.ownedPackets.Put(ready[:count])))
-		clear(ready[:count])
-		count = 0
-	}
-	defer func() {
-		packetbuf.ReleaseAll(ready[:count])
-	}()
-	for {
-		kind, body, owner, err := sub.ReceiveOwnedRecord()
-		if err != nil {
-			owner.Release()
-			flush()
-			if l.ctx.Err() == nil {
-				l.stop()
-			}
-			return
-		}
-		if kind != wire.RecordPacketFrame || len(body) == 0 {
-			owner.Release()
-			flush()
-			l.stop()
-			return
-		}
-		switch body[0] {
-		case wire.MsgData:
-			if len(body) <= wire.OverlayHeaderSize+1 || len(body) > wire.MaxOverlayFrame+1 || wire.OverlayKind(body[1:]) == wire.OverlayIP {
-				owner.Release()
-				flush()
-				l.stop()
-				return
-			}
-			l.rx.Add(uint64(len(body) - 1))
-			// owner.Data holds [kind (1B)][wire.MsgData (1B)][overlay frame...].
-			owner.Advance(2)
-			ready[count] = owner
-			count++
-		case wire.MsgIP:
-			if len(body) <= 2 || len(body)-2 > wire.MaxIPPacket {
-				owner.Release()
-				flush()
-				l.stop()
-				return
-			}
-			buffer := packetbuf.Get(wire.OverlayHeaderSize + len(body) - 2)
-			if !l.headers.Rebuild(buffer.Data[:wire.OverlayHeaderSize], l.networkWire, body[1], body[2:]) {
-				buffer.Release()
-				owner.Release()
-				l.dropped.Add(1)
-				continue
-			}
-			copy(buffer.Data[wire.OverlayHeaderSize:], body[2:])
-			owner.Release()
-			l.rx.Add(uint64(len(buffer.Data)))
-			ready[count] = buffer
-			count++
-		default:
-			owner.Release()
-			flush()
-			l.stop()
-			return
-		}
-		if count == len(ready) {
-			flush()
-		} else {
-			// Flush promptly when no buffered data waits on the stream reader.
-			flush()
-		}
 	}
 }

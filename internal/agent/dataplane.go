@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,9 @@ type DataPlaneOptions struct {
 	// StreamReceiveWindow caps a mux stream fallback receive window (0 = 32 MiB).
 	StreamReceiveWindow uint64
 	PreferredTransport  model.Transport
+	// QUICResetKey keys QUIC stateless resets; LoadQUICResetKey keeps one
+	// across restarts. A zero key is replaced by a random one.
+	QUICResetKey [32]byte
 	// legacyStreams makes this Agent carry streams without TCP sessions, as
 	// older versions do. Tests use it for mixed versions.
 	legacyStreams bool
@@ -90,6 +94,9 @@ func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options D
 	}
 	if options.Logger == nil {
 		options.Logger = slog.Default()
+	}
+	if options.QUICResetKey == ([32]byte{}) {
+		rand.Read(options.QUICResetKey[:])
 	}
 	ctx, cancel := context.WithCancel(parent)
 	runtime := &DataPlane{identity: append(ed25519.PrivateKey{}, identity...), options: options, ctx: ctx, cancel: cancel, discoveryWake: make(chan struct{}, 1), repairWake: make(chan struct{}, 1)}
@@ -208,6 +215,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 				MaxStreamReceiveWindow:     r.options.QUICStreamReceiveWindow,
 				MaxConnectionReceiveWindow: r.options.QUICConnectionReceiveWindow,
 			},
+			QUICResetKey:       r.options.QUICResetKey,
 			StreamWindow:       r.options.StreamReceiveWindow,
 			PreferredTransport: r.options.PreferredTransport,
 		})
@@ -352,6 +360,14 @@ func (r *DataPlane) SendIP(ctx context.Context, network model.ID, raw []byte) er
 		return ErrNotConfigured
 	}
 	return state.router.FromTunnel(ctx, network, raw)
+}
+
+// NetworkChanged moves the QUIC Links this side dialed to fresh sockets, as
+// when the device changed networks.
+func (r *DataPlane) NetworkChanged(ctx context.Context) {
+	if state := r.state.Load(); state != nil {
+		state.edges.NetworkChanged(ctx)
+	}
 }
 
 func (r *DataPlane) Report() []model.LinkStatus {

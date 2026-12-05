@@ -218,7 +218,7 @@ func TestQUICStreamsBackpressureIsolationAndPackets(t *testing.T) {
 		}(i)
 	}
 
-	// Send 32 non-IP overlay frames on the dedicated packet substream.
+	// Send 32 non-IP overlay frames, which travel in DATAGRAM frames.
 	frame := make([]byte, wire.OverlayHeaderSize+64)
 	frame[0] = wire.OverlaySessionReplay // not an IP frame
 	for range 32 {

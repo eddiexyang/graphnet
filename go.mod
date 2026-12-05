@@ -10,7 +10,6 @@ require (
 	filippo.io/edwards25519 v1.2.0
 	github.com/coder/websocket v1.8.15
 	github.com/eddiexyang/quic-go v0.0.0-20261129144219-123739fd08c4
-	github.com/flynn/noise v1.1.0
 	github.com/hashicorp/raft v1.8.0
 	github.com/hashicorp/raft-boltdb/v2 v2.4.2
 	github.com/hashicorp/yamux v0.1.2
@@ -45,3 +44,5 @@ require (
 	golang.org/x/time v0.15.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260706201446-f0a921348800 // indirect
 )
+
+replace github.com/eddiexyang/quic-go => ../quic-go

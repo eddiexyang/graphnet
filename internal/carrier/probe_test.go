@@ -1,6 +1,7 @@
 package carrier
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -12,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/noise"
+	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 	quic "github.com/eddiexyang/quic-go"
 )
@@ -20,26 +23,41 @@ import (
 func silent(t *testing.T, conn net.Conn, what string) {
 	t.Helper()
 	conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	if n, _ := conn.Read(make([]byte, 2048)); n > 0 {
+	if n, err := conn.Read(make([]byte, 2048)); err == nil {
 		t.Fatalf("%s drew %d bytes", what, n)
 	}
 }
 
-// A probe of the shared UDP port gets no answer: not garbage, not a guessed
-// QUIC connection ID, not a QUIC Initial from an address that did not knock.
-// A dialer that knocks connects.
-func TestUDPPortAnswersNoProbe(t *testing.T) {
-	_, identity, _ := ed25519.GenerateKey(nil)
+// quicHub listens on a fresh UDP hub and admits only allowed.
+func quicHub(t *testing.T, identity ed25519.PrivateKey, allowed ed25519.PublicKey) (*QUICHub, netip.AddrPort) {
+	t.Helper()
 	udp, err := ListenUDP(context.Background(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer udp.Close()
-	hub, err := udp.EnableQUIC(identity)
+	t.Cleanup(func() { udp.Close() })
+	var key [32]byte
+	rand.Read(key[:])
+	hub, err := udp.EnableQUIC(QUICConfig{Identity: identity, ResetKey: key, Replay: &noise.ReplayFilter{}, Authorize: func(in noise.Initiation) (ed25519.PublicKey, error) {
+		x, _ := noise.Ed25519PublicToX25519(allowed)
+		if in.Peer != x {
+			return nil, errors.New("unknown peer")
+		}
+		return allowed, nil
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := udp.LocalAddr().(*net.UDPAddr).AddrPort()
+	return hub, udp.LocalAddr().(*net.UDPAddr).AddrPort()
+}
+
+// A probe of the shared UDP port gets no answer: not garbage, not a QUIC v1
+// Initial, not a handshake from an unknown identity. A known one connects.
+func TestUDPPortAnswersNoProbe(t *testing.T) {
+	_, identity, _ := ed25519.GenerateKey(nil)
+	_, dialIdentity, _ := ed25519.GenerateKey(nil)
+	_, strangerIdentity, _ := ed25519.GenerateKey(nil)
+	hub, target := quicHub(t, identity, dialIdentity.Public().(ed25519.PublicKey))
 
 	prober, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(target))
 	if err != nil {
@@ -47,18 +65,11 @@ func TestUDPPortAnswersNoProbe(t *testing.T) {
 	}
 	defer prober.Close()
 	garbage := make([]byte, 1200)
-	for _, first := range []byte{0x00, 0x01, 0x02, 0x03, 0x45, 0x47, 0x51, 0x80, 0xc0, 0xff} {
+	for _, first := range []byte{0x00, 0x01, 0x02, 0x03, 0x80, 0xc0, 0xff} {
 		rand.Read(garbage)
 		garbage[0] = first
 		prober.Write(garbage)
 	}
-	short := make([]byte, 64)
-	rand.Read(short)
-	short[0], short[1] = 0x41, quicIDPrefix
-	prober.Write(short)
-	knock := knockFor(identity.Public().(ed25519.PublicKey))
-	knock[len(knock)-1] ^= 1
-	prober.Write(knock)
 	silent(t, prober, "a UDP probe")
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -68,23 +79,20 @@ func TestUDPPortAnswersNoProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stranger.Close()
-	_, err = quic.Dial(ctx, stranger, net.UDPAddrFromAddrPort(target), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{quicProtocol}}, &quic.Config{HandshakeIdleTimeout: time.Second})
-	var idle *quic.IdleTimeoutError
-	var handshake *quic.HandshakeTimeoutError
-	if err == nil || !errors.Is(err, context.DeadlineExceeded) && !errors.As(err, &idle) && !errors.As(err, &handshake) {
-		t.Fatalf("an Initial without a knock was answered: %v", err)
+	if _, err = quic.Dial(ctx, stranger, net.UDPAddrFromAddrPort(target), &tls.Config{InsecureSkipVerify: true}, &quic.Config{HandshakeIdleTimeout: time.Second}); err == nil {
+		t.Fatal("a QUIC v1 Initial was answered")
 	}
 
-	dialer, err := ListenUDP(context.Background(), "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	public := identity.Public().(ed25519.PublicKey)
+	dial := QUICDial{Peer: public, Suite: noise.AES128GCM, KEX: noise.X25519, MTU: 1440}
+	strangerHub, _ := quicHub(t, strangerIdentity, public)
+	strangerCtx, strangerCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer strangerCancel()
+	if _, err := strangerHub.DialAt(strangerCtx, mustURL(t, "quic://"+target.String()), 4, netip.Addr{}, dial); err == nil {
+		t.Fatal("an unknown identity connected")
 	}
-	defer dialer.Close()
-	_, dialIdentity, _ := ed25519.GenerateKey(nil)
-	client, err := dialer.EnableQUIC(dialIdentity)
-	if err != nil {
-		t.Fatal(err)
-	}
+
+	client, _ := quicHub(t, dialIdentity, public)
 	accepted := make(chan *QUIC, 1)
 	go func() {
 		link, _ := hub.Accept(context.Background())
@@ -92,33 +100,39 @@ func TestUDPPortAnswersNoProbe(t *testing.T) {
 	}()
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer dialCancel()
-	conn, err := client.DialAt(dialCtx, mustURL(t, "quic://"+target.String()), 4, identity.Public().(ed25519.PublicKey), netip.Addr{})
+	conn, err := client.DialAt(dialCtx, mustURL(t, "quic://"+target.String()), 4, netip.Addr{}, dial)
 	if err != nil {
-		t.Fatal("a knocked dial failed:", err)
+		t.Fatal("a known dial failed:", err)
 	}
 	defer conn.Close()
-	link, err := conn.Open(7)
-	if err != nil {
+	hello := []byte{wire.MsgHello, 1, 2, 3}
+	ip := append([]byte{wire.MsgIP, 64}, bytes.Repeat([]byte{9}, 1440)...)
+	if err := conn.SendBatch(dialCtx, [][]byte{hello, ip}); err != nil {
 		t.Fatal(err)
 	}
-	frame := make([]byte, wire.StreamHeaderSize, wire.StreamHeaderSize+5)
-	wire.PutStreamHeader(frame, 7, 5)
-	if err := link.Send(dialCtx, append(frame, "hello"...)); err != nil {
-		t.Fatal(err)
-	}
+	var peer *QUIC
 	select {
-	case peer := <-accepted:
+	case peer = <-accepted:
 		defer peer.Close()
-		accepted, err := peer.Accept(dialCtx)
+	case <-dialCtx.Done():
+		t.Fatal("no accepted QUIC Link")
+	}
+	if peer.Keys().LinkID != conn.Keys().LinkID || !bytes.Equal(peer.Peer(), dialIdentity.Public().(ed25519.PublicKey)) {
+		t.Fatal("the two sides disagree")
+	}
+	got := map[byte][]byte{}
+	for len(got) < 2 {
+		batch, err := peer.ReceiveOwnedBatch(dialCtx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		frames, err := accepted.ReceiveOwnedBatch(dialCtx)
-		if err != nil || accepted.Index() != 7 || string(frames[0].Data[wire.StreamHeaderSize:]) != "hello" {
-			t.Fatal("stream message lost", err)
+		for _, b := range batch {
+			got[b.Data[0]] = bytes.Clone(b.Data)
 		}
-	case <-dialCtx.Done():
-		t.Fatal("no accepted QUIC Link")
+		packetbuf.ReleaseAll(batch)
+	}
+	if !bytes.Equal(got[wire.MsgHello], hello) || !bytes.Equal(got[wire.MsgIP], ip) {
+		t.Fatal("a message changed")
 	}
 }
 

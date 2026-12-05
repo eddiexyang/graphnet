@@ -2,7 +2,6 @@ package edge
 
 import (
 	"context"
-	"crypto/ed25519"
 	"net"
 	"strconv"
 
@@ -12,7 +11,7 @@ import (
 // TCP and UDP have separate ephemeral-port allocators. A randomly selected TCP
 // port may already belong to a UDP listener. Retry the pair, releasing each
 // failed TCP reservation; never change an explicitly requested port.
-func listenTransports(ctx context.Context, identity ed25519.PrivateKey, host string, port uint16, listenTCP func(context.Context, string) (*carrier.TCP, error), quicOpts ...carrier.QUICOptions) (*carrier.TCP, *carrier.UDP, *carrier.QUICHub, error) {
+func listenTransports(ctx context.Context, host string, port uint16, listenTCP func(context.Context, string) (*carrier.TCP, error), quicConfig carrier.QUICConfig) (*carrier.TCP, *carrier.UDP, *carrier.QUICHub, error) {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
@@ -23,7 +22,7 @@ func listenTransports(ctx context.Context, identity ed25519.PrivateKey, host str
 		}
 		udp, err := carrier.ListenUDP(ctx, tcp.Addr().String())
 		if err == nil {
-			quic, err := udp.EnableQUIC(identity, quicOpts...)
+			quic, err := udp.EnableQUIC(quicConfig)
 			if err != nil {
 				udp.Close()
 				tcp.Close()

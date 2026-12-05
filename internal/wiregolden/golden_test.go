@@ -115,7 +115,14 @@ var suites = []noise.Suite{noise.ChaChaPoly, noise.AESGCM, noise.AES128GCM}
 
 func handshake(t testing.TB, suite noise.Suite, kex noise.KEX) ([]byte, []byte, noise.Result, noise.Result) {
 	t.Helper()
-	i, err := noise.NewInitiator(noise.InitiatorConfig{Identity: initiatorKey, Peer: responderKey.Public().(ed25519.PublicKey), Suite: suite, KEX: kex, Carrier: noise.UDP, Index: 0x01020304, Timestamp: timestamp})
+	return carrierHandshake(t, noise.UDP, suite, kex, 0x01020304, 0x05060708, nil, nil)
+}
+
+// carrierHandshake runs a handshake on carrier with the given indexes and
+// carrier parameters of each side.
+func carrierHandshake(t testing.TB, carrier noise.Carrier, suite noise.Suite, kex noise.KEX, index, peerIndex uint32, params, peerParams []byte) ([]byte, []byte, noise.Result, noise.Result) {
+	t.Helper()
+	i, err := noise.NewInitiator(noise.InitiatorConfig{Identity: initiatorKey, Peer: responderKey.Public().(ed25519.PublicKey), Suite: suite, KEX: kex, Carrier: carrier, Index: index, Parameters: params, Timestamp: timestamp})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,8 +130,8 @@ func handshake(t testing.TB, suite noise.Suite, kex noise.KEX) ([]byte, []byte, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg2, rr, err := noise.Respond(responderKey, suite, noise.UDP, msg1, nil, func(noise.Initiation) (noise.Response, error) {
-		return noise.Response{Index: 0x05060708}, nil
+	msg2, rr, err := noise.Respond(responderKey, suite, carrier, msg1, nil, func(noise.Initiation) (noise.Response, error) {
+		return noise.Response{Index: peerIndex, Parameters: peerParams}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +158,23 @@ func TestHandshake(t *testing.T) {
 			s.add(name+"r2i", rr.Send[:])
 			s.add(name+"link_id", ir.LinkID[:])
 			s.add(name+"0rtt", ir.ZeroRTT[:])
+		}
+	}
+	// On QUIC the client's Initial CRYPTO data is its suite and message 1,
+	// the server's message 2; each carries transport parameters, and the
+	// keys are the 1-RTT secrets.
+	clientParams, serverParams := []byte{0x04, 0x04, 0x80, 0x10, 0x00, 0x00}, []byte{0x01, 0x02, 0x7d, 0x00}
+	for _, suite := range suites {
+		for _, kex := range []noise.KEX{noise.X25519, noise.X25519MLKEM768} {
+			name := fmt.Sprintf("quic/%d/%s/", suite, kex.Name())
+			msg1, msg2, ir, rr := carrierHandshake(t, noise.QUIC, suite, kex, 0, 0, clientParams, serverParams)
+			if !bytes.Equal(ir.PeerParameters, serverParams) || !bytes.Equal(rr.PeerParameters, clientParams) {
+				t.Fatal("transport parameters changed")
+			}
+			s.add(name+"crypto_client", append([]byte{byte(suite)}, msg1...))
+			s.add(name+"crypto_server", msg2)
+			s.add(name+"client_secret", ir.Send[:])
+			s.add(name+"server_secret", rr.Send[:])
 		}
 	}
 	s.check(t, "handshake.txt")

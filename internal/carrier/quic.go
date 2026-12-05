@@ -1,16 +1,13 @@
 package carrier
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
-	"crypto/hkdf"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
-	"hash"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -20,108 +17,286 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/sockets"
+	"github.com/eddiexyang/graphnet/internal/wire"
 	quic "github.com/eddiexyang/quic-go"
 	"github.com/eddiexyang/quic-go/bbr"
 	"github.com/eddiexyang/quic-go/congestion"
 	"github.com/eddiexyang/quic-go/monotime"
-	"golang.org/x/crypto/chacha20"
 	"golang.org/x/net/ipv4"
 )
 
 const (
-	quicProtocol = "h3"
-	// quicIDSize is the length of every local connection ID, which starts
-	// with quicIDPrefix; see quicIDs.
-	quicIDSize   = 16
-	quicIDPrefix = 'Q'
+	// QUICOverhead is what a QUIC packet adds to the IP packet of its
+	// DATAGRAM frame: the first byte, an 8-byte connection ID, a packet
+	// number of up to 4 bytes, the frame type, the AEAD tag and the Link
+	// message's kind and hop limit. A Link on a network of MTU M sends
+	// packets of M+QUICOverhead bytes.
+	QUICOverhead = 1 + quicIDLength + 4 + 1 + 16 + 2
+
+	quicIDLength = 8
 	// quicQueue bounds the datagrams waiting for QUIC's reader.
 	quicQueue = 1024
-	// A knock opens QUIC to its sender's address for quicKnockLife: 8-byte
-	// ChaCha20-masked Unix time, 12 random nonce bytes, then quicKnockMAC
-	// bytes of HMAC-SHA256 keyed by the receiver's identity. Without one, a
-	// stranger's Initial gets no answer.
-	quicKnockNonce = 12
-	quicKnockMAC   = 12
-	quicKnockSize  = 8 + quicKnockNonce + quicKnockMAC
-	quicKnockLife  = time.Minute
-	quicKnockSkew  = time.Minute
-	quicKnockLimit = 4096
-	quicKnockLabel = "GraphNet QUIC knock v2"
+	// quicReceived bounds the Link messages waiting for the Link's reader.
+	quicReceived = 256
+	// quicPending bounds the handshakes in progress and the connections
+	// waiting for their first stream.
+	quicPending = 512
+	// quicLengthSize is the length before each message on stream 0.
+	quicLengthSize = 2
 )
 
-// QUIC carries a Link's messages on stream 0, framed as on TCP, at highest
-// scheduling priority, and packet and per-hop byte streams on other QUIC
-// streams once the Link authenticated.
+// QUICAuthorize maps a handshake's initiator to its Ed25519 identity, or
+// rejects an unknown initiator or a key exchange no network it shares allows.
+type QUICAuthorize func(noise.Initiation) (ed25519.PublicKey, error)
+
+// QUICConfig is what a QUIC hub accepts connections with.
+type QUICConfig struct {
+	Identity ed25519.PrivateKey
+	// ResetKey keys stateless resets. Kept across restarts, it lets this
+	// side end a peer's connection it lost.
+	ResetKey  [32]byte
+	Authorize QUICAuthorize
+	Replay    *noise.ReplayFilter
+	Options   QUICOptions
+}
+
+// QUICDial is what the dialer knows before the handshake.
+type QUICDial struct {
+	Peer  ed25519.PublicKey
+	Suite noise.Suite
+	KEX   noise.KEX
+	// MTU is the network's; packets are MTU+QUICOverhead bytes.
+	MTU int
+}
+
+// SetQUICMTU makes QUIC's buffers hold the packets of a network of MTU mtu.
+// They only grow.
+func SetQUICMTU(mtu int) { quic.SetMaxPacketSize(mtu + QUICOverhead) }
+
+// QUIC is one Link on a QUIC connection whose handshake was Noise. Link
+// messages travel on stream 0 as [length 2][message], IP and DATA messages
+// in DATAGRAM frames; other streams carry per-hop byte streams.
 type QUIC struct {
-	stream           *Stream
-	conn             *quic.Conn
-	releaseAdmission func()
-	authed           chan struct{}
-	authOnce         sync.Once
+	conn     *quic.Conn
+	stream   *quic.Stream
+	keys     noise.Result
+	peer     ed25519.PublicKey
+	sendMu   sync.Mutex
+	sendBuf  []byte
+	received chan *packetbuf.Buffer
+	done     chan struct{}
+	errOnce  sync.Once
+	err      error
+	wg       sync.WaitGroup
+	// hub is the dialer's; migrated are the transports of the sockets the
+	// connection migrated to, which close with it.
+	hub       *QUICHub
+	migrateMu sync.Mutex
+	migrated  []*quic.Transport
 }
 
-func newQUIC(stream *quic.Stream, conn *quic.Conn, receiveWindow int, release func()) *QUIC {
+func newQUIC(conn *quic.Conn, stream *quic.Stream, keys noise.Result, peer ed25519.PublicKey) *QUIC {
 	stream.SetPriority(0, false)
-	return &QUIC{
-		stream:           NewStream(&quicConn{Stream: stream, conn: conn, receiveWindow: receiveWindow}, false),
-		conn:             conn,
-		releaseAdmission: release,
-		authed:           make(chan struct{}),
-	}
+	q := &QUIC{conn: conn, stream: stream, keys: keys, peer: peer, received: make(chan *packetbuf.Buffer, quicReceived), done: make(chan struct{})}
+	q.wg.Add(2)
+	go q.readStream()
+	go q.readDatagrams()
+	return q
 }
 
-// QUICLink is the Link on a QUIC connection.
-type QUICLink struct {
-	*StreamLink
-	quic *QUIC
-}
+// Keys are the handshake's result: the Link ID and suite.
+func (q *QUIC) Keys() noise.Result { return q.keys }
 
-// Open starts the Link with the dialer's index.
-func (q *QUIC) Open(index uint32) (*QUICLink, error) {
-	l, err := q.stream.Open(index)
-	if err != nil {
-		return nil, err
-	}
-	return &QUICLink{StreamLink: l, quic: q}, nil
-}
+// Peer is the authenticated identity of the other side.
+func (q *QUIC) Peer() ed25519.PublicKey { return q.peer }
 
-// Accept returns the Link the dialer opened.
-func (q *QUIC) Accept(ctx context.Context) (*QUICLink, error) {
-	l, err := q.stream.Accept(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &QUICLink{StreamLink: l, quic: q}, nil
-}
+func (q *QUIC) LocalAddr() net.Addr  { return q.conn.LocalAddr() }
+func (q *QUIC) RemoteAddr() net.Addr { return q.conn.RemoteAddr() }
 
-func (q *QUIC) Close() error { return q.stream.Close() }
-
-func (l *QUICLink) Authenticated() { l.quic.Authenticated() }
-
-func (l *QUICLink) OpenSubstream(ctx context.Context, urgency int8, incremental bool) (*QUICSubstream, error) {
-	return l.quic.OpenSubstream(ctx, urgency, incremental)
-}
-
-func (l *QUICLink) AcceptSubstream(ctx context.Context) (*QUICSubstream, error) {
-	return l.quic.AcceptSubstream(ctx)
-}
-
-// Authenticated is invoked by the configured Noise handshake, never by QUIC's
-// TLS, which only pins the server.
-func (q *QUIC) Authenticated() {
-	q.authOnce.Do(func() {
-		close(q.authed)
-		if q.releaseAdmission != nil {
-			q.releaseAdmission()
-		}
+func (q *QUIC) fail(err error) {
+	q.errOnce.Do(func() {
+		q.err = err
+		close(q.done)
 	})
 }
 
-// QUICSubstream is a bidirectional QUIC stream opened on an authenticated QUIC
-// connection. Closing or cancelling it affects only this stream, never the
-// underlying QUIC connection.
+func (q *QUIC) Close() error {
+	q.fail(net.ErrClosed)
+	q.stream.CancelRead(0)
+	q.stream.Close()
+	err := q.conn.CloseWithError(0, "")
+	q.wg.Wait()
+	q.migrateMu.Lock()
+	for _, engine := range q.migrated {
+		closeMigrated(engine)
+	}
+	q.migrated = nil
+	q.migrateMu.Unlock()
+	for {
+		select {
+		case b := <-q.received:
+			b.Release()
+		default:
+			return err
+		}
+	}
+}
+
+func (q *QUIC) deliver(b *packetbuf.Buffer) bool {
+	select {
+	case q.received <- b:
+		return true
+	case <-q.done:
+		b.Release()
+		return false
+	}
+}
+
+func (q *QUIC) readStream() {
+	defer q.wg.Done()
+	r := bufio.NewReaderSize(q.stream, 64<<10)
+	var length [quicLengthSize]byte
+	for {
+		if _, err := io.ReadFull(r, length[:]); err != nil {
+			q.fail(err)
+			return
+		}
+		size := int(binary.BigEndian.Uint16(length[:]))
+		if size == 0 || size > wire.MaxPlaintext {
+			q.fail(errors.New("invalid QUIC Link message length"))
+			q.conn.CloseWithError(1, "")
+			return
+		}
+		b := packetbuf.Get(size)
+		if _, err := io.ReadFull(r, b.Data); err != nil {
+			b.Release()
+			q.fail(err)
+			return
+		}
+		if !q.deliver(b) {
+			return
+		}
+	}
+}
+
+func (q *QUIC) readDatagrams() {
+	defer q.wg.Done()
+	for {
+		raw, err := q.conn.ReceiveDatagram(q.conn.Context())
+		if err != nil {
+			q.fail(err)
+			return
+		}
+		if len(raw) == 0 || !datagramKind(raw[0]) {
+			continue
+		}
+		b := packetbuf.Get(len(raw))
+		copy(b.Data, raw)
+		if !q.deliver(b) {
+			return
+		}
+	}
+}
+
+// datagramKind reports the Link messages that travel in DATAGRAM frames.
+func datagramKind(kind byte) bool { return kind == wire.MsgIP || kind == wire.MsgData }
+
+// ReceiveOwnedBatch returns the Link messages that arrived, at least one.
+func (q *QUIC) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer, error) {
+	var first *packetbuf.Buffer
+	select {
+	case first = <-q.received:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-q.done:
+		select {
+		case first = <-q.received:
+		default:
+			return nil, q.err
+		}
+	}
+	out := []*packetbuf.Buffer{first}
+	for len(out) < packetbuf.BatchSize {
+		select {
+		case b := <-q.received:
+			out = append(out, b)
+		default:
+			return out, nil
+		}
+	}
+	return out, nil
+}
+
+func (q *QUIC) Send(ctx context.Context, message []byte) error {
+	return q.SendBatch(ctx, [][]byte{message})
+}
+
+// SendBatch sends IP and DATA messages as datagrams, dropping one too large
+// for a packet, and the others on stream 0 in one write.
+func (q *QUIC) SendBatch(ctx context.Context, messages [][]byte) error {
+	streamed := 0
+	for _, m := range messages {
+		if len(m) == 0 || len(m) > wire.MaxPlaintext {
+			return errors.New("invalid QUIC Link message size")
+		}
+		if datagramKind(m[0]) {
+			if err := q.conn.SendDatagram(m); err != nil {
+				if _, tooLarge := errors.AsType[*quic.DatagramTooLargeError](err); !tooLarge {
+					return err
+				}
+			}
+			continue
+		}
+		streamed += quicLengthSize + len(m)
+	}
+	if streamed == 0 {
+		return nil
+	}
+	q.sendMu.Lock()
+	defer q.sendMu.Unlock()
+	if cap(q.sendBuf) < streamed {
+		q.sendBuf = make([]byte, 0, streamed)
+	}
+	out := q.sendBuf[:0]
+	for _, m := range messages {
+		if !datagramKind(m[0]) {
+			out = binary.BigEndian.AppendUint16(out, uint16(len(m)))
+			out = append(out, m...)
+		}
+	}
+	finish, err := deadline(ctx, q.stream.SetWriteDeadline)
+	if err != nil {
+		return err
+	}
+	defer finish()
+	return ctxError(ctx, writeFull(q.stream, out))
+}
+
+// OpenSubstream opens a stream for per-hop bytes with the given RFC 9218
+// urgency and incremental scheduling.
+func (q *QUIC) OpenSubstream(ctx context.Context, urgency int8, incremental bool) (*QUICSubstream, error) {
+	st, err := q.conn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, err
+	}
+	st.SetPriority(urgency, incremental)
+	return &QUICSubstream{Stream: st}, nil
+}
+
+// AcceptSubstream accepts the next stream the peer opened after stream 0.
+func (q *QUIC) AcceptSubstream(ctx context.Context) (*QUICSubstream, error) {
+	st, err := q.conn.AcceptStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &QUICSubstream{Stream: st}, nil
+}
+
+// QUICSubstream is a stream beside stream 0. Closing or cancelling it
+// affects only this stream.
 type QUICSubstream struct {
 	*quic.Stream
 }
@@ -140,51 +315,96 @@ func (s *QUICSubstream) Close() error {
 	return s.Stream.Close()
 }
 
-// OpenSubstream opens a bidirectional QUIC stream with the given RFC 9218
-// urgency and incremental scheduling flag once Noise authentication succeeded.
-func (q *QUIC) OpenSubstream(ctx context.Context, urgency int8, incremental bool) (*QUICSubstream, error) {
-	select {
-	case <-q.authed:
-	default:
-		return nil, errors.New("QUIC connection is not authenticated")
-	}
-	st, err := q.conn.OpenStreamSync(ctx)
-	if err != nil {
-		return nil, err
-	}
-	st.SetPriority(urgency, incremental)
-	return &QUICSubstream{Stream: st}, nil
-}
-
-// AcceptSubstream accepts the next peer-initiated bidirectional QUIC stream
-// after Noise authentication succeeded.
-func (q *QUIC) AcceptSubstream(ctx context.Context) (*QUICSubstream, error) {
-	select {
-	case <-q.authed:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-q.conn.Context().Done():
-		return nil, context.Cause(q.conn.Context())
-	}
-	st, err := q.conn.AcceptStream(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &QUICSubstream{Stream: st}, nil
-}
-
-// StreamErrorCode extracts the peer's QUIC application stream reset/stop code.
+// StreamErrorCode extracts the peer's QUIC stream reset or stop code.
 func StreamErrorCode(err error) (uint64, bool) {
-	var se *quic.StreamError
-	if errors.As(err, &se) {
+	if se, ok := errors.AsType[*quic.StreamError](err); ok {
 		return uint64(se.ErrorCode), true
 	}
 	return 0, false
 }
 
+// quicResponder is a server's side of the handshake, in Initial CRYPTO
+// frames: the client's suite and message 1, then message 2.
+type quicResponder struct {
+	cfg  *QUICConfig
+	keys noise.Result
+	peer ed25519.PublicKey
+}
+
+func (*quicResponder) ClientMessage([]byte) ([]byte, error) {
+	return nil, errors.New("a server sends no client message")
+}
+
+func (*quicResponder) ReadServerMessage([]byte) (quic.NoiseKeys, []byte, bool, error) {
+	return quic.NoiseKeys{}, nil, false, errors.New("a server reads no server message")
+}
+
+// Respond waits for more data while message 1 does not open, as when it
+// arrived in part, up to its largest size.
+func (r *quicResponder) Respond(data, params []byte) ([]byte, quic.NoiseKeys, []byte, bool, error) {
+	if len(data) < 2 {
+		return nil, quic.NoiseKeys{}, nil, false, nil
+	}
+	var peer ed25519.PublicKey
+	msg2, keys, err := noise.Respond(r.cfg.Identity, noise.Suite(data[0]), noise.QUIC, data[1:], r.cfg.Replay, func(in noise.Initiation) (noise.Response, error) {
+		var err error
+		if peer, err = r.cfg.Authorize(in); err != nil {
+			return noise.Response{}, err
+		}
+		return noise.Response{Parameters: params}, nil
+	})
+	if err != nil {
+		if len(data) <= 1+noise.MaxMessage1 {
+			return nil, quic.NoiseKeys{}, nil, false, nil
+		}
+		return nil, quic.NoiseKeys{}, nil, false, err
+	}
+	r.keys, r.peer = keys, peer
+	return msg2, quic.NoiseKeys{Suite: uint8(keys.Suite), Client: keys.Receive, Server: keys.Send}, keys.PeerParameters, true, nil
+}
+
+// quicInitiator is a client's side of the handshake.
+type quicInitiator struct {
+	cfg       noise.InitiatorConfig
+	initiator *noise.Initiator
+	keys      noise.Result
+}
+
+func (i *quicInitiator) ClientMessage(params []byte) ([]byte, error) {
+	i.cfg.Parameters = params
+	var err error
+	if i.initiator, err = noise.NewInitiator(i.cfg); err != nil {
+		return nil, err
+	}
+	msg1, err := i.initiator.Message1()
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte{byte(i.cfg.Suite)}, msg1...), nil
+}
+
+// ReadServerMessage waits for more data while message 2 does not open, up
+// to its largest size.
+func (i *quicInitiator) ReadServerMessage(data []byte) (quic.NoiseKeys, []byte, bool, error) {
+	keys, err := i.initiator.ReadMessage2(data)
+	if err != nil {
+		if len(data) <= noise.MaxMessage2 {
+			return quic.NoiseKeys{}, nil, false, nil
+		}
+		return quic.NoiseKeys{}, nil, false, err
+	}
+	i.keys = keys
+	return quic.NoiseKeys{Suite: uint8(keys.Suite), Client: keys.Send, Server: keys.Receive}, keys.PeerParameters, true, nil
+}
+
+func (*quicInitiator) Respond([]byte, []byte) ([]byte, quic.NoiseKeys, []byte, bool, error) {
+	return nil, quic.NoiseKeys{}, nil, false, errors.New("a client responds to no one")
+}
+
 // QUICHub dials and accepts QUIC Links on a UDP hub's sockets.
 type QUICHub struct {
 	udp       *UDP
+	cfg       QUICConfig
 	engines   map[*net.UDPConn]*quic.Transport
 	sockets   map[*net.UDPConn]*quicSocket
 	listeners []*quic.Listener
@@ -192,141 +412,26 @@ type QUICHub struct {
 	accepted  chan *QUIC
 	wg        sync.WaitGroup
 	cancel    context.CancelFunc
-	opts      QUICOptions
-	ids       quicIDs
-	admitMAC  hash.Hash
-	admitSum  [sha256.Size]byte
-	// knockKey is the key of knocks toward this Agent; knocks holds when each
-	// knocking address may start a connection until. The hub's lock guards it.
-	knockKey [32]byte
-	knocks   map[netip.AddrPort]time.Time
 }
 
-// quicKey derives one of an identity's QUIC keys.
-func quicKey(secret []byte, label string) (key [32]byte) {
-	derived, _ := hkdf.Key(sha256.New, secret, nil, label, len(key))
-	copy(key[:], derived)
-	return key
-}
-
-// verifyID checks a QUIC connection ID using the hub's reusable HMAC state.
-// The hub's lock is held.
-func (q *QUICHub) verifyID(id []byte) bool {
-	if len(id) != quicIDSize || id[0] != quicIDPrefix {
-		return false
-	}
-	if q.admitMAC == nil {
-		q.admitMAC = hmac.New(sha256.New, q.ids.key[:])
-	}
-	q.admitMAC.Reset()
-	q.admitMAC.Write(id[:quicIDRandom])
-	q.admitMAC.Sum(q.admitSum[:0])
-	return subtle.ConstantTimeCompare(q.admitSum[:quicIDSize-quicIDRandom], id[quicIDRandom:]) == 1
-}
-
-// admit reports a datagram for QUIC: one toward a connection ID this Agent
-// made, or an Initial from an address that knocked. The hub's lock is held.
-func (q *QUICHub) admit(raw []byte, remote netip.AddrPort, now time.Time) bool {
-	if len(raw) < 1+quicIDSize || raw[0]&0x40 == 0 {
-		return false
-	}
-	if raw[0]&0x80 == 0 {
-		return q.verifyID(raw[1 : 1+quicIDSize])
-	}
-	if len(raw) < 6 || binary.BigEndian.Uint32(raw[1:5]) != uint32(quic.Version1) {
-		return false
-	}
-	if size := int(raw[5]); size == quicIDSize && len(raw) >= 6+size && q.verifyID(raw[6:6+size]) {
-		return true
-	}
-	initial := raw[0]&0x30 == 0
-	return initial && now.Before(q.knocks[remote])
-}
-
-// knock records a valid knock from remote. The hub's lock is held.
-func (q *QUICHub) knock(raw []byte, remote netip.AddrPort, now time.Time) bool {
-	if len(raw) != quicKnockSize {
-		return false
-	}
-	mac := hmac.New(sha256.New, q.knockKey[:])
-	mac.Write(raw[:quicKnockSize-quicKnockMAC])
-	if subtle.ConstantTimeCompare(mac.Sum(nil)[:quicKnockMAC], raw[quicKnockSize-quicKnockMAC:]) != 1 {
-		return false
-	}
-	stream, err := chacha20.NewUnauthenticatedCipher(q.knockKey[:], raw[8:8+quicKnockNonce])
-	if err != nil {
-		return false
-	}
-	var tsRaw [8]byte
-	stream.XORKeyStream(tsRaw[:], raw[:8])
-	sent := time.Unix(int64(binary.BigEndian.Uint64(tsRaw[:])), 0)
-	if sent.Before(now.Add(-quicKnockSkew)) || sent.After(now.Add(quicKnockSkew)) {
-		return false
-	}
-	if len(q.knocks) >= quicKnockLimit {
-		for address, until := range q.knocks {
-			if now.After(until) {
-				delete(q.knocks, address)
-			}
-		}
-		if len(q.knocks) >= quicKnockLimit {
-			return true
-		}
-	}
-	q.knocks[remote] = now.Add(quicKnockLife)
-	return true
-}
-
-// knockFor returns a knock toward the Agent of identity.
-func knockFor(identity ed25519.PublicKey) []byte {
-	key := quicKey(identity, quicKnockLabel)
-	raw := make([]byte, quicKnockSize)
-	rand.Read(raw[8 : 8+quicKnockNonce])
-	var tsRaw [8]byte
-	binary.BigEndian.PutUint64(tsRaw[:], uint64(time.Now().Unix()))
-	stream, err := chacha20.NewUnauthenticatedCipher(key[:], raw[8:8+quicKnockNonce])
-	if err != nil {
-		panic(err)
-	}
-	stream.XORKeyStream(raw[:8], tsRaw[:])
-	mac := hmac.New(sha256.New, key[:])
-	mac.Write(raw[:quicKnockSize-quicKnockMAC])
-	copy(raw[quicKnockSize-quicKnockMAC:], mac.Sum(nil)[:quicKnockMAC])
-	return raw
-}
-
-// EnableQUIC starts QUIC on the hub's sockets: datagrams that admit takes
-// and no native peer claims go to it.
-func (h *UDP) EnableQUIC(identity ed25519.PrivateKey, options ...QUICOptions) (*QUICHub, error) {
-	var opts QUICOptions
-	if len(options) > 0 {
-		opts = options[0]
-	}
-	opts = opts.normalize()
-	tlsConfig, err := PeerServerTLS(identity)
-	if err != nil {
-		return nil, err
-	}
-	tlsConfig.NextProtos = []string{quicProtocol}
-	reset, err := hkdf.Key(sha256.New, identity.Seed(), nil, "GraphNet QUIC stateless reset v2", 32)
-	if err != nil {
-		return nil, err
-	}
-	var resetKey quic.StatelessResetKey
-	copy(resetKey[:], reset)
+// EnableQUIC starts QUIC on the hub's sockets: datagrams whose first byte
+// has bit 0x40 set go to it.
+func (h *UDP) EnableQUIC(cfg QUICConfig) (*QUICHub, error) {
+	cfg.Options = cfg.Options.normalize()
+	resetKey := quic.StatelessResetKey(cfg.ResetKey)
 	ctx, cancel := context.WithCancel(context.Background())
-	q := &QUICHub{udp: h, opts: opts, engines: map[*net.UDPConn]*quic.Transport{}, sockets: map[*net.UDPConn]*quicSocket{}, slots: make(chan struct{}, 512), accepted: make(chan *QUIC), cancel: cancel, knocks: map[netip.AddrPort]time.Time{}}
-	q.ids = newQuicIDs(quicKey(identity.Seed(), "GraphNet QUIC connection ID v1"))
-	q.knockKey = quicKey(identity.Public().(ed25519.PublicKey), quicKnockLabel)
+	q := &QUICHub{udp: h, cfg: cfg, engines: map[*net.UDPConn]*quic.Transport{}, sockets: map[*net.UDPConn]*quicSocket{}, slots: make(chan struct{}, quicPending), accepted: make(chan *QUIC), cancel: cancel}
+	serverConfig := q.config()
+	serverConfig.NewHandshake = func() quic.NoiseHandshake { return &quicResponder{cfg: &q.cfg} }
 	for _, socket := range h.sockets {
 		setUDPSocketBuffers(socket)
 		conn := &quicSocket{socket: socket, hub: h, incoming: make(chan udpPacketCopy, quicQueue), done: make(chan struct{})}
 		engine := &quic.Transport{
 			Conn:                             conn,
-			ConnectionIDGenerator:            q.ids,
+			ConnectionIDLength:               quicIDLength,
 			StatelessResetKey:                &resetKey,
 			DisableVersionNegotiationPackets: true,
-			VerifySourceAddress:              func(net.Addr) bool { return true },
+			AllowFragmentation:               true,
 			ConnContext: func(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
 				release, err := q.reserve()
 				if err != nil {
@@ -336,14 +441,14 @@ func (h *UDP) EnableQUIC(identity ed25519.PrivateKey, options ...QUICOptions) (*
 				return context.WithValue(ctx, quicAdmissionKey{}, release), nil
 			},
 		}
-		listener, err := engine.Listen(tlsConfig, quicConfig(opts))
+		listener, err := engine.Listen(unusedTLS, serverConfig)
 		if err != nil {
 			cancel()
 			q.close()
 			return nil, err
 		}
-		// quic-go's wrapConn raises SO_SNDBUF via SO_SNDBUFFORCE during Listen;
-		// re-apply the bounded write buffer afterwards so Linux keeps send queueing tight.
+		// quic-go raises SO_SNDBUF during Listen; the bounded write buffer
+		// keeps send queueing tight.
 		setUDPSocketBuffers(socket)
 		q.engines[socket], q.sockets[socket] = engine, conn
 		q.listeners = append(q.listeners, listener)
@@ -363,7 +468,7 @@ func (h *UDP) EnableQUIC(identity ed25519.PrivateKey, options ...QUICOptions) (*
 				q.wg.Add(1)
 				go func() {
 					defer q.wg.Done()
-					q.acceptStream(ctx, conn)
+					q.acceptConn(ctx, conn)
 				}()
 			}
 		}()
@@ -373,31 +478,34 @@ func (h *UDP) EnableQUIC(identity ed25519.PrivateKey, options ...QUICOptions) (*
 
 type quicAdmissionKey struct{}
 
-func (q *QUICHub) acceptStream(ctx context.Context, conn *quic.Conn) {
-	installBBRv1(conn)
+// unusedTLS is the TLS configuration QUIC requires and, under Noise, ignores.
+var unusedTLS = &tls.Config{}
+
+// acceptConn hands on a connection once the client opened stream 0.
+func (q *QUICHub) acceptConn(ctx context.Context, conn *quic.Conn) {
+	installBBR(conn)
+	responder, _ := conn.NoiseHandshake().(*quicResponder)
 	accept, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	stream, err := conn.AcceptStream(accept)
-	if err != nil {
-		conn.CloseWithError(1, "no stream")
+	if err != nil || responder == nil || stream.StreamID() != 0 {
+		conn.CloseWithError(1, "")
 		return
 	}
-	if stream.StreamID() != 0 {
-		conn.CloseWithError(1, "unexpected initial stream")
-		return
+	if release, ok := conn.Context().Value(quicAdmissionKey{}).(func()); ok {
+		release()
 	}
-	release, _ := conn.Context().Value(quicAdmissionKey{}).(func())
-	link := newQUIC(stream, conn, int(q.opts.MaxStreamReceiveWindow), release)
+	link := newQUIC(conn, stream, responder.keys, responder.peer)
 	select {
 	case q.accepted <- link:
 	case <-ctx.Done():
-		conn.CloseWithError(0, "listener closed")
+		link.Close()
 	}
 }
 
-// bbrPriorInFlight adapts quic-go's sentPacketHandler (which increments
-// bytesInFlight before calling OnPacketSent) to BBR's expectation of
-// priorInFlight (0 on quiescence exit).
+// bbrPriorInFlight adapts quic-go's sentPacketHandler, which counts a packet
+// in flight before OnPacketSent, to BBR's priorInFlight, 0 when leaving
+// quiescence.
 type bbrPriorInFlight struct {
 	congestion.CongestionControlEx
 }
@@ -416,14 +524,16 @@ func (w bbrPriorInFlight) OnPacketSent(
 	w.CongestionControlEx.OnPacketSent(sentTime, priorInFlight, packetNumber, bytes, isRetransmittable)
 }
 
-func installBBRv1(conn *quic.Conn) {
-	conn.SetCongestionControl(bbrPriorInFlight{
-		CongestionControlEx: bbr.NewBbrSender(bbr.DefaultClock{}, congestion.InitialPacketSize, bbr.ProfileStandard),
+// installBBR makes BBR the congestion control of conn and of every path it
+// migrates to.
+func installBBR(conn *quic.Conn) {
+	conn.SetCongestionControlFactory(func() congestion.CongestionControl {
+		return bbrPriorInFlight{CongestionControlEx: bbr.NewBbrSender(bbr.DefaultClock{}, congestion.InitialPacketSize, bbr.ProfileStandard)}
 	})
 }
 
-func quicConfig(opts QUICOptions) *quic.Config {
-	opts = opts.normalize()
+func (q *QUICHub) config() *quic.Config {
+	opts := q.cfg.Options
 	maxStreams := int64(4096)
 	if opts.StreamReceiveBudget != nil && opts.MaxConnectionReceiveWindow <= DefaultQUICMaxConnectionWindow {
 		maxStreams = 384
@@ -432,7 +542,8 @@ func quicConfig(opts QUICOptions) *quic.Config {
 	if opts.StreamReceiveBudget == nil && opts.MaxConnectionReceiveWindow >= 4<<20 {
 		reservedConn = opts.MaxConnectionReceiveWindow / 4
 	}
-	return &quic.Config{Versions: []quic.Version{quic.Version1},
+	return &quic.Config{
+		Versions:             []quic.Version{quic.VersionGraphNet},
 		HandshakeIdleTimeout: 5 * time.Second, MaxIdleTimeout: 15 * time.Second, KeepAlivePeriod: 5 * time.Second,
 		MaxIncomingStreams: maxStreams, MaxIncomingUniStreams: -1,
 		InitialStreamReceiveWindow:      opts.InitialStreamReceiveWindow,
@@ -441,11 +552,13 @@ func quicConfig(opts QUICOptions) *quic.Config {
 		MaxConnectionReceiveWindow:      opts.MaxConnectionReceiveWindow,
 		StreamReceiveWindowBudget:       opts.StreamReceiveBudget,
 		ReservedConnectionReceiveWindow: reservedConn,
+		EnableDatagrams:                 true,
+		DisablePathMTUDiscovery:         true,
 	}
 }
 
-// Admission bounds TLS/Noise handshakes, not the configured live Link set.
-// Authentication and connection cancellation may race; each releases once.
+// reserve takes a slot for a connection until its first stream; it
+// releases once.
 func (q *QUICHub) reserve() (func(), error) {
 	select {
 	case <-q.udp.done:
@@ -483,9 +596,9 @@ func (q *QUICHub) Accept(ctx context.Context) (*QUIC, error) {
 	}
 }
 
-// DialAt pins a DNS answer while retaining the endpoint TLS hostname.
-// u is a validated quic:// endpoint URL.
-func (q *QUICHub) DialAt(ctx context.Context, u *url.URL, family int, identity ed25519.PublicKey, target netip.Addr) (*QUIC, error) {
+// DialAt runs the handshake toward the endpoint u, at target when it is
+// valid, and opens stream 0.
+func (q *QUICHub) DialAt(ctx context.Context, u *url.URL, family int, target netip.Addr, d QUICDial) (*QUIC, error) {
 	if u.Scheme != "quic" || family != 4 && family != 6 {
 		return nil, errors.New("invalid QUIC candidate")
 	}
@@ -506,45 +619,20 @@ func (q *QUICHub) DialAt(ctx context.Context, u *url.URL, family int, identity e
 	if len(addresses) == 0 {
 		return nil, errors.New("endpoint has no address for permitted family")
 	}
-	release, err := q.reserve()
-	if err != nil {
-		return nil, err
-	}
-	retained := false
-	defer func() {
-		if !retained {
-			release()
-		}
-	}()
+	SetQUICMTU(d.MTU)
 	port, _ := strconv.ParseUint(u.Port(), 10, 16)
-	knock := knockFor(identity)
-	tlsConfig := PeerClientTLS(u.Hostname(), identity, nil)
-	tlsConfig.NextProtos = []string{quicProtocol}
 	for i, address := range addresses {
 		attempt := ctx
 		cancel := func() {}
 		if deadline, ok := ctx.Deadline(); ok {
 			attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(addresses)-i))
 		}
-		socket := q.udp.socketFor(address)
-		engine := q.engines[socket]
-		stopKnocking := q.knockUntil(attempt, socket, netip.AddrPortFrom(address, uint16(port)), knock)
-		conn, dialErr := engine.Dial(attempt, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, uint16(port))), tlsConfig, quicConfig(q.opts))
-		stopKnocking()
-		if dialErr == nil {
-			installBBRv1(conn)
-			var stream *quic.Stream
-			if stream, dialErr = conn.OpenStreamSync(attempt); dialErr != nil {
-				conn.CloseWithError(1, "no stream")
-			} else {
-				cancel()
-				retained = true
-				context.AfterFunc(conn.Context(), release)
-				return newQUIC(stream, conn, int(q.opts.MaxStreamReceiveWindow), release), nil
-			}
-		}
+		var link *QUIC
+		link, err = q.dial(attempt, netip.AddrPortFrom(address, uint16(port)), d)
 		cancel()
-		err = dialErr
+		if err == nil {
+			return link, nil
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -552,47 +640,67 @@ func (q *QUICHub) DialAt(ctx context.Context, u *url.URL, family int, identity e
 	return nil, err
 }
 
-// knockUntil sends knock to remote now and again while a dial may still be
-// waiting on a lost one; stop ends it.
-func (q *QUICHub) knockUntil(ctx context.Context, socket *net.UDPConn, remote netip.AddrPort, knock []byte) (stop func()) {
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for _, wait := range []time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond, 700 * time.Millisecond, 1500 * time.Millisecond} {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-			}
-			q.udp.writeMu.Lock()
-			socket.WriteToUDPAddrPort(knock, remote)
-			q.udp.writeMu.Unlock()
-		}
-	}()
-	return func() { cancel(); <-done }
-}
-
-// quicConn is a QUIC stream as a net.Conn; closing it closes the connection.
-type quicConn struct {
-	*quic.Stream
-	conn          *quic.Conn
-	receiveWindow int
-}
-
-func (c *quicConn) ReceiveWindow() (int, bool) {
-	if c.receiveWindow <= 0 {
-		return 0, false
+func (q *QUICHub) dial(ctx context.Context, remote netip.AddrPort, d QUICDial) (*QUIC, error) {
+	initiator := &quicInitiator{cfg: noise.InitiatorConfig{Identity: q.cfg.Identity, Peer: d.Peer, Suite: d.Suite, KEX: d.KEX, Carrier: noise.QUIC}}
+	config := q.config()
+	config.InitialPacketSize = uint16(d.MTU + QUICOverhead)
+	config.NewHandshake = func() quic.NoiseHandshake { return initiator }
+	engine := q.engines[q.udp.socketFor(remote.Addr())]
+	conn, err := engine.Dial(ctx, net.UDPAddrFromAddrPort(remote), unusedTLS, config)
+	if err != nil {
+		return nil, err
 	}
-	return c.receiveWindow, true
+	installBBR(conn)
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		conn.CloseWithError(1, "")
+		return nil, err
+	}
+	link := newQUIC(conn, stream, initiator.keys, d.Peer)
+	link.hub = q
+	return link, nil
 }
 
-func (c *quicConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
-func (c *quicConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
-func (c *quicConn) Close() error {
-	c.Stream.CancelRead(0)
-	c.Stream.Close()
-	return c.conn.CloseWithError(0, "closed")
+// Migrate moves a dialed connection to a fresh socket, as when the device
+// changed networks: it validates the new path, then sends on it.
+func (q *QUIC) Migrate(ctx context.Context) error {
+	if q.hub == nil {
+		return errors.New("only the dialer migrates a QUIC connection")
+	}
+	q.migrateMu.Lock()
+	defer q.migrateMu.Unlock()
+	network := "udp4"
+	if remote, ok := q.conn.RemoteAddr().(*net.UDPAddr); ok && remote.AddrPort().Addr().Unmap().Is6() {
+		network = "udp6"
+	}
+	listen := net.ListenConfig{Control: sockets.Control(sockets.With(ctx, q.hub.udp.hooks), nil)}
+	packet, err := listen.ListenPacket(ctx, network, ":0")
+	if err != nil {
+		return err
+	}
+	resetKey := quic.StatelessResetKey(q.hub.cfg.ResetKey)
+	engine := &quic.Transport{Conn: packet, ConnectionIDLength: quicIDLength, StatelessResetKey: &resetKey, DisableVersionNegotiationPackets: true, AllowFragmentation: true}
+	path, err := q.conn.AddPath(engine)
+	if err == nil {
+		if err = path.Probe(ctx); err == nil {
+			err = path.Switch()
+		}
+		if err != nil {
+			path.Close()
+		}
+	}
+	if err != nil {
+		closeMigrated(engine)
+		return err
+	}
+	q.migrated = append(q.migrated, engine)
+	return nil
+}
+
+// closeMigrated closes a transport Migrate made, and its socket.
+func closeMigrated(engine *quic.Transport) {
+	engine.Close()
+	engine.Conn.Close()
 }
 
 // udpPacketCopy is a datagram the hub passed to QUIC.
@@ -763,50 +871,4 @@ func (s *quicSocket) SetReadDeadline(t time.Time) error {
 		s.changed = nil
 	}
 	return nil
-}
-
-// Every local connection ID is quicIDPrefix, 7 random bytes and a MAC of
-// those 8 under a key of this Agent's identity, so the hub passes QUIC only
-// datagrams toward IDs it made and a stranger's guess gets no answer.
-type quicIDs struct {
-	key  [32]byte
-	pool *sync.Pool
-}
-
-func newQuicIDs(key [32]byte) quicIDs {
-	k := key
-	return quicIDs{
-		key: k,
-		pool: &sync.Pool{
-			New: func() any { return hmac.New(sha256.New, k[:]) },
-		},
-	}
-}
-
-const quicIDRandom = 8
-
-func (ids quicIDs) ConnectionIDLen() int { return quicIDSize }
-func (ids quicIDs) GenerateConnectionID() (quic.ConnectionID, error) {
-	var raw [quicIDSize]byte
-	raw[0] = quicIDPrefix
-	if _, err := rand.Read(raw[1:quicIDRandom]); err != nil {
-		return quic.ConnectionID{}, err
-	}
-	var sum [sha256.Size]byte
-	ids.macInto(sum[:0], raw[:quicIDRandom])
-	copy(raw[quicIDRandom:], sum[:quicIDSize-quicIDRandom])
-	return quic.ConnectionIDFromBytes(raw[:]), nil
-}
-
-func (ids quicIDs) macInto(dst []byte, prefix []byte) []byte {
-	var mac hash.Hash
-	if ids.pool != nil {
-		mac = ids.pool.Get().(hash.Hash)
-		mac.Reset()
-		defer ids.pool.Put(mac)
-	} else {
-		mac = hmac.New(sha256.New, ids.key[:])
-	}
-	mac.Write(prefix)
-	return mac.Sum(dst)
 }

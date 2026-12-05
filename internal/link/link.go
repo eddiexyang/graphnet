@@ -194,9 +194,6 @@ type Link struct {
 	rx, tx, dropped atomic.Uint64
 	streamsReady    atomic.Bool
 	quicStreams     atomic.Bool
-	packetSubSet    atomic.Bool
-	packetSubReady  atomic.Bool
-	packetSubWake   chan struct{}
 	hopAckMu        sync.Mutex
 	hopAcks         map[uint64]hopAckEntry
 	hopAckOrder     []uint64
@@ -244,7 +241,6 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	l.pathEnabled = options.PathExchange
 	l.retirements = make(chan Retirement, 8)
 	l.streamWake = make(chan struct{}, 1)
-	l.packetSubWake = make(chan struct{}, 1)
 	l.hopAckWake = make(chan struct{}, 1)
 	l.linkStateOut = make(chan []byte, linkStateQueue)
 	l.dataGeneration.Store(1)
@@ -267,8 +263,8 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	go l.writeLoop()
 	go l.healthLoop()
 	if l.quicStreams.Load() {
-		// The dialer opens the packet substream.
-		l.startQUICSubstreams(!options.Accepted)
+		l.wg.Add(1)
+		go l.acceptSubstreamsLoop()
 		options.QUICStreamHandler.QUICStreamsReady(l)
 	} else if l.streamsReady.Load() {
 		options.Streams.StreamsReady(l)
@@ -391,4 +387,13 @@ func (l *Link) Stats() model.LinkStatus {
 		local = address.String()
 	}
 	return model.LinkStatus{NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, LinkID: l.ID(), CandidateID: l.info.CandidateID, Transport: l.info.Transport, Local: local, ObservedLocal: l.observedLocal, Remote: l.channel.RemoteAddr().String(), Healthy: healthy, Unhealthy: !healthy && l.unhealthyLocked(), RTTMillis: float64(l.rtt) / float64(time.Millisecond), Loss: loss, RXBytes: l.rx.Load(), TXBytes: l.tx.Load(), Dropped: l.dropped.Load(), TCPPackets: l.tcpPackets.Load()}
+}
+
+// Migrate moves a QUIC Link this side dialed to a fresh socket, as when the
+// device changed networks; it leaves other Links as they are.
+func (l *Link) Migrate(ctx context.Context) error {
+	if c, ok := l.channel.(*NoiseChannel); ok && l.info.Transport == model.QUIC && !l.options.Accepted {
+		return c.Migrate(ctx)
+	}
+	return nil
 }

@@ -66,14 +66,11 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate) (*link.Noi
 		}
 		raw = conn
 	} else if candidate.Endpoint.Transport == model.QUIC {
-		conn, err := g.manager.quic.DialAt(ctx, parsed, candidate.Family, cfg.peer.PublicKey, target)
+		conn, err := g.manager.quic.DialAt(ctx, parsed, candidate.Family, target, carrier.QUICDial{Peer: cfg.peer.PublicKey, Suite: noiseSuite(cfg.cipher), KEX: noiseKEX(cfg.keyExchange), MTU: cfg.mtu})
 		if err != nil {
 			return nil, linkCaps{}, err
 		}
-		if raw, err = conn.Open(link.StreamIndex(local, cfg.peer.PublicKey)); err != nil {
-			conn.Close()
-			return nil, linkCaps{}, err
-		}
+		raw = conn
 	} else {
 		if !target.IsValid() {
 			target, err = netip.ParseAddr(parsed.Hostname())
@@ -94,8 +91,10 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate) (*link.Noi
 		}
 		raw = conn
 	}
-	channel, err := link.DialChannel(ctx, raw, link.DialConfig{Identity: g.manager.identity, Peer: cfg.peer.PublicKey, Suite: noiseSuite(cfg.cipher), KEX: noiseKEX(cfg.keyExchange), Carrier: noiseCarrier(candidate.Endpoint.Transport)})
-	if err != nil {
+	var channel *link.NoiseChannel
+	if q, ok := raw.(*carrier.QUIC); ok {
+		channel = link.QUICChannel(q)
+	} else if channel, err = link.DialChannel(ctx, raw, link.DialConfig{Identity: g.manager.identity, Peer: cfg.peer.PublicKey, Suite: noiseSuite(cfg.cipher), KEX: noiseKEX(cfg.keyExchange), Carrier: noiseCarrier(candidate.Endpoint.Transport)}); err != nil {
 		return nil, linkCaps{}, err
 	}
 	streams := g.manager.streamsEnabled() && streamTransport(candidate.Endpoint.Transport)
