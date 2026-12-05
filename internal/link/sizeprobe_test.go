@@ -28,7 +28,7 @@ func TestSizeProbeGatesHealth(t *testing.T) {
 	o := (Options{SizeProbe: true}).defaults()
 	start := time.Unix(1000, 0)
 	newLink := func() *Link {
-		l := &Link{ctx: context.Background(), options: o, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
+		l := &Link{ctx: context.Background(), options: o, pathAcknowledged: true, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
 		l.initSizeProbe()
 		l.lastPong = start // liveness itself is satisfied
 		return l
@@ -89,7 +89,7 @@ func TestHeldLinkRequiresFullSizedReplyAfterSizeProbeFailure(t *testing.T) {
 	l := &Link{
 		ctx: context.Background(), options: o, held: true, sizeFailed: true,
 		lastPong: now, sizeVerified: now.Add(-sizeProbeInterval),
-		control: make(chan []byte, 8), pending: map[uint64]time.Time{},
+		pathAcknowledged: true, control: make(chan []byte, 8), pending: map[uint64]time.Time{},
 	}
 	if !l.heartbeat(now) {
 		t.Fatal("held link stopped probing")
@@ -110,7 +110,7 @@ func TestHeldLinkRequiresFullSizedReplyAfterSizeProbeFailure(t *testing.T) {
 }
 
 func TestSizeProbeAnswer(t *testing.T) {
-	l := &Link{ctx: context.Background(), options: (Options{SizeProbe: true}).defaults(), control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
+	l := &Link{ctx: context.Background(), options: (Options{SizeProbe: true}).defaults(), pathAcknowledged: true, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
 	// Probes are answered with a full-size reply; malformed probes are refused.
 	if l.answerSizeProbe(make([]byte, 100)) {
 		t.Fatal("short probe answered")

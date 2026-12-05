@@ -3,6 +3,7 @@ package carrier
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -226,8 +227,8 @@ func TestSharedStreamClosesLinkPastCredit(t *testing.T) {
 		frames, err := floodRx.ReceiveOwnedBatch(readCtx)
 		packetbuf.ReleaseAll(frames)
 		if err != nil {
-			if readCtx.Err() != nil {
-				t.Fatal("the flooding Link stayed open")
+			if !errors.Is(err, ErrCreditOverrun) {
+				t.Fatal("the flooding Link did not end for its credit:", err)
 			}
 			break
 		}

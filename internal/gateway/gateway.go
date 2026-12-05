@@ -83,15 +83,6 @@ func (m *Manager) Close() error {
 	return m.Apply(ctx, m.id, nil)
 }
 
-func automatic(entries []Entry) bool {
-	for _, e := range entries {
-		if e.Mode != model.GatewayOff {
-			return true
-		}
-	}
-	return false
-}
-
 // Resolve administrative tools even when a foreground user's PATH lacks sbin.
 func tool(name string) (string, error) {
 	if p, err := exec.LookPath(name); err == nil {

@@ -62,9 +62,6 @@ type Options struct {
 	// Accepted Links leave liveness probing to the dialer: received pings
 	// prove liveness, and own pings only sample RTT every acceptedProbe.
 	Accepted bool
-	// The capabilities below are those both ends confirmed in HELLO and
-	// HELLO_ACK before the Link starts.
-	PathExchange bool
 	// Streams carries byte streams on a TCP-backed Link.
 	Streams StreamHandler
 	// QUICStreams carries per-hop byte streams and packets on native QUIC
@@ -72,11 +69,6 @@ type Options struct {
 	QUICStreams       bool
 	QUICStreamHandler QUICStreamHandler
 	Substreams        *SubstreamProvider
-	// Resume carries resumable TCP connections on the streams.
-	Resume bool
-	// Windows makes stream windows follow the kernel's receive buffer, and
-	// their acknowledgements state what the receiver consumed.
-	Windows bool
 	// LinkState carries link-state advertisements; any carrier may.
 	LinkState LinkStateHandler
 	// SizeProbe holds the Link back from traffic until a full-size probe is
@@ -135,25 +127,25 @@ func (o Options) defaults() Options {
 }
 
 type Link struct {
-	channel                       Channel
-	info                          Info
-	options                       Options
-	headers                       Headers
-	ctx                           context.Context
-	cancel                        context.CancelFunc
-	stopOnce                      sync.Once
-	wg                            sync.WaitGroup
-	done                          chan struct{}
-	data                          [queueSize]queuedPacket
-	dataHead, dataCount           int
-	dataBytes                     int
-	dataReady                     chan struct{}
-	retime                        chan struct{} // SetTiming wakes the health loop
-	selection                     chan Selection
-	retirements                   chan Retirement
-	pathEnabled, pathAcknowledged bool
-	observedLocal                 string
-	lastPath                      time.Time
+	channel             Channel
+	info                Info
+	options             Options
+	headers             Headers
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	stopOnce            sync.Once
+	wg                  sync.WaitGroup
+	done                chan struct{}
+	data                [queueSize]queuedPacket
+	dataHead, dataCount int
+	dataBytes           int
+	dataReady           chan struct{}
+	retime              chan struct{} // SetTiming wakes the health loop
+	selection           chan Selection
+	retirements         chan Retirement
+	pathAcknowledged    bool
+	observedLocal       string
+	lastPath            time.Time
 	// Odd generations permit data; changing generations invalidates queued data.
 	dataGeneration atomic.Uint64
 	// loggedActive tracks selection for logs only. New Links start with an
@@ -197,8 +189,6 @@ type Link struct {
 	hopAcks         map[uint64]hopAckEntry
 	hopAckOrder     []uint64
 	hopAckWake      chan struct{}
-	resume          atomic.Bool
-	windows         atomic.Bool
 	streamWake      chan struct{}
 	linkStateReady  atomic.Bool
 	linkStateOut    chan []byte
@@ -234,15 +224,12 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	}
 	ctx, cancel := context.WithCancel(parent)
 	l := &Link{channel: channel, info: info, options: options, headers: headers, ctx: ctx, cancel: cancel, done: make(chan struct{}), dataReady: make(chan struct{}, 1), retime: make(chan struct{}, 1), selection: make(chan Selection, 8), control: make(chan []byte, 16), ownedPackets: packetbuf.NewQueue(queueSize), pending: map[uint64]time.Time{}, started: time.Now()}
-	l.pathEnabled = options.PathExchange
 	l.retirements = make(chan Retirement, 8)
 	l.streamWake = make(chan struct{}, 1)
 	l.hopAckWake = make(chan struct{}, 1)
 	l.linkStateOut = make(chan []byte, linkStateQueue)
 	l.dataGeneration.Store(1)
 	l.initSizeProbe()
-	l.windows.Store(options.Windows)
-	l.resume.Store(options.Resume)
 	if options.QUICStreams && l.info.Transport == model.QUIC && options.Substreams != nil && options.QUICStreamHandler != nil {
 		l.quicStreams.Store(true)
 		l.streamsReady.Store(true)
@@ -322,13 +309,6 @@ func (l *Link) logAttrs(extra ...any) []any {
 func (l *Link) ID() string         { return l.channel.ID() }
 func (l *Link) StreamsReady() bool { return l.streamsReady.Load() }
 
-// Resume reports whether both ends carry resumable TCP sessions.
-func (l *Link) Resume() bool { return l.resume.Load() }
-
-// Windows reports whether both sides take stream windows from the kernel's
-// receive buffer.
-func (l *Link) Windows() bool { return l.windows.Load() }
-
 // ReceiveWindow reports the kernel's receive buffer of this Link's
 // connection, when its transport is a kernel TCP socket.
 func (l *Link) ReceiveWindow() (int, bool) {
@@ -375,6 +355,15 @@ func (l *Link) Close() error {
 	l.stop()
 	<-l.done
 	return nil
+}
+
+// Retire closes a Link another one replaced; on a shared connection CLOSE
+// tells the peer it was retired.
+func (l *Link) Retire() error {
+	if c, ok := l.channel.(*NoiseChannel); ok {
+		c.closeFor(wire.CloseRetired)
+	}
+	return l.Close()
 }
 func (l *Link) ReadOwnedBatch(ctx context.Context, dst []*packetbuf.Buffer) (int, error) {
 	return l.ownedPackets.Read(ctx, dst)

@@ -12,9 +12,8 @@ import (
 // hold the others back with bytes its reader has not taken. Each side may
 // send sealed message bytes up to a limit the other grants: 256 KiB at first,
 // and then what the receiver took plus 256 KiB, granted whenever it took
-// another 128 KiB, as yamux grants stream windows. CREDIT, CLOSE, PING and
-// PONG do not count, so credit can always be granted and the Link stays
-// alive.
+// another 128 KiB. CREDIT, CLOSE, PING and PONG do not count, so credit can
+// always be granted and the Link stays alive.
 const (
 	creditWindow = 256 << 10
 	creditUpdate = creditWindow / 2

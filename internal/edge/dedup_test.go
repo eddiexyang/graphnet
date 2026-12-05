@@ -96,7 +96,7 @@ func TestDuplicatePathLifecycle(t *testing.T) {
 				l.Close()
 			}
 		}()
-		add := func(n int, a, b string, transport model.Transport, exchange bool) [2]*memoryChannel {
+		add := func(n int, a, b string, transport model.Transport) [2]*memoryChannel {
 			session := fmt.Sprintf("%064x", n)
 			channels := [2]*memoryChannel{}
 			for i, remote := range []string{b, a} {
@@ -120,7 +120,7 @@ func TestDuplicatePathLifecycle(t *testing.T) {
 				candidate = string(id(101))
 			} // Rekey the original candidate.
 			for i, c := range channels {
-				l, err := link.New(ctx, c, link.Info{NetworkID: id(3), EdgeID: id(4), PeerID: id(2 - i), CandidateID: candidate, Transport: transport}, testHeaders{}, link.Options{PathExchange: exchange && i == 1, Heartbeat: 100 * time.Millisecond, Timeout: 500 * time.Millisecond})
+				l, err := link.New(ctx, c, link.Info{NetworkID: id(3), EdgeID: id(4), PeerID: id(2 - i), CandidateID: candidate, Transport: transport}, testHeaders{}, link.Options{Heartbeat: 100 * time.Millisecond, Timeout: 500 * time.Millisecond})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -161,21 +161,19 @@ func TestDuplicatePathLifecycle(t *testing.T) {
 				time.Sleep(50 * time.Millisecond)
 			}
 		}
-		original := add(1, "192.0.2.1:10001", "198.51.100.1:24752", model.UDP, true)
+		original := add(1, "192.0.2.1:10001", "198.51.100.1:24752", model.UDP)
 		run(15)
-		add(2, "192.0.2.1:10002", "198.51.100.1:24753", model.UDP, true)
-		add(3, "192.0.2.2:10001", "198.51.100.1:24752", model.UDP, true)
-		add(4, "192.0.2.1:10001", "198.51.100.2:24752", model.UDP, true)
-		add(5, "192.0.2.1:10001", "198.51.100.1:24752", model.TCP, true)
-		// Legacy peers without path exchange must remain usable, without guessing.
-		add(6, "192.0.2.1:10003", "198.51.100.1:24754", model.UDP, false)
+		add(2, "192.0.2.1:10002", "198.51.100.1:24753", model.UDP)
+		add(3, "192.0.2.2:10001", "198.51.100.1:24752", model.UDP)
+		add(4, "192.0.2.1:10001", "198.51.100.2:24752", model.UDP)
+		add(5, "192.0.2.1:10001", "198.51.100.1:24752", model.TCP)
 		run(80)
 		if !dropped.Load() {
 			t.Fatal("retirement protocol was not exercised")
 		}
 		for _, g := range edges {
-			if len(g.links) != 5 {
-				t.Fatalf("retained %d sessions, want 5", len(g.links))
+			if len(g.links) != 4 {
+				t.Fatalf("retained %d Links, want 4", len(g.links))
 			}
 			if g.links[fmt.Sprintf("%064x", 2)] != nil {
 				t.Fatal("port-only duplicate survived")
@@ -203,7 +201,7 @@ func TestDuplicatePathLifecycle(t *testing.T) {
 		for _, c := range original {
 			c.created = time.Now().Add(-51 * time.Minute)
 		}
-		renewed := add(7, "192.0.2.1:10004", "198.51.100.1:24755", model.UDP, true)
+		renewed := add(7, "192.0.2.1:10004", "198.51.100.1:24755", model.UDP)
 		run(60)
 		for _, g := range edges {
 			if g.links[original[0].id] != nil || g.links[renewed[0].id] == nil || g.suppressed[string(id(102))] != renewed[0].id {

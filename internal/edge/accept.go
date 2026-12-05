@@ -265,7 +265,7 @@ func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
 			channel.Close()
 			return
 		}
-		g, candidate, caps, refused := m.admitHello(conn, kind, channel, h)
+		g, candidate, setup, refused := m.admitHello(conn, kind, channel, h)
 		if refused != "" {
 			m.handshakeFailed(refused, model.IDFromWire(h.Network), model.IDFromWire(h.Edge), kind)
 			channel.Close()
@@ -279,19 +279,19 @@ func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
 				return
 			}
 		}
-		ack := wire.AppendHelloAck(nil, caps.bits())
+		ack := wire.AppendHelloAck(nil)
 		if err := channel.Send(ctx, ack); err != nil {
 			channel.Close()
 			return
 		}
-		caps.helloAck = ack
-		g.register(channel, candidate, caps)
+		setup.helloAck = ack
+		g.register(channel, candidate, setup)
 	}()
 }
 
-// admitHello finds the Edge and candidate a HELLO names, and the
-// capabilities this side confirms, or why the HELLO is refused.
-func (m *Manager) admitHello(conn carrier.Conn, kind model.Transport, channel *link.NoiseChannel, h wire.Hello) (*Edge, link.Candidate, linkCaps, string) {
+// admitHello finds the Edge and candidate a HELLO names, or why the HELLO is
+// refused.
+func (m *Manager) admitHello(conn carrier.Conn, kind model.Transport, channel *link.NoiseChannel, h wire.Hello) (*Edge, link.Candidate, linkSetup, string) {
 	network := model.IDFromWire(h.Network)
 	m.mu.Lock()
 	var selected *Edge
@@ -304,14 +304,14 @@ func (m *Manager) admitHello(conn carrier.Conn, kind model.Transport, channel *l
 	}
 	m.mu.Unlock()
 	if selected == nil {
-		return nil, link.Candidate{}, linkCaps{}, failHello
+		return nil, link.Candidate{}, linkSetup{}, failHello
 	}
 	cfg := selected.policy.Load()
 	if channel.Suite() != noiseSuite(cfg.cipher) {
-		return nil, link.Candidate{}, linkCaps{}, failSuiteMismatch
+		return nil, link.Candidate{}, linkSetup{}, failSuiteMismatch
 	}
 	if channel.KEX() != noiseKEX(cfg.keyExchange) {
-		return nil, link.Candidate{}, linkCaps{}, failKEXMismatch
+		return nil, link.Candidate{}, linkSetup{}, failKEXMismatch
 	}
 	// The dialer must target an endpoint this Agent advertises and this
 	// Edge's connection policy allows.
@@ -340,23 +340,9 @@ func (m *Manager) admitHello(conn carrier.Conn, kind model.Transport, channel *l
 		if !scoped || wireID(c.ID) != h.Candidate || kind != "" && c.Endpoint.Transport != kind || !candidateIngress(c, conn) {
 			continue
 		}
-		offered := capsOf(h.Caps)
-		t := c.Endpoint.Transport
-		streams := offered.streams && m.streamsEnabled() && streamTransport(t)
-		caps := linkCaps{
-			pathExchange:  offered.pathExchange,
-			streams:       streams,
-			quicStreams:   offered.quicStreams && streams && t == model.QUIC,
-			resume:        offered.resume && m.resumeEnabled(),
-			windows:       offered.windows && streams && m.resumeEnabled(),
-			linkState:     offered.linkState && m.linkStateEnabled(),
-			sizeProbe:     offered.sizeProbe && streamTransport(t),
-			accepted:      true,
-			peerHeartbeat: time.Duration(h.HeartbeatMS) * time.Millisecond,
-		}
-		return selected, c, caps, ""
+		return selected, c, linkSetup{accepted: true, peerHeartbeat: time.Duration(h.HeartbeatMS) * time.Millisecond}, ""
 	}
-	return nil, link.Candidate{}, linkCaps{}, failHello
+	return nil, link.Candidate{}, linkSetup{}, failHello
 }
 
 func addressFamily(address net.Addr) int {

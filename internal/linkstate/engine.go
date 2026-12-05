@@ -18,14 +18,13 @@ import (
 )
 
 const (
-	// Changes flood immediately; capable neighbours repair missing records
-	// through periodic database reconciliation. Legacy networks retain their
-	// original refresh/expiry cadence throughout a rolling upgrade.
-	RefreshInterval       = 5 * time.Minute
-	MaxAge                = 15 * time.Minute
-	LegacyRefreshInterval = 10 * time.Second
-	LegacyMaxAge          = 40 * time.Second
-	SyncInterval          = 10 * time.Second
+	// Changes flood immediately; neighbours repair missing records through
+	// periodic database reconciliation. While a member of the component has
+	// no record here, origins refresh every UnsyncedRefreshInterval.
+	RefreshInterval         = 5 * time.Minute
+	MaxAge                  = 15 * time.Minute
+	UnsyncedRefreshInterval = 10 * time.Second
+	SyncInterval            = 10 * time.Second
 	// SPFDelay batches the LSAs of one event; MinOriginateInterval bounds
 	// the origination rate of a flapping link.
 	SPFDelay             = 50 * time.Millisecond
@@ -49,7 +48,6 @@ type LSA struct {
 	// no Up edge reaches. Agents without it read them as down.
 	Fallback  []model.ID `json:"fallback,omitempty"`
 	Signature []byte     `json:"sig,omitempty"`
-	Sync      bool       `json:"sync,omitempty"`
 	AgeMS     int64      `json:"age_ms,omitempty"`
 }
 
@@ -324,13 +322,13 @@ func (e *Engine) Receive(networkID, peer model.ID, raw []byte) error {
 		e.stats.Rejected.Add(1)
 		return errors.New("link-state advertisement for an unknown or unauthorized origin")
 	}
-	if lsa.AgeMS < 0 || lsa.AgeMS >= lsa.maxAge().Milliseconds() {
+	if lsa.AgeMS < 0 || lsa.AgeMS >= MaxAge.Milliseconds() {
 		e.mu.Unlock()
 		e.stats.Rejected.Add(1)
 		return errors.New("expired link-state advertisement")
 	}
 	now := e.cb.Now()
-	maxSeq := uint64(max(int64(0), now.Add(lsa.maxAge()).UnixNano()))
+	maxSeq := uint64(max(int64(0), now.Add(MaxAge).UnixNano()))
 	if lsa.Sequence == 0 || lsa.Sequence == math.MaxUint64 || lsa.Sequence > maxSeq {
 		e.mu.Unlock()
 		e.stats.Rejected.Add(1)
@@ -341,7 +339,7 @@ func (e *Engine) Receive(networkID, peer model.ID, raw []byte) error {
 	// origin's last advertisement forever; the sequence bounds the age it may
 	// claim, allowing one maxAge of clock skew as the upper bound above does.
 	born := time.Unix(0, int64(min(lsa.Sequence, math.MaxInt64)))
-	if now.Sub(born) >= 2*lsa.maxAge() {
+	if now.Sub(born) >= 2*MaxAge {
 		e.mu.Unlock()
 		e.stats.Rejected.Add(1)
 		return errors.New("expired link-state advertisement")
@@ -370,7 +368,7 @@ func (e *Engine) Receive(networkID, peer model.ID, raw []byte) error {
 		e.eventLocked("received", networkID, lsa.Origin, "", lsa.Sequence)
 	}
 	arrived := now.Add(-time.Duration(lsa.AgeMS) * time.Millisecond)
-	if latest := born.Add(lsa.maxAge()); arrived.After(latest) {
+	if latest := born.Add(MaxAge); arrived.After(latest) {
 		arrived = latest
 	}
 	n.db[lsa.Origin] = entry{lsa: lsa, up: up, fallback: fallback, arrived: arrived}
@@ -533,19 +531,19 @@ func (e *Engine) Step() {
 			}
 		}
 		for origin, en := range n.db {
-			if now.Sub(en.arrived) > en.lsa.maxAge() {
+			if now.Sub(en.arrived) > MaxAge {
 				delete(n.db, origin)
 				e.stats.Expired.Add(1)
 				e.eventLocked("expired", id, origin, "", en.lsa.Sequence)
 				e.scheduleSPFLocked()
 			}
 		}
-		ready := n.supportsSync()
+		ready := n.synced()
 		if n.syncReady && !ready {
-			n.dirty = true // A legacy/restarted origin needs the short cadence now.
+			n.dirty = true // A restarted origin needs the short cadence now.
 		}
 		n.syncReady = ready
-		interval := LegacyRefreshInterval
+		interval := UnsyncedRefreshInterval
 		if ready {
 			interval = RefreshInterval
 		}
@@ -566,7 +564,7 @@ func (e *Engine) Step() {
 			raw, _ := json.Marshal(message)
 			var peers []model.ID
 			for peer := range n.neighbors {
-				if en, ok := n.db[peer]; ok && en.lsa.Sync {
+				if _, ok := n.db[peer]; ok {
 					peers = append(peers, peer)
 				}
 			}
@@ -634,7 +632,7 @@ func (n *network) originate(revision uint64, now time.Time, identity ed25519.Pri
 		}
 	}
 	slices.Sort(fallback)
-	lsa := LSA{Network: n.config.ID, Origin: n.config.Self.ID, Revision: revision, Sequence: n.sequence, Up: up, Fallback: fallback, Sync: true}
+	lsa := LSA{Network: n.config.ID, Origin: n.config.Self.ID, Revision: revision, Sequence: n.sequence, Up: up, Fallback: fallback}
 	lsa.Sign(identity)
 	n.self = &lsa
 	return lsa

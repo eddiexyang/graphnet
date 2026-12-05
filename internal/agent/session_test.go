@@ -216,21 +216,6 @@ func TestTCPSessionSurvivesLinkFlap(t *testing.T) {
 	})
 }
 
-// Toward an Agent without sessions, as the first hop or the egress, the
-// connection uses a plain stream.
-func TestTCPSessionWithoutResume(t *testing.T) {
-	for name, without := range map[string]int{"first hop": 1, "egress": 2} {
-		t.Run(name, func(t *testing.T) {
-			agents, devices, state := graphAgents(t, model.TCP, streamOptions{noResume: map[int]bool{without: true}}, 3, 2)
-			sessionExchange(t, devices, state, 2, 2<<20, 4<<20, func() {
-				if ingressCount(agents[0]) != 0 {
-					t.Error("a session crossed an Agent without sessions")
-				}
-			})
-		})
-	}
-}
-
 // A FIN or reset that arrives while the session moves to a new path still
 // reaches the other end exactly as sent.
 func TestTCPSessionEndsDuringReroute(t *testing.T) {

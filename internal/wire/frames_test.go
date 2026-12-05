@@ -6,24 +6,23 @@ import (
 )
 
 func TestHelloLayout(t *testing.T) {
-	h := Hello{Network: [16]byte{1}, Edge: [16]byte{2}, Candidate: [16]byte{3}, Endpoint: [16]byte{4}, Caps: CapStreams | CapWindows, HeartbeatMS: 1000}
+	h := Hello{Network: [16]byte{1}, Edge: [16]byte{2}, Candidate: [16]byte{3}, Endpoint: [16]byte{4}, HeartbeatMS: 1000}
 	for _, target := range [][]byte{nil, {10, 0, 0, 1}, bytes.Repeat([]byte{0xfe}, 16)} {
 		h.Target = target
 		raw := AppendHello(nil, h)
-		if len(raw) != 89+len(target) {
+		if len(raw) != 87+len(target) {
 			t.Fatalf("hello of %d bytes for a %d-byte target", len(raw), len(target))
 		}
 		got, err := ParseHello(raw)
-		if err != nil || got.Caps != h.Caps || got.HeartbeatMS != 1000 || got.Candidate != h.Candidate || !bytes.Equal(got.Target, target) {
+		if err != nil || got.HeartbeatMS != 1000 || got.Candidate != h.Candidate || !bytes.Equal(got.Target, target) {
 			t.Fatalf("roundtrip %+v %v", got, err)
 		}
 	}
-	if _, err := ParseHello(AppendHello(nil, h)[:90]); err == nil {
+	if _, err := ParseHello(AppendHello(nil, h)[:88]); err == nil {
 		t.Fatal("accepted a truncated target")
 	}
-	caps, err := ParseHelloAck(AppendHelloAck(nil, 0x41))
-	if err != nil || caps != 0x41 {
-		t.Fatal(caps, err)
+	if err := ParseHelloAck(AppendHelloAck(nil)); err != nil {
+		t.Fatal(err)
 	}
 	limit, err := ParseCredit(AppendCredit(nil, 256<<10))
 	if err != nil || limit != 256<<10 {

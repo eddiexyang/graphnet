@@ -63,36 +63,12 @@ func TestSyncDoesNotRenewSilentOrigins(t *testing.T) {
 	}
 }
 
-func TestLegacyOriginRetainsShortRefresh(t *testing.T) {
-	l := newLab(t)
-	l.run(time.Second)
-	a := l.engines[nodeA]
-	n := a.networks[l.state.Networks[0].ID]
-	legacy := n.db[nodeB].lsa
-	legacy.Sync = false
-	legacy.Sequence++
-	legacy.Sign(agentKeyFor(l.state, l.state.Agents[1].ID))
-	raw, _ := json.Marshal(legacy)
-	if err := a.Receive(n.config.ID, nodeB, raw); err != nil {
-		t.Fatal(err)
-	}
-	before := n.sequence
-	// Keep the injected legacy origin fixed; a running modern B would see
-	// the higher reflected sequence and publish its real capability again.
-	for end := l.now.Add(LegacyRefreshInterval + time.Second); l.now.Before(end); l.now = l.now.Add(tick) {
-		a.Step()
-	}
-	if n.sequence == before || n.syncReady {
-		t.Fatal("legacy peer lost refresh compatibility")
-	}
-}
-
 func TestSyncInventoryChunks(t *testing.T) {
 	now := time.Now()
 	n := &network{config: model.NetworkConfig{ID: testutil.ID(1)}, db: map[model.ID]entry{}}
 	for i := 0; i < 1000; i++ {
 		id := testutil.ID(100 + i)
-		n.db[id] = entry{lsa: LSA{Origin: id, Sequence: ^uint64(0), Sync: true}, arrived: now}
+		n.db[id] = entry{lsa: LSA{Origin: id, Sequence: ^uint64(0)}, arrived: now}
 	}
 	chunks := n.inventory(now, false)
 	seen := map[model.ID]bool{}

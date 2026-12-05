@@ -130,7 +130,7 @@ func (g *Edge) handleRetirement(winner *link.Link, message link.Retirement) {
 	defer func() {
 		g.mu.Unlock()
 		if closeLink != nil {
-			closeLink.Close()
+			closeLink.Retire()
 		}
 	}()
 	if g.links[winner.ID()] != winner || !winner.Healthy() || winner.ID() == message.ID {

@@ -355,7 +355,7 @@ func (l *Link) recoverLocked(now time.Time) bool {
 func (l *Link) heartbeat(now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.pathEnabled && !l.pathAcknowledged && now.Sub(l.lastPath) >= time.Second {
+	if !l.pathAcknowledged && now.Sub(l.lastPath) >= time.Second {
 		l.sendPathLocked()
 		l.lastPath = now
 	}

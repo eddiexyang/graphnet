@@ -94,12 +94,12 @@ func ParseInvitation(raw string) (Invitation, error) {
 func (r *Runtime) RegisterJoin(mux *http.ServeMux, ca *pki.Authority) {
 	mux.HandleFunc("POST /api/v1/cluster/enroll", func(w http.ResponseWriter, req *http.Request) {
 		if req.TLS == nil {
-			http.Error(w, "TLS required", 426)
+			http.Error(w, "TLS required", http.StatusUpgradeRequired)
 			return
 		}
 		token := req.Header.Get("Authorization")
 		if len(token) != 50 || token[:7] != "Bearer " {
-			http.Error(w, "invitation required", 401)
+			http.Error(w, "invitation required", http.StatusUnauthorized)
 			return
 		}
 		token = token[7:]
@@ -110,7 +110,7 @@ func (r *Runtime) RegisterJoin(mux *http.ServeMux, ca *pki.Authority) {
 			}
 			return nil
 		}); err != nil {
-			http.Error(w, "invalid invitation", 401)
+			http.Error(w, "invalid invitation", http.StatusUnauthorized)
 			return
 		}
 		var input joinRequest
@@ -182,7 +182,7 @@ func (r *Runtime) RegisterJoin(mux *http.ServeMux, ca *pki.Authority) {
 			json.NewEncoder(w).Encode(joinResponse{Image: image, Certificate: certificate})
 			return
 		}
-		http.Error(w, "cluster busy", 409)
+		http.Error(w, "cluster busy", http.StatusConflict)
 	})
 }
 

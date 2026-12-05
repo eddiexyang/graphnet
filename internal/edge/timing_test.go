@@ -20,7 +20,7 @@ func TestLinkTiming(t *testing.T) {
 		{"slow acceptor, fast dialer", 60 * time.Second, 500 * time.Millisecond / 3, true, 10 * time.Second, 30 * time.Second},
 		{"implausible dialer", time.Second, time.Hour, true, 40 * time.Second, 120 * time.Second},
 	} {
-		heartbeat, timeout := linkTiming(tc.failover, linkCaps{accepted: tc.accepted, peerHeartbeat: tc.peer})
+		heartbeat, timeout := linkTiming(tc.failover, linkSetup{accepted: tc.accepted, peerHeartbeat: tc.peer})
 		if heartbeat != tc.heartbeat || timeout != tc.timeout {
 			t.Errorf("%s: heartbeat %v timeout %v, want %v %v", tc.name, heartbeat, timeout, tc.heartbeat, tc.timeout)
 		}

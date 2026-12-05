@@ -272,7 +272,7 @@ func TestWSSThroughTLSProxy(t *testing.T) {
 		if st == nil || st.edges == nil {
 			return false
 		}
-		return streamsReady(st.edges, netCfg.ID, netCfg.Nodes[1].ID)
+		return st.edges.StreamsUp(netCfg.ID, netCfg.Nodes[1].ID)
 	})
 	if !clientTLSOK.Load() {
 		t.Fatal("the client did not reach the CDN over TLS 1.3")

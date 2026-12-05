@@ -26,14 +26,14 @@ func clientLab(t *testing.T, skip ...model.ID) *lab {
 	return l
 }
 
-// An offline client leaf does not hold its component on the legacy cadence.
+// An offline client leaf does not hold its component on the short cadence.
 func TestOfflineClientKeepsComponentOnSync(t *testing.T) {
 	l := clientLab(t, nodeD)
 	l.run(2 * time.Second)
 	netID := l.state.Networks[0].ID
 	for _, id := range []model.ID{nodeA, nodeB, nodeC} {
-		if !l.engines[id].networks[netID].supportsSync() {
-			t.Fatalf("%s fell back to the legacy cadence for an offline client", id)
+		if !l.engines[id].networks[netID].synced() {
+			t.Fatalf("%s fell back to the short cadence for an offline client", id)
 		}
 	}
 }
@@ -87,7 +87,7 @@ func TestConfigureRefiltersRetainedAdvertisements(t *testing.T) {
 	newEdge := model.Edge{ID: testutil.ID(44), A: nodeB, B: nodeD, Weight: 5, Enabled: true, Transports: []model.Transport{model.UDP}, Methods: model.ConnectionMethods{IPv4Direct: true}}
 	next.Networks[0].Edges = append(append([]model.Edge{}, l.state.Networks[0].Edges...), newEdge)
 	// B advertises the new edge before A knows it.
-	b := LSA{Network: netID, Origin: nodeB, Revision: next.Revision, Sequence: uint64(l.now.UnixNano()), Up: []model.ID{edgeAB, newEdge.ID}, Sync: true}
+	b := LSA{Network: netID, Origin: nodeB, Revision: next.Revision, Sequence: uint64(l.now.UnixNano()), Up: []model.ID{edgeAB, newEdge.ID}}
 	b.Sign(agentKeyFor(l.state, l.state.Agents[1].ID))
 	raw, _ := json.Marshal(b)
 	engA := l.engines[nodeA]

@@ -15,9 +15,6 @@ const (
 	ProxyOK = 0
 	// ProxyRefused: the target or next hop is unavailable.
 	ProxyRefused = 1
-	// ProxyLegacy: a hop toward the destination does not support resumable
-	// connections.
-	ProxyLegacy = 2
 	// ProxyUnknown: the egress has no such resumable connection.
 	ProxyUnknown = 3
 	// ProxyOKAt answers a request with At: 8 bytes follow, the offset of the

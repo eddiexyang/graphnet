@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
-	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/testutil"
 )
 
 func icmpTo(src, dst netip.Addr) []byte {
@@ -118,7 +118,7 @@ func TestDeliverPreservesUserUDP18263ToSelfOverlay(t *testing.T) {
 	})
 	// 20-byte UDP datagram on 18263 -> 18263 (formerly intercepted as replayPort).
 	userPayload := []byte("0123456789abcdefghij")
-	raw := ippkt.UDP(netip.AddrPortFrom(peerAddr, 18263), netip.AddrPortFrom(selfAddr, 18263), userPayload)
+	raw := testutil.UDPPacket(netip.AddrPortFrom(peerAddr, 18263), netip.AddrPortFrom(selfAddr, 18263), userPayload)
 	if err := r.deliver(context.Background(), a, raw); err != nil {
 		t.Fatal(err)
 	}

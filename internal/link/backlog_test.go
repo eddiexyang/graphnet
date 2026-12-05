@@ -18,7 +18,7 @@ func TestTCPBacklogOwnershipAndDrain(t *testing.T) {
 			// Exceptional unpooled owners make release observable without pool reuse.
 			owners := make([]*packetbuf.Buffer, 128)
 			for i := range owners {
-				owners[i] = packetbuf.Wrap(make([]byte, 4096))
+				owners[i] = &packetbuf.Buffer{Data: make([]byte, 4096)}
 			}
 			err := l.SendOwnedBatch(context.Background(), owners)
 			// Each zero frame is an IP packet, queued as an IP message.

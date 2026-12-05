@@ -29,24 +29,17 @@ type syncMessage struct {
 	Through   model.ID            `json:"through,omitempty"`
 }
 
-func (l LSA) maxAge() time.Duration {
-	if l.Sync {
-		return MaxAge
-	}
-	return LegacyMaxAge
-}
-
-// Only the configured connected component participates in negotiation. An
-// isolated node cannot prevent its unrelated component from using sync.
-func (n *network) supportsSync() bool {
+// synced reports that every member of the configured connected component has
+// a record here. An isolated node cannot hold back its unrelated component.
+func (n *network) synced() bool {
 	for _, peer := range n.syncMembers {
-		en, ok := n.db[peer]
+		_, ok := n.db[peer]
 		if !ok && n.isClient(peer) {
 			// An offline client leaf carries nothing for the component; it
 			// gets the database again when it returns.
 			continue
 		}
-		if !ok || !en.lsa.Sync {
+		if !ok {
 			return false
 		}
 	}
@@ -121,14 +114,14 @@ func (n *network) records(now time.Time) map[model.ID]LSA {
 	if n.self != nil {
 		own := *n.self
 		own.AgeMS = max(0, now.Sub(n.sent).Milliseconds())
-		if own.AgeMS < own.maxAge().Milliseconds() {
+		if own.AgeMS < MaxAge.Milliseconds() {
 			out[own.Origin] = own
 		}
 	}
 	for id, en := range n.db {
 		lsa := en.lsa
 		lsa.AgeMS = max(0, now.Sub(en.arrived).Milliseconds())
-		if lsa.AgeMS < lsa.maxAge().Milliseconds() {
+		if lsa.AgeMS < MaxAge.Milliseconds() {
 			out[id] = lsa
 		}
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/controlcarrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	bolt "go.etcd.io/bbolt"
+	bolterrors "go.etcd.io/bbolt/errors"
 )
 
 // The disk cache keeps an enrolled or registered Agent's controller metadata
@@ -110,7 +111,7 @@ func openDiskCache(path string, identity ed25519.PrivateKey, configHash []byte, 
 		log = slog.Default()
 	}
 	db, fb, err := openState(path, cache.PublicKey(), configHash, log)
-	if errors.Is(err, bolt.ErrTimeout) {
+	if errors.Is(err, bolterrors.ErrTimeout) {
 		return nil, fmt.Errorf("%w: %s", ErrCacheInUse, path)
 	}
 	if err != nil {
@@ -141,7 +142,7 @@ func openState(path string, pub ed25519.PublicKey, configHash []byte, log *slog.
 		return nil, nil, err
 	}
 	db, fb, err := openStateOnce(path, pub, configHash, log)
-	if err == nil || errors.Is(err, bolt.ErrTimeout) {
+	if err == nil || errors.Is(err, bolterrors.ErrTimeout) {
 		return db, fb, err
 	}
 	// A corrupted file is only a lost fallback: replace it.

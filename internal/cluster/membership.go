@@ -171,7 +171,7 @@ func (r *Runtime) StartMembership(local func() []model.AgentStatus) {
 func (r *Runtime) registerStatus(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/cluster/status", func(w http.ResponseWriter, req *http.Request) {
 		if !r.Authenticate(req) {
-			http.Error(w, "server identity required", 403)
+			http.Error(w, "server identity required", http.StatusForbidden)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

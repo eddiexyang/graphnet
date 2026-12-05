@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/edge"
 	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
@@ -293,9 +292,6 @@ type streamOptions struct {
 	// withoutLinkState applies configurations without topology, so Agents
 	// forward on the compiled routes.
 	withoutLinkState bool
-	// noResume Agents offer no resume capability and carry streams without
-	// TCP sessions.
-	noResume map[int]bool
 	// snatDial overrides the host TCP dialer for SNAT gateway egress.
 	snatDial func(ctx context.Context, network, address string) (net.Conn, error)
 }
@@ -339,7 +335,6 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 		if i == 0 && clientFixtureEnabled() {
 			configured.Embedded = true
 		}
-		configured.noResume = options.noResume[i]
 		configured.snatDial = options.snatDial
 		configured.TunnelFactory = func(cfg tunnel.Config) (tunnel.Device, error) {
 			device, err := newKernelTUN(cfg, true)
@@ -369,15 +364,11 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 		}
 	}
 	// Each Edge chooses streams or packets when a connection starts. Start
-	// after every Edge has a healthy Link and, where offered, stream support.
-	noResumeNode := map[model.ID]bool{}
-	for i, node := range state.Networks[0].Nodes {
-		noResumeNode[node.ID] = options.noResume[i]
-	}
+	// after every Edge has a healthy Link and, with the TCP proxy, streams.
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		ready := true
-		for i, agent := range agents {
+		for _, agent := range agents {
 			current := agent.state.Load()
 			for _, network := range current.snapshot.Networks {
 				for _, peer := range network.Peers {
@@ -389,10 +380,7 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 					}
 					ready = ready && found
 					if network.TCPProxy {
-						ready = ready && streamsReady(current.edges, network.ID, peer.Node.ID)
-						if !options.noResume[i] && !noResumeNode[peer.Node.ID] {
-							ready = ready && current.edges.ResumeAvailable(network.ID, peer.Node.ID)
-						}
+						ready = ready && current.edges.StreamsUp(network.ID, peer.Node.ID)
 					}
 				}
 			}
@@ -487,12 +475,6 @@ func TestTCPStreamsAcrossGraph(t *testing.T) {
 }
 
 // streamsReady reports that the Edge to peer can carry a new stream now.
-func streamsReady(m *edge.Manager, network, peer model.ID) bool {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	return m.AwaitStreams(ctx, network, peer) == nil
-}
-
 // Edges without stream support forward TCP as packets, end to end.
 func TestTCPPacketsOnEdgesWithoutStreams(t *testing.T) {
 	agents, devices, state := streamAgents(t, model.UDP)

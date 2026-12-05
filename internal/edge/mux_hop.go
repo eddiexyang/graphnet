@@ -45,9 +45,8 @@ type muxStream struct {
 	consumed    uint64
 	advertised  uint64
 	ackDue      bool
-	// A windowed stream's receive window; see mux.shareLocked. Its
-	// acknowledgements state consumed, and the peer's state peerConsumed.
-	windowed     bool
+	// The receive window; see mux.shareLocked. Acknowledgements state
+	// consumed, and the peer's state peerConsumed.
 	window       uint64
 	fresh        bool      // not yet counted by shareLocked
 	lastConsumed uint64    // consumed when shareLocked last saw it change
@@ -90,31 +89,17 @@ type muxStream struct {
 // windowLocked is the bytes past what the stream consumed that it lets the
 // sender send.
 func (s *muxStream) windowLocked() uint64 {
-	if s.windowed {
-		return s.window
-	}
-	return muxWindow
-}
-
-// dataFlags marks a windowed stream's data frames.
-func (s *muxStream) dataFlags() byte {
-	if s.windowed {
-		return wire.MuxWindowed
-	}
-	return 0
+	return s.window
 }
 
 func (s *muxStream) ackFrameLocked() []byte {
-	kind, size := byte(wire.MuxAck), wire.MuxAckSize
-	if s.windowed {
-		kind, size = wire.MuxWindowAck, wire.MuxWindowAckSize
-	}
+	size := wire.MuxAckSize
 	relay := s.session && !s.local
 	if relay {
 		size += 8
 	}
 	raw := make([]byte, size)
-	frameHeader(raw, kind, s.id)
+	frameHeader(raw, wire.MuxAck, s.id)
 	received := s.received
 	if s.finRecv {
 		received++
@@ -122,13 +107,9 @@ func (s *muxStream) ackFrameLocked() []byte {
 	limit := max(s.advertised, s.consumed+s.windowLocked())
 	binary.BigEndian.PutUint64(raw[10:18], received)
 	binary.BigEndian.PutUint64(raw[18:26], limit)
-	at := 26
-	if s.windowed {
-		binary.BigEndian.PutUint64(raw[at:at+8], s.consumed)
-		at += 8
-	}
+	binary.BigEndian.PutUint64(raw[26:34], s.consumed)
 	if relay {
-		binary.BigEndian.PutUint64(raw[at:at+8], s.delivered)
+		binary.BigEndian.PutUint64(raw[34:42], s.delivered)
 		s.ackDelivered = s.delivered
 	}
 	s.advertised = max(s.advertised, limit)
@@ -143,7 +124,6 @@ func (s *muxStream) ackFrameLocked() []byte {
 // acknowledged, a session end's keep until delivery, and a Link while it
 // sends the frame.
 type frameBuilder struct {
-	flags  byte // its data frames' flags
 	id     uint64
 	offset uint64
 	limit  int
@@ -157,9 +137,7 @@ func newFrameBuilder(id, offset uint64, limit int) *frameBuilder {
 
 // newBuilder returns a builder for s's data frames.
 func (s *muxStream) newBuilder(offset uint64, limit int) *frameBuilder {
-	b := newFrameBuilder(s.id, offset, limit)
-	b.flags = s.dataFlags()
-	return b
+	return newFrameBuilder(s.id, offset, limit)
 }
 
 // space returns the last frame with room for more data, starting a frame
@@ -176,7 +154,7 @@ func (b *frameBuilder) space() *muxFrame {
 		frameHeader(raw, wire.MuxData, b.id)
 		raw[0] = wire.MsgStream
 		binary.BigEndian.PutUint64(raw[10:18], b.offset+uint64(b.bytes))
-		raw[18] = b.flags
+		raw[18] = 0
 		b.frames = append(b.frames, muxFrame{raw: raw, buf: buf})
 		last++
 	}
@@ -418,7 +396,7 @@ func (s *muxStream) WriteKept(kept hop.Kept) (bool, error) {
 	raw := kept.Owner.Data[at : kept.At+len(kept.Data) : kept.At+len(kept.Data)]
 	frameHeader(raw, wire.MuxData, s.id)
 	binary.BigEndian.PutUint64(raw[10:18], start)
-	raw[18] = s.dataFlags()
+	raw[18] = 0
 	kept.Owner.Retain()
 	b := &frameBuilder{id: s.id, offset: start, limit: len(kept.Data), bytes: len(kept.Data), frames: []muxFrame{{raw: raw, buf: kept.Owner, at: at}}}
 	if err := s.publish(b); err != nil {
@@ -538,7 +516,7 @@ func (s *muxStream) CloseWrite() error {
 	raw := make([]byte, wire.MuxDataHeader)
 	frameHeader(raw, wire.MuxData, s.id)
 	binary.BigEndian.PutUint64(raw[10:18], s.sendNext)
-	raw[18] = wire.MuxFin | s.dataFlags()
+	raw[18] = wire.MuxFin
 	if s.session {
 		raw[18] |= wire.MuxEnd
 	}
@@ -627,7 +605,7 @@ func (s *muxStream) consume(n int) {
 	m := s.m
 	m.mu.Lock()
 	s.consumed += uint64(n)
-	if s.windowed && m.defaultWindow > 0 && m.defaultWindow < uint64(muxWindow) && s.window < m.share {
+	if m.defaultWindow > 0 && m.defaultWindow < uint64(muxWindow) && s.window < m.share {
 		s.window = min(m.share, max(uint64(muxInitialWindow), s.consumed*2))
 	}
 	var l *link.Link
@@ -775,7 +753,7 @@ func (s *muxStream) forward(data []byte, owner *packetbuf.Buffer) error {
 	raw := owner.Data[at-wire.MuxDataHeader : end : end]
 	frameHeader(raw, wire.MuxData, s.id)
 	binary.BigEndian.PutUint64(raw[10:18], start)
-	raw[18] = s.dataFlags()
+	raw[18] = 0
 	frames := [1]muxFrame{{raw: raw, buf: owner, at: at - wire.MuxDataHeader}}
 	b := frameBuilder{id: s.id, offset: start, limit: len(data), bytes: len(data), frames: frames[:]}
 	if err := s.publish(&b); err != nil {
@@ -996,9 +974,6 @@ func (s *muxStream) peerDeliveredLocked() uint64 {
 		return s.peerDelivered
 	}
 	consumed := s.peerConsumed
-	if !s.windowed {
-		consumed = s.peerLimit - muxWindow
-	}
 	if consumed < s.sendMark {
 		return s.sendStart
 	}

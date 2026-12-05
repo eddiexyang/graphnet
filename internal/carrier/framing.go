@@ -47,6 +47,10 @@ const streamQueueFrames = sharedQueueBytes / (wire.TagSize + 1)
 
 var errStreamClosed = errors.New("stream closed")
 
+// ErrCreditOverrun ends a Link on a shared Stream whose peer sent past the
+// credit it was given.
+var ErrCreditOverrun = errors.New("peer sent past its credit")
+
 // NewStream carries Links over conn; shared is for a connection that several
 // Links share.
 func NewStream(conn net.Conn, shared bool) *Stream {
@@ -192,8 +196,8 @@ func (s *Stream) deliver(frame *packetbuf.Buffer) {
 	s.mu.Unlock()
 	body := int64(len(frame.Data) - wire.StreamHeaderSize)
 	if l.queued.Add(body) > sharedQueueBytes {
-		// The peer sent past the credit it was given.
 		frame.Release()
+		l.overrun.Store(true)
 		l.Close()
 		return
 	}
@@ -310,6 +314,7 @@ type StreamLink struct {
 	index    uint32
 	incoming *packetbuf.Queue
 	queued   atomic.Int64
+	overrun  atomic.Bool
 	first    *packetbuf.Buffer
 	once     sync.Once
 }
@@ -379,6 +384,9 @@ func (l *StreamLink) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer
 		n, err := l.incoming.Read(ctx, out)
 		for _, frame := range out[:n] {
 			l.queued.Add(-int64(len(frame.Data) - wire.StreamHeaderSize))
+		}
+		if err != nil && l.overrun.Load() {
+			err = ErrCreditOverrun
 		}
 		return out[:n], err
 	}

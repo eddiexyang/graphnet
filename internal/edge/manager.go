@@ -46,7 +46,6 @@ type Manager struct {
 	relayCopied        atomic.Uint64 // bytes a relay copied instead
 	stallResets        atomic.Uint64
 	streamHandler      StreamHandler
-	noResume           bool
 	linkState          atomic.Pointer[LinkStateHandler]
 	headers            link.Headers
 	extensionMu        sync.Mutex

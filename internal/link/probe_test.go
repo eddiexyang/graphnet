@@ -19,7 +19,7 @@ func TestProbesAndFailover(t *testing.T) {
 	o := (Options{}).defaults()
 	h := o.Heartbeat
 	newLink := func() *Link {
-		return &Link{ctx: context.Background(), options: o, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
+		return &Link{ctx: context.Background(), options: o, pathAcknowledged: true, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
 	}
 	start := time.Unix(1000, 0)
 	reply := func(l *Link, now time.Time) {
@@ -89,7 +89,7 @@ func TestAcceptedLinkLiveness(t *testing.T) {
 	h := o.Heartbeat
 	start := time.Unix(1000, 0)
 	newLink := func() *Link {
-		return &Link{ctx: context.Background(), options: o, control: make(chan []byte, 8), pending: map[uint64]time.Time{}, started: start}
+		return &Link{ctx: context.Background(), options: o, pathAcknowledged: true, control: make(chan []byte, 8), pending: map[uint64]time.Time{}, started: start}
 	}
 	answer := func(l *Link, now time.Time) {
 		select {
@@ -134,7 +134,7 @@ func TestAcceptedLinkDetectsOneWayLoss(t *testing.T) {
 	o := (Options{Accepted: true}).defaults()
 	h := o.Heartbeat
 	start := time.Unix(1000, 0)
-	l := &Link{ctx: context.Background(), options: o, control: make(chan []byte, 8), pending: map[uint64]time.Time{}, started: start}
+	l := &Link{ctx: context.Background(), options: o, pathAcknowledged: true, control: make(chan []byte, 8), pending: map[uint64]time.Time{}, started: start}
 	tick := 0
 	for ; tick < 10; tick++ {
 		l.receivePing(uint64(tick+1), uint64(tick), start.Add(time.Duration(tick)*h))
@@ -158,7 +158,7 @@ func TestAcceptedLinkDetectsOneWayLoss(t *testing.T) {
 func TestLateReplyCannotReviveLink(t *testing.T) {
 	o := (Options{}).defaults()
 	start := time.Unix(1000, 0)
-	l := &Link{ctx: context.Background(), options: o, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
+	l := &Link{ctx: context.Background(), options: o, pathAcknowledged: true, control: make(chan []byte, 8), pending: map[uint64]time.Time{}}
 	l.heartbeat(start)
 	l.recordPong(l.nextPing, start.Add(time.Millisecond))
 	l.heartbeat(start.Add(o.Heartbeat))
@@ -169,7 +169,7 @@ func TestLateReplyCannotReviveLink(t *testing.T) {
 	}
 
 	a := (Options{Accepted: true}).defaults()
-	acceptor := &Link{ctx: context.Background(), options: a, control: make(chan []byte, 8), pending: map[uint64]time.Time{}, started: start, peerPing: start}
+	acceptor := &Link{ctx: context.Background(), options: a, pathAcknowledged: true, control: make(chan []byte, 8), pending: map[uint64]time.Time{}, started: start, peerPing: start}
 	if !acceptor.expiredLocked(start.Add(a.Timeout)) || acceptor.expiredLocked(start.Add(a.Timeout-time.Millisecond)) {
 		t.Fatal("accepted deadline is not one timeout after the last ping")
 	}
@@ -328,7 +328,7 @@ func TestStreamBytesKeepABusyLinkUp(t *testing.T) {
 	for _, accepted := range []bool{false, true} {
 		options := o
 		options.Accepted = accepted
-		l := &Link{ctx: context.Background(), options: options, started: start, control: make(chan []byte, 64), pending: map[uint64]time.Time{}}
+		l := &Link{ctx: context.Background(), options: options, started: start, pathAcknowledged: true, control: make(chan []byte, 64), pending: map[uint64]time.Time{}}
 		if accepted {
 			l.receivePing(1, 0, start)
 		} else {
@@ -362,7 +362,7 @@ func TestTCPLinkToleratesOneRetransmission(t *testing.T) {
 	rtt := 140 * time.Millisecond
 	start := time.Unix(1000, 0)
 	for _, transport := range []model.Transport{model.TCP, model.UDP} {
-		l := &Link{ctx: context.Background(), options: o, info: Info{Transport: transport}, control: make(chan []byte, 8), pending: map[uint64]time.Time{}, started: start, rtt: rtt}
+		l := &Link{ctx: context.Background(), options: o, info: Info{Transport: transport}, pathAcknowledged: true, control: make(chan []byte, 8), pending: map[uint64]time.Time{}, started: start, rtt: rtt}
 		l.receivePing(1, 1, start)
 		stalled := start.Add(2*rtt + tcpRTOMin + o.Heartbeat - time.Millisecond)
 		alive := l.heartbeat(stalled) && l.healthyLocked(stalled)

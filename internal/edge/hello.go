@@ -57,20 +57,6 @@ func noiseKEX(k model.KeyExchange) noise.KEX {
 	}
 }
 
-func (c linkCaps) bits() uint16 {
-	var bits uint16
-	for flag, on := range map[uint16]bool{wire.CapPathExchange: c.pathExchange, wire.CapStreams: c.streams, wire.CapQUICStreams: c.quicStreams, wire.CapLinkState: c.linkState, wire.CapSizeProbe: c.sizeProbe, wire.CapResume: c.resume, wire.CapWindows: c.windows} {
-		if on {
-			bits |= flag
-		}
-	}
-	return bits
-}
-
-func capsOf(bits uint16) linkCaps {
-	return linkCaps{pathExchange: bits&wire.CapPathExchange != 0, streams: bits&wire.CapStreams != 0, quicStreams: bits&wire.CapQUICStreams != 0, linkState: bits&wire.CapLinkState != 0, sizeProbe: bits&wire.CapSizeProbe != 0, resume: bits&wire.CapResume != 0, windows: bits&wire.CapWindows != 0}
-}
-
 // wireID is a 32-digit hexadecimal identity as 16 bytes.
 func wireID(id string) [16]byte {
 	var out [16]byte
@@ -79,13 +65,12 @@ func wireID(id string) [16]byte {
 }
 
 // hello is what the dialer states about candidate in its HELLO.
-func hello(cfg *policy, candidate link.Candidate, offered linkCaps, heartbeat time.Duration) []byte {
+func hello(cfg *policy, candidate link.Candidate, heartbeat time.Duration) []byte {
 	h := wire.Hello{
 		Network:     cfg.network.Wire(),
 		Edge:        cfg.peer.Edge.ID.Wire(),
 		Candidate:   wireID(candidate.ID),
 		Endpoint:    endpointFingerprint(candidate.Endpoint),
-		Caps:        offered.bits(),
 		HeartbeatMS: uint32(heartbeat.Milliseconds()),
 	}
 	if scope := link.ScopeIdentity(candidate.Scope); scope != "" {
@@ -97,11 +82,11 @@ func hello(cfg *policy, candidate link.Candidate, offered linkCaps, heartbeat ti
 	return wire.AppendHello(nil, h)
 }
 
-// exchangeHello sends HELLO and returns the capabilities HELLO_ACK
-// confirms. On UDP it sends HELLO again until HELLO_ACK arrives.
-func exchangeHello(ctx context.Context, channel *link.NoiseChannel, raw []byte, udp bool) (linkCaps, error) {
+// exchangeHello sends HELLO and waits for HELLO_ACK. On UDP it sends HELLO
+// again until HELLO_ACK arrives.
+func exchangeHello(ctx context.Context, channel *link.NoiseChannel, raw []byte, udp bool) error {
 	if err := channel.Send(ctx, raw); err != nil {
-		return linkCaps{}, err
+		return err
 	}
 	for {
 		readCtx, cancel := ctx, context.CancelFunc(func() {})
@@ -113,17 +98,13 @@ func exchangeHello(ctx context.Context, channel *link.NoiseChannel, raw []byte, 
 		if err != nil {
 			if udp && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 				if err := channel.Send(ctx, raw); err != nil {
-					return linkCaps{}, err
+					return err
 				}
 				continue
 			}
-			return linkCaps{}, err
+			return err
 		}
-		bits, err := wire.ParseHelloAck(reply)
-		if err != nil {
-			return linkCaps{}, err
-		}
-		return capsOf(bits), nil
+		return wire.ParseHelloAck(reply)
 	}
 }
 

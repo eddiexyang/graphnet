@@ -23,8 +23,7 @@ const (
 	// Retirement messages are [kind][Link ID 32].
 	MsgRetire  = 0x09
 	MsgRetired = 0x0A
-	// MsgHelloAck is the responder's first message:
-	// [kind][version][confirmed capabilities 2].
+	// MsgHelloAck is the responder's first message: [kind][version].
 	MsgHelloAck = 0x0B
 	// MsgStream is [kind][mux frame]; see mux.go.
 	MsgStream = 0x0C
@@ -53,7 +52,7 @@ const (
 	SelectionSize    = 25
 	RetireSize       = 33
 	HopDeliveredSize = 26
-	HelloAckSize     = 4
+	HelloAckSize     = 2
 	CreditSize       = 9
 	CloseSize        = 2
 	// MaxPathSize bounds a path message's observed address.
@@ -76,18 +75,7 @@ const (
 // exist only on a TCP connection that several Links share.
 const (
 	helloVersion = 0x03
-	helloFixed   = 89
-)
-
-// Capabilities a HELLO offers and a HELLO_ACK confirms.
-const (
-	CapPathExchange = 1 << iota
-	CapStreams
-	CapQUICStreams
-	CapLinkState
-	CapSizeProbe
-	CapResume
-	CapWindows
+	helloFixed   = 87
 )
 
 // Close reasons.
@@ -98,27 +86,25 @@ const (
 	CloseCredit   = 3
 )
 
-// Hello is the initiator's first Link message: what it dialed and offers.
+// Hello is the initiator's first Link message: what it dialed.
 type Hello struct {
 	Network, Edge, Candidate [16]byte
 	// Endpoint fingerprints the responder endpoint the initiator dialed;
 	// Scope, when non-zero, the initiator endpoint that scopes a link-local
 	// address.
 	Endpoint, Scope [16]byte
-	Caps            uint16
 	HeartbeatMS     uint32
 	// Target is the address dialed, 0, 4 or 16 bytes.
 	Target []byte
 }
 
 // AppendHello appends [0x00][ver][network][edge][candidate][endpoint][scope]
-// [caps 2][heartbeat 4][family][target].
+// [heartbeat 4][family][target].
 func AppendHello(dst []byte, h Hello) []byte {
 	dst = append(dst, MsgHello, helloVersion)
 	for _, id := range [][16]byte{h.Network, h.Edge, h.Candidate, h.Endpoint, h.Scope} {
 		dst = append(dst, id[:]...)
 	}
-	dst = binary.BigEndian.AppendUint16(dst, h.Caps)
 	dst = binary.BigEndian.AppendUint32(dst, h.HeartbeatMS)
 	switch len(h.Target) {
 	case 4:
@@ -140,10 +126,9 @@ func ParseHello(raw []byte) (Hello, error) {
 	for i, id := range ids {
 		*id = [16]byte(raw[2+16*i : 18+16*i])
 	}
-	h.Caps = binary.BigEndian.Uint16(raw[82:84])
-	h.HeartbeatMS = binary.BigEndian.Uint32(raw[84:88])
+	h.HeartbeatMS = binary.BigEndian.Uint32(raw[82:86])
 	want := map[byte]int{0: 0, 4: 4, 6: 16}
-	size, ok := want[raw[88]]
+	size, ok := want[raw[86]]
 	if !ok || len(raw) != helloFixed+size || h.Network == [16]byte{} || h.Edge == [16]byte{} || h.Candidate == [16]byte{} {
 		return Hello{}, errFrame
 	}
@@ -153,22 +138,34 @@ func ParseHello(raw []byte) (Hello, error) {
 	return h, nil
 }
 
-// AppendHelloAck appends [0x0B][ver][confirmed caps 2].
-func AppendHelloAck(dst []byte, caps uint16) []byte {
-	return binary.BigEndian.AppendUint16(append(dst, MsgHelloAck, helloVersion), caps)
+// AppendHelloAck appends [0x0B][ver].
+func AppendHelloAck(dst []byte) []byte {
+	return append(dst, MsgHelloAck, helloVersion)
 }
 
-func ParseHelloAck(raw []byte) (uint16, error) {
+func ParseHelloAck(raw []byte) error {
 	if len(raw) != HelloAckSize || raw[0] != MsgHelloAck || raw[1] != helloVersion {
-		return 0, errFrame
+		return errFrame
 	}
-	return binary.BigEndian.Uint16(raw[2:]), nil
+	return nil
 }
 
 // AppendCredit appends [0x1B][limit 8]: the peer may send body bytes on this
 // index up to limit.
 func AppendCredit(dst []byte, limit uint64) []byte {
 	return binary.BigEndian.AppendUint64(append(dst, MsgCredit), limit)
+}
+
+// AppendClose appends [0x1C][reason].
+func AppendClose(dst []byte, reason byte) []byte {
+	return append(dst, MsgClose, reason)
+}
+
+func ParseClose(raw []byte) (byte, error) {
+	if len(raw) != CloseSize || raw[0] != MsgClose {
+		return 0, errFrame
+	}
+	return raw[1], nil
 }
 
 func ParseCredit(raw []byte) (uint64, error) {

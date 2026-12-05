@@ -116,10 +116,9 @@ func (f *tcpFlows) has(source, destination netip.AddrPort) bool {
 }
 
 // captureTCP terminates a connection here when its network carries TCP as
-// streams; otherwise its packets are forwarded as they are. next is empty
-// when not yet routed.
-func (r *DataPlane) captureTCP(state *runtimeState, network model.ID, raw []byte, next model.ID) bool {
-	fromTUN := next == ""
+// streams; otherwise its packets are forwarded as they are. fromTUN is a
+// packet from the local TUN, not yet routed.
+func (r *DataPlane) captureTCP(state *runtimeState, network model.ID, raw []byte, fromTUN bool) bool {
 	tcp := state.tcp[network]
 	if tcp == nil || !state.tcpProxy[network] {
 		return false
@@ -134,12 +133,10 @@ func (r *DataPlane) captureTCP(state *runtimeState, network model.ID, raw []byte
 	if flags&(ippkt.TCPSyn|ippkt.TCPAck|ippkt.TCPRst) != ippkt.TCPSyn {
 		return false
 	}
-	if next == "" {
-		hop, local, err := state.router.TCPNextHop(network, source, destination)
-		if err != nil || local {
+	if fromTUN {
+		if _, local, err := state.router.TCPNextHop(network, source, destination); err != nil || local {
 			return false
 		}
-		next = hop
 	}
 	// A SYN from the local TUN is at its source, which spends no hop in the
 	// packet path; a transit SYN already spent this Node's. Either way the
@@ -154,9 +151,9 @@ func (r *DataPlane) captureTCP(state *runtimeState, network model.ID, raw []byte
 }
 
 // interceptTCP takes transit TCP that should enter a stream on its next Edge.
-func (r *DataPlane) interceptTCP(network model.ID, raw []byte, next model.ID) bool {
+func (r *DataPlane) interceptTCP(network model.ID, raw []byte) bool {
 	state := r.state.Load()
-	if state == nil || !r.captureTCP(state, network, raw, next) {
+	if state == nil || !r.captureTCP(state, network, raw, false) {
 		return false
 	}
 	state.tcp[network].engine.Inject(raw)
@@ -298,7 +295,7 @@ func (r *DataPlane) newTCP(network model.ID, fingerprint string, mtu int, offloa
 }
 
 func (r *DataPlane) accessPacket(state *runtimeState, ctx context.Context, network model.ID, raw []byte) error {
-	if ippkt.IsTCP(raw) && state.router.TCPIngress(network, raw) == nil && r.captureTCP(state, network, raw, "") {
+	if ippkt.IsTCP(raw) && state.router.TCPIngress(network, raw) == nil && r.captureTCP(state, network, raw, true) {
 		state.tcp[network].engine.Inject(raw)
 		return nil
 	}

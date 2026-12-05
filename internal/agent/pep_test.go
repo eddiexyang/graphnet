@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/testutil"
 )
@@ -34,7 +33,7 @@ func TestPacketsWithoutTCPProxy(t *testing.T) {
 			devices[2].setUDP(make(chan []byte, 16))
 			from, to := netip.AddrPortFrom(nodes[0].Address, 5000), netip.AddrPortFrom(nodes[2].Address, 5001)
 			message := bytes.Repeat([]byte("datagram "), 100)
-			got := sendUDP(t, devices[0], devices[2], ippkt.UDP(from, to, message))
+			got := sendUDP(t, devices[0], devices[2], testutil.UDPPacket(from, to, message))
 			if _, _, payload, ok := testutil.UDPDatagram(got); !ok || !bytes.Equal(payload, message) {
 				t.Fatal("the datagram changed")
 			}

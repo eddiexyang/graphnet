@@ -157,7 +157,6 @@ func TestHandshake(t *testing.T) {
 			s.add(name+"i2r", ir.Send[:])
 			s.add(name+"r2i", rr.Send[:])
 			s.add(name+"link_id", ir.LinkID[:])
-			s.add(name+"0rtt", ir.ZeroRTT[:])
 		}
 	}
 	// On QUIC the client's Initial CRYPTO data is its suite and message 1,
@@ -210,9 +209,9 @@ func TestFrames(t *testing.T) {
 // TestLinkMessages pins the bootstrap and connection-sharing messages.
 func TestLinkMessages(t *testing.T) {
 	var s samples
-	hello := wire.Hello{Network: networkID.Wire(), Edge: edgeID.Wire(), Candidate: initiatorID.Wire(), Endpoint: responderID.Wire(), Caps: wire.CapStreams | wire.CapResume, HeartbeatMS: 1000, Target: []byte{192, 0, 2, 1}}
+	hello := wire.Hello{Network: networkID.Wire(), Edge: edgeID.Wire(), Candidate: initiatorID.Wire(), Endpoint: responderID.Wire(), HeartbeatMS: 1000, Target: []byte{192, 0, 2, 1}}
 	s.add("hello", wire.AppendHello(nil, hello))
-	s.add("hello_ack", wire.AppendHelloAck(nil, wire.CapStreams))
+	s.add("hello_ack", wire.AppendHelloAck(nil))
 	s.add("credit", wire.AppendCredit(nil, 512<<10))
 	s.check(t, "link.txt")
 }

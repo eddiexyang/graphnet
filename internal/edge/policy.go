@@ -116,7 +116,7 @@ func (g *Edge) updatePolicy(cfg *policy) []*link.Link {
 		// A new failover time applies to the live Links in place: rebuilding
 		// them would cut every session they carry.
 		for id, l := range g.links {
-			l.SetTiming(linkTiming(cfg.failover, g.linkCaps[id]))
+			l.SetTiming(linkTiming(cfg.failover, g.linkSetups[id]))
 		}
 	}
 	g.selector.SetPreferred(cfg.peer.Edge.PreferredCandidate)
@@ -149,7 +149,7 @@ func (g *Edge) updatePolicy(cfg *policy) []*link.Link {
 		retired = append(retired, l)
 		delete(g.links, id)
 		delete(g.linkCandidates, id)
-		delete(g.linkCaps, id)
+		delete(g.linkSetups, id)
 		delete(g.draining, id)
 		g.selector.Remove(id)
 	}
@@ -206,7 +206,7 @@ func (g *Edge) drain() {
 		retired = append(retired, l)
 		delete(g.links, id)
 		delete(g.linkCandidates, id)
-		delete(g.linkCaps, id)
+		delete(g.linkSetups, id)
 		delete(g.draining, id)
 		g.selector.Remove(id)
 	}

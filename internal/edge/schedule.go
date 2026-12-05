@@ -56,7 +56,7 @@ func (g *Edge) schedule() {
 							retireFallback = append(retireFallback, l)
 							delete(g.links, id)
 							delete(g.linkCandidates, id)
-							delete(g.linkCaps, id)
+							delete(g.linkSetups, id)
 							delete(g.draining, id)
 							g.selector.Remove(id)
 						}
@@ -64,7 +64,7 @@ func (g *Edge) schedule() {
 				}
 				g.mu.Unlock()
 				for _, l := range retireFallback {
-					_ = l.Close()
+					_ = l.Retire()
 				}
 				if hasHealthyPref || prefPending {
 					candidates = prefCands
@@ -131,7 +131,8 @@ func (g *Edge) schedule() {
 					slots = g.manager.punchSlots
 				}
 				if candidate.Endpoint.Transport == model.TCP {
-					// Keep room for TLS + Noise handshakes after TCP SYN connect.
+					// A punched connection may connect late; keep room for
+					// the handshake after it.
 					timeout = 16 * time.Second
 				}
 			}
@@ -243,7 +244,7 @@ func (g *Edge) retireSessions() {
 	}
 	g.mu.Unlock()
 	for _, l := range retire {
-		l.Close()
+		l.Retire()
 	}
 }
 

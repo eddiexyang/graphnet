@@ -26,9 +26,9 @@ var (
 	ErrMTU         = errors.New("packet exceeds network MTU")
 )
 
-// TCPIntercept may take a transit TCP packet before it is sent to next. It must
+// TCPIntercept may take a transit TCP packet before it is forwarded. It must
 // copy raw if it keeps it, and return true only when it consumed the packet.
-type TCPIntercept func(network model.ID, raw []byte, next model.ID) bool
+type TCPIntercept func(network model.ID, raw []byte) bool
 
 type Send func(context.Context, model.ID, model.ID, []byte) error
 type Deliver func(context.Context, model.ID, []byte) error
@@ -477,7 +477,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 	if ippkt.IPHopLimit(raw) <= 1 {
 		return r.timeExceeded(ctx, n, raw)
 	}
-	if intercept := r.tcpIntercept.Load(); intercept != nil && ippkt.IsTCP(raw) && (*intercept)(n.id, raw, nextHop) {
+	if intercept := r.tcpIntercept.Load(); intercept != nil && ippkt.IsTCP(raw) && (*intercept)(n.id, raw) {
 		return nil
 	}
 	wire.DecrementOverlayHop(frame)

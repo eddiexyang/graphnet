@@ -119,7 +119,7 @@ func (r *DataPlane) rerouteSessions() {
 			continue
 		}
 		next, local, err := state.router.TCPRoute(tcpConn(s.request), "")
-		if err != nil || local || next != s.next || !state.edges.ResumeAvailable(s.request.Network, next) {
+		if err != nil || local || next != s.next || !state.edges.StreamsUp(s.request.Network, next) {
 			moved = append(moved, s)
 		}
 	}
@@ -134,7 +134,7 @@ func (r *DataPlane) rerouteSessions() {
 	var reset []*relayChain
 	for c := range r.sessions.relays {
 		next, local, err := state.router.TCPRoute(tcpConn(c.request), c.upstream)
-		if err != nil || local || next != c.next || !state.edges.ResumeAvailable(c.request.Network, next) {
+		if err != nil || local || next != c.next || !state.edges.StreamsUp(c.request.Network, next) {
 			reset = append(reset, c)
 			delete(r.sessions.relays, c)
 			r.sessions.resets++
@@ -164,13 +164,10 @@ func (r *DataPlane) startSession(ctx context.Context, request streamproxy.Reques
 		return nil, net.ErrClosed
 	}
 	next, local, err := state.router.TCPRoute(tcpConn(request), "")
-	if err != nil || local || !state.edges.ResumeAvailable(request.Network, next) {
+	if err != nil || local || !state.edges.StreamsUp(request.Network, next) {
 		return nil, nil
 	}
 	entry, key, end, err := r.startIngress(ctx, request)
-	if errors.Is(err, streamproxy.ErrLegacy) {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -218,9 +215,6 @@ func (r *DataPlane) startIngress(ctx context.Context, request streamproxy.Reques
 	return entry, key, end, err
 }
 
-// openChain opens the next hop of a chain along the current routes and waits
-// for the chain to reach the egress. Toward an Agent without sessions it
-// fails with ErrLegacy. An Edge without a Link yet is retried.
 // openChain opens the next hop of a chain and returns it with the offset from
 // which it carries the downstream bytes: the egress's answer to At, or Down.
 func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, upstream model.ID, upstreamHop hop.Hop) (hop.Hop, model.ID, uint64, error) {
@@ -237,9 +231,6 @@ func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, 
 	}
 	if err := state.edges.AwaitStreams(ctx, request.Network, next); err != nil {
 		return nil, "", 0, err
-	}
-	if !state.edges.ResumeAvailable(request.Network, next) {
-		return nil, "", 0, streamproxy.ErrLegacy
 	}
 	h, err := state.edges.OpenStream(ctx, request.Network, next)
 	if err != nil {
@@ -305,8 +296,6 @@ func chainStatus(err error) byte {
 	switch {
 	case noRoute(err):
 		return wire.ProxyNoRoute
-	case errors.Is(err, streamproxy.ErrLegacy):
-		return wire.ProxyLegacy
 	case errors.Is(err, streamproxy.ErrUnknownSession):
 		return wire.ProxyUnknown
 	case errors.Is(err, streamproxy.ErrSessionEnded):

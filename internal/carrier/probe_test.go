@@ -15,8 +15,8 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/wire"
 	quic "github.com/eddiexyang/graphnet/internal/quic"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // silent fails when anything arrives on conn within a short wait.

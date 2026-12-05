@@ -18,21 +18,6 @@ func (m *Manager) EnableStreams(handler StreamHandler) {
 	m.mu.Unlock()
 }
 
-// DisableResume offers and confirms no resume capability, so streams cross
-// this Manager's Links without TCP sessions. It is called before this
-// Manager is published to the dataplane.
-func (m *Manager) DisableResume() {
-	m.mu.Lock()
-	m.noResume = true
-	m.mu.Unlock()
-}
-
-func (m *Manager) resumeEnabled() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.streamHandler != nil && !m.noResume
-}
-
 func (m *Manager) streamsEnabled() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -73,19 +58,15 @@ func (g *Edge) hasLink() bool {
 	return len(g.links) > 0
 }
 
-// ResumeAvailable reports whether a stream to remote can carry a resumable TCP
-// session: both Agents support them.
-func (m *Manager) ResumeAvailable(network, remote model.ID) bool {
+// StreamsUp reports whether the Edge to remote has a Link carrying streams.
+func (m *Manager) StreamsUp(network, remote model.ID) bool {
 	m.mu.Lock()
 	g := m.edges[key{network, remote}]
 	m.mu.Unlock()
 	if g == nil {
 		return false
 	}
-	if l := g.quicStreamLink(); l != nil {
-		return l.Resume()
-	}
-	return g.mux.Resumable()
+	return g.quicStreamLink() != nil || g.mux.Available()
 }
 
 // OpenStream starts a stream on the Edge's current Link. It sends nothing until

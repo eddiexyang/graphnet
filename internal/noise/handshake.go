@@ -57,9 +57,6 @@ type Result struct {
 	// PeerIndex and PeerParameters are what the peer stated in its payload.
 	PeerIndex      uint32
 	PeerParameters []byte
-	// ZeroRTT keys data the initiator sends with message 1 on QUIC; it has
-	// no forward secrecy and exists only for x25519.
-	ZeroRTT [32]byte
 }
 
 // InitiatorConfig is what the dialing side knows before message 1.
@@ -79,14 +76,13 @@ type InitiatorConfig struct {
 
 // Initiator runs the initiator side: Message1, then ReadMessage2.
 type Initiator struct {
-	s       symmetricState
-	cfg     InitiatorConfig
-	local   *ecdh.PrivateKey
-	e       *ecdh.PrivateKey
-	decaps  func([]byte) ([]byte, error)
-	zeroRTT [32]byte
-	peerX   [32]byte
-	sent    bool
+	s      symmetricState
+	cfg    InitiatorConfig
+	local  *ecdh.PrivateKey
+	e      *ecdh.PrivateKey
+	decaps func([]byte) ([]byte, error)
+	peerX  [32]byte
+	sent   bool
 }
 
 func NewInitiator(cfg InitiatorConfig) (*Initiator, error) {
@@ -146,7 +142,6 @@ func (i *Initiator) Message1() ([]byte, error) {
 	if err := i.s.mixKey(ss); err != nil {
 		return nil, err
 	}
-	ckSS := i.s.ck
 	ek, decaps, err := i.cfg.KEX.generate()
 	if err != nil {
 		return nil, err
@@ -157,7 +152,6 @@ func (i *Initiator) Message1() ([]byte, error) {
 		ts = nextTimestamp()
 	}
 	msg = i.s.encryptAndHash(msg, appendP1(nil, i.cfg.KEX, i.cfg.Index, ts, i.cfg.Parameters, ek))
-	i.zeroRTT = zeroRTTSecret(ckSS, i.s.h)
 	return msg, nil
 }
 
@@ -208,12 +202,9 @@ func (i *Initiator) ReadMessage2(msg2 []byte) (Result, error) {
 		return Result{}, err
 	}
 	i.s = s
-	r.Peer, r.PeerIndex, r.PeerParameters, r.ZeroRTT = i.peerX, index, parameters, i.zeroRTT
+	r.Peer, r.PeerIndex, r.PeerParameters = i.peerX, index, parameters
 	return r, nil
 }
-
-// ZeroRTT is the 0-RTT secret, available once Message1 is written.
-func (i *Initiator) ZeroRTT() [32]byte { return i.zeroRTT }
 
 // Initiation is message 1 as the responder authorizes it.
 type Initiation struct {
@@ -276,7 +267,6 @@ func Respond(identity ed25519.PrivateKey, suite Suite, carrier Carrier, msg1 []b
 	if err := s.mixKey(ss); err != nil {
 		return nil, Result{}, err
 	}
-	ckSS := s.ck
 	payload, err := s.decryptAndHash(msg1[32+48:])
 	if err != nil {
 		return nil, Result{}, err
@@ -289,7 +279,6 @@ func Respond(identity ed25519.PrivateKey, suite Suite, carrier Carrier, msg1 []b
 	if in.Peer == pubX {
 		return nil, Result{}, errors.New("handshake with self")
 	}
-	zeroRTT := zeroRTTSecret(ckSS, s.h)
 	out, err := authorize(in)
 	if err != nil {
 		return nil, Result{}, err
@@ -331,7 +320,7 @@ func Respond(identity ed25519.PrivateKey, suite Suite, carrier Carrier, msg1 []b
 	if err != nil {
 		return nil, Result{}, err
 	}
-	r.Peer, r.PeerIndex, r.PeerParameters, r.ZeroRTT = in.Peer, in.Index, in.Parameters, zeroRTT
+	r.Peer, r.PeerIndex, r.PeerParameters = in.Peer, in.Index, in.Parameters
 	return msg2, r, nil
 }
 
@@ -366,12 +355,6 @@ func linkKey(kex KEX, split [32]byte, pq []byte, h [32]byte, direction string) (
 	}
 	raw, err := hkdf.Key(sha256.New, ikm, h[:], "GraphNet v3 "+kex.Name()+" "+direction, 32)
 	return [32]byte(raw), err
-}
-
-// zeroRTTSecret is HKDF(ck after ss, h5, "GraphNet v3 0rtt").
-func zeroRTTSecret(ckSS, h5 [32]byte) [32]byte {
-	raw, _ := hkdf.Key(sha256.New, ckSS[:], h5[:], "GraphNet v3 0rtt", 32)
-	return [32]byte(raw)
 }
 
 // P1: ver ‖ kex ‖ idx_i(4) ‖ ts(8) ‖ cp_len(2) ‖ cp ‖ [ek]

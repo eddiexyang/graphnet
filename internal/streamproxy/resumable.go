@@ -42,7 +42,6 @@ const (
 // An end without a working chain this long resets the connection.
 var orphanLifetime = 30 * time.Second
 
-var ErrLegacy = errors.New("a hop does not support resumable TCP")
 var ErrUnknownSession = errors.New("egress has no such TCP session")
 var ErrStaleGen = errors.New("TCP session generation superseded")
 var ErrSessionEnded = errors.New("egress ended the TCP session")
@@ -82,8 +81,6 @@ func ResponseError(status byte) error {
 	switch status {
 	case wire.ProxyOK, wire.ProxyOKAt:
 		return nil
-	case wire.ProxyLegacy:
-		return ErrLegacy
 	case wire.ProxyUnknown:
 		return ErrUnknownSession
 	case wire.ProxyNoRoute:
@@ -642,7 +639,7 @@ func (e *End) rebuild() {
 			return
 		}
 		e.debugLocked("TCP session chain rebuild failed", "err", err, "gen", e.gen, "rerouted", rerouted)
-		if errors.Is(err, ErrUnknownSession) || errors.Is(err, ErrLegacy) || errors.Is(err, errNoPath) || errors.Is(err, ErrSessionReset) {
+		if errors.Is(err, ErrUnknownSession) || errors.Is(err, errNoPath) || errors.Is(err, ErrSessionReset) {
 			e.finishLocked(err)
 			e.busy = false
 			e.mu.Unlock()

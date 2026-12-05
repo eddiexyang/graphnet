@@ -34,21 +34,21 @@ func (g *Edge) dial(ctx context.Context, candidate link.Candidate, handshaking *
 	return nil
 }
 
-func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshaking *atomic.Bool) (*link.NoiseChannel, linkCaps, error) {
+func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshaking *atomic.Bool) (*link.NoiseChannel, linkSetup, error) {
 	if err := candidate.Endpoint.Validate(); err != nil {
-		return nil, linkCaps{}, err
+		return nil, linkSetup{}, err
 	}
 	parsed, err := url.Parse(candidate.Endpoint.URL)
 	if err != nil {
-		return nil, linkCaps{}, err
+		return nil, linkSetup{}, err
 	}
 	target, err := candidate.DialTarget()
 	if err != nil {
-		return nil, linkCaps{}, err
+		return nil, linkSetup{}, err
 	}
 	address, err := carrier.DialAddress(parsed, candidate.Family, target)
 	if err != nil {
-		return nil, linkCaps{}, err
+		return nil, linkSetup{}, err
 	}
 	cfg := g.policy.Load()
 	local := g.manager.identity.Public().(ed25519.PublicKey)
@@ -56,24 +56,24 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshakin
 	if candidate.Endpoint.Transport == model.TCP && candidate.Method == link.Punch {
 		conn, err := g.manager.dialTCPPunch(ctx, candidate, cfg.peer.PublicKey)
 		if err != nil {
-			return nil, linkCaps{}, err
+			return nil, linkSetup{}, err
 		}
 		raw = conn
 	} else if candidate.Endpoint.Transport == model.TCP {
 		dialer := net.Dialer{}
 		conn, err := carrier.DialTCP(ctx, &dialer, "tcp"+strconv.Itoa(candidate.Family), address)
 		if err != nil {
-			return nil, linkCaps{}, err
+			return nil, linkSetup{}, err
 		}
 		raw, err = carrier.NewStream(conn, false).Open(link.StreamIndex(local, cfg.peer.PublicKey))
 		if err != nil {
 			conn.Close()
-			return nil, linkCaps{}, err
+			return nil, linkSetup{}, err
 		}
 	} else if candidate.Endpoint.Transport == model.WS || candidate.Endpoint.Transport == model.WSS {
 		conn, err := carrier.DialWebSocketAt(ctx, parsed, candidate.Family, target, link.StreamIndex(local, cfg.peer.PublicKey))
 		if err != nil {
-			return nil, linkCaps{}, err
+			return nil, linkSetup{}, err
 		}
 		raw = conn
 	} else if candidate.Endpoint.Transport == model.QUIC {
@@ -81,7 +81,7 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshakin
 		handshaking.Store(true)
 		conn, err := g.manager.quic.DialAt(ctx, parsed, candidate.Family, target, carrier.QUICDial{Peer: cfg.peer.PublicKey, Suite: noiseSuite(cfg.cipher), KEX: noiseKEX(cfg.keyExchange), MTU: cfg.mtu})
 		if err != nil {
-			return nil, linkCaps{}, err
+			return nil, linkSetup{}, err
 		}
 		raw = conn
 	} else {
@@ -89,18 +89,18 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshakin
 			target, err = netip.ParseAddr(parsed.Hostname())
 		}
 		if err != nil || !target.IsValid() {
-			return nil, linkCaps{}, errors.New("unresolved UDP candidate")
+			return nil, linkSetup{}, errors.New("unresolved UDP candidate")
 		}
 		port, err := strconv.ParseUint(parsed.Port(), 10, 16)
 		if err != nil {
-			return nil, linkCaps{}, err
+			return nil, linkSetup{}, err
 		}
 		if candidate.Port != 0 {
 			port = uint64(candidate.Port)
 		}
 		conn, err := g.manager.udp.Dial(netip.AddrPortFrom(target, uint16(port)))
 		if err != nil {
-			return nil, linkCaps{}, err
+			return nil, linkSetup{}, err
 		}
 		raw = conn
 	}
@@ -109,20 +109,12 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshakin
 	if q, ok := raw.(*carrier.QUIC); ok {
 		channel = link.QUICChannel(q)
 	} else if channel, err = link.DialChannel(ctx, raw, link.DialConfig{Identity: g.manager.identity, Peer: cfg.peer.PublicKey, Suite: noiseSuite(cfg.cipher), KEX: noiseKEX(cfg.keyExchange), Carrier: noiseCarrier(candidate.Endpoint.Transport)}); err != nil {
-		return nil, linkCaps{}, err
+		return nil, linkSetup{}, err
 	}
-	streams := g.manager.streamsEnabled() && streamTransport(candidate.Endpoint.Transport)
-	offered := linkCaps{pathExchange: true, streams: streams, quicStreams: streams && candidate.Endpoint.Transport == model.QUIC, resume: g.manager.resumeEnabled(), windows: streams && g.manager.resumeEnabled(), linkState: g.manager.linkStateEnabled(), sizeProbe: streamTransport(candidate.Endpoint.Transport)}
-	heartbeat, _ := linkTiming(cfg.failover, offered)
-	confirmed, err := exchangeHello(ctx, channel, hello(cfg, candidate, offered, heartbeat), candidate.Endpoint.Transport == model.UDP)
-	if err != nil {
+	heartbeat, _ := linkTiming(cfg.failover, linkSetup{})
+	if err := exchangeHello(ctx, channel, hello(cfg, candidate, heartbeat), candidate.Endpoint.Transport == model.UDP); err != nil {
 		channel.Close()
-		return nil, linkCaps{}, err
+		return nil, linkSetup{}, err
 	}
-	if confirmed.bits()&^offered.bits() != 0 {
-		channel.Close()
-		return nil, linkCaps{}, errors.New("peer confirmed a capability not offered")
-	}
-	confirmed.heartbeat = heartbeat
-	return channel, confirmed, nil
+	return channel, linkSetup{heartbeat: heartbeat}, nil
 }

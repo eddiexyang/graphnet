@@ -2,8 +2,6 @@
 package tunnel
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/netip"
@@ -32,14 +30,6 @@ func (c Config) Validate() error {
 		return errors.New("invalid TUN MTU")
 	}
 	return nil
-}
-func (c Config) withName() Config {
-	if c.Name == "" {
-		var raw [6]byte
-		rand.Read(raw[:])
-		c.Name = "gn" + hex.EncodeToString(raw[:])
-	}
-	return c
 }
 
 // ErrUnavailable marks a failed device rather than a single rejected packet.

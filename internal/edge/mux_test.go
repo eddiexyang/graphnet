@@ -92,7 +92,7 @@ func ownedBatch(raw []byte, err error) ([]*packetbuf.Buffer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []*packetbuf.Buffer{packetbuf.Wrap(raw)}, nil
+	return []*packetbuf.Buffer{&packetbuf.Buffer{Data: raw}}, nil
 }
 func (c *memChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer, error) {
 	return ownedBatch(c.Receive(ctx))
@@ -130,10 +130,39 @@ func newMuxPair(t testing.TB) *muxPair {
 	return p
 }
 
+// writeAsync writes payload to s while the caller reads the other end, as
+// a stream's two ends run.
+func writeAsync(s *muxStream, payload []byte) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Write(payload)
+		done <- err
+	}()
+	return done
+}
+
+// granted gives s the credit an acknowledgement from its peer would.
+func granted(s *muxStream, limit uint64) {
+	s.m.mu.Lock()
+	s.peerLimit = max(s.peerLimit, limit)
+	s.m.mu.Unlock()
+}
+
+// runSchedulers runs both Edges' maintenance as their schedulers would.
+func (p *muxPair) runSchedulers() {
+	go func() {
+		for p.ctx.Err() == nil {
+			p.a.maintain()
+			p.b.maintain()
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+}
+
 var linkOptions = link.Options{Heartbeat: 20 * time.Millisecond, Timeout: 400 * time.Millisecond}
 
-// connect creates one Link on each side, with streams when the acceptor (b)
-// confirmed them.
+// connect creates one Link on each side, carrying streams when
+// acceptorStreams.
 func (p *muxPair) connect(t testing.TB, acceptorStreams bool) (*link.Link, *link.Link, *memChannel) {
 	t.Helper()
 	ca, cb := memChannelPair()
@@ -182,6 +211,7 @@ func TestMuxStreamsShareOneLink(t *testing.T) {
 	p := newMuxPair(t)
 	p.connect(t, true)
 	waitFor(t, "streams", p.a.Available)
+	p.runSchedulers()
 	const count = 16
 	var wg sync.WaitGroup
 	errs := make(chan error, count)
@@ -292,26 +322,23 @@ func TestMuxStreamSurvivesLinkChange(t *testing.T) {
 // One stream whose reader stops must not hold up another on the same Link.
 func TestMuxFlowControlIsolatesStreams(t *testing.T) {
 	p := newMuxPair(t)
+	window := func() (int, bool) { return 1 << 20, true }
+	p.a.receiveWindow, p.b.receiveWindow = window, window
 	p.connect(t, true)
 	waitFor(t, "streams", p.a.Available)
+	p.runSchedulers()
 	stalled, err := p.a.Open(p.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	filled := make(chan error, 1)
-	go func() {
-		_, err := stalled.Write(make([]byte, muxWindow))
-		filled <- err
-	}()
-	idle := p.accept(t) // never read
-	if err := <-filled; err != nil {
-		t.Fatal(err)
-	}
-	blocked := make(chan struct{})
-	go func() {
-		stalled.Write([]byte{1})
-		close(blocked)
-	}()
+	const size = 8 << 20
+	blocked := writeAsync(stalled, make([]byte, size))
+	idle := p.accept(t) // not read yet
+	waitFor(t, "the stalled stream to spend its credit", func() bool {
+		p.a.mu.Lock()
+		defer p.a.mu.Unlock()
+		return stalled.sendNext > 0 && stalled.sendNext == stalled.peerLimit
+	})
 	select {
 	case <-blocked:
 		t.Fatal("write beyond the receive window did not wait")
@@ -332,11 +359,14 @@ func TestMuxFlowControlIsolatesStreams(t *testing.T) {
 		t.Fatal("second stream was held up", err)
 	}
 	// Reading the first stream reopens its window.
-	if _, err := io.ReadFull(idle, make([]byte, muxWindow)); err != nil {
+	if _, err := io.ReadFull(idle, make([]byte, size)); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-blocked:
+	case err := <-blocked:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("window did not reopen")
 	}
@@ -405,7 +435,7 @@ func (r *sparseMuxReader) ReadInto(w io.Writer) (int, error) {
 // window allowed.
 func TestMuxSparseBatchStorage(t *testing.T) {
 	p := newMuxPair(t)
-	s := p.a.newStreamLocked(2, false)
+	s := p.a.newStreamLocked(2)
 	for _, size := range []int{1, 31, wire.MuxMaxData - 1, wire.MuxMaxData, wire.MuxMaxData + 7, 64 << 10, muxBurst * wire.MuxMaxData} {
 		b := newFrameBuilder(s.id, s.sendNext, muxBurst*wire.MuxMaxData)
 		payload := bytes.Repeat([]byte("x"), size)
@@ -426,13 +456,13 @@ func TestMuxSparseBatchStorage(t *testing.T) {
 		if !bytes.Equal(got, payload) {
 			t.Fatal("payload changed")
 		}
-		p.a.receiveAck(s.id, s.sendNext, muxWindow, 0, false)
+		p.a.receiveAck(s.id, s.sendNext, muxWindow, 0, 0, false)
 	}
 }
 
 func TestMuxSparseACKAndCredit(t *testing.T) {
 	p := newMuxPair(t)
-	s := p.a.newStreamLocked(2, false)
+	s := p.a.newStreamLocked(2)
 	const reads = 72
 	payload := bytes.Repeat([]byte("x"), 31)
 	transfer := func(from, to *mux) int {
@@ -467,14 +497,14 @@ func TestMuxSparseACKAndCredit(t *testing.T) {
 		if r.recvBytes != reads*len(payload) || r.received != uint64((cycle+1)*reads*len(payload)) {
 			t.Fatal("Link change duplicated sparse messages")
 		}
-		before := s.peerLimit
 		p.b.maintain()
 		if transfer(p.b, p.a) != 1 || len(s.frames) != 0 {
 			t.Fatal("small unread messages were not acknowledged")
 		}
-		if s.peerLimit != before {
+		if s.peerLimit != r.consumed+r.window {
 			t.Fatal("unread bytes granted receive credit")
 		}
+		before := s.peerLimit
 		got := make([]byte, reads*len(payload))
 		if _, err := io.ReadFull(r, got); err != nil || !bytes.Equal(got, bytes.Repeat(payload, reads)) {
 			t.Fatal("payload changed", err)
@@ -496,7 +526,7 @@ func BenchmarkMuxBatchPublish(b *testing.B) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			m := newMux(&Edge{ctx: ctx}, true, nil)
-			s := m.newStreamLocked(2, false)
+			s := m.newStreamLocked(2)
 			payload := bytes.Repeat([]byte("x"), size)
 			b.ReportAllocs()
 			b.SetBytes(int64(size))
@@ -506,7 +536,7 @@ func BenchmarkMuxBatchPublish(b *testing.B) {
 				if err := s.publish(batch); err != nil {
 					b.Fatal(err)
 				}
-				m.receiveAck(s.id, s.sendNext, s.sendNext+muxWindow, 0, false)
+				m.receiveAck(s.id, s.sendNext, s.sendNext+muxWindow, s.sendNext, 0, false)
 			}
 		})
 	}
@@ -525,6 +555,7 @@ func TestMuxRestartKeepsNewStreamsDistinct(t *testing.T) {
 				// Open only needs a selected Link. Frames are delivered below
 				// synchronously so old receive state survives deterministically.
 				fresh.current = &link.Link{}
+				fresh.receiveWindow = func() (int, bool) { return 0, false }
 				s, err := fresh.Open(p.ctx)
 				if err != nil {
 					t.Fatal(err)
@@ -557,6 +588,7 @@ func TestMuxRestartKeepsNewStreamsDistinct(t *testing.T) {
 func TestMuxStreamIDExhaustion(t *testing.T) {
 	p := newMuxPair(t)
 	p.a.current = &link.Link{}
+	p.a.receiveWindow = func() (int, bool) { return 0, false }
 	p.a.next = ^uint64(0) - 1
 	s, err := p.a.Open(p.ctx)
 	if err != nil || s.id != ^uint64(0)-1 {
@@ -571,7 +603,8 @@ func TestMuxStreamIDExhaustion(t *testing.T) {
 // keep and the sending Link have all let it go, in any order.
 func TestMuxFrameBufferOwners(t *testing.T) {
 	p := newMuxPair(t)
-	s := p.a.newStreamLocked(2, false)
+	s := p.a.newStreamLocked(2)
+	granted(s, muxWindow)
 	s.Begin(0)
 	keep := hop.NewKeep(nil)
 	s.SetRetention(keep)
@@ -591,8 +624,8 @@ func TestMuxFrameBufferOwners(t *testing.T) {
 		}
 		return count
 	}
-	p.a.receiveAck(s.id, s.sendNext, muxWindow, 0, false) // the stream lets go
-	keep.Release(uint64(3 * wire.MuxMaxData))             // delivered
+	p.a.receiveAck(s.id, s.sendNext, muxWindow, 0, 0, false) // the stream lets go
+	keep.Release(uint64(3 * wire.MuxMaxData))                // delivered
 	if freed() != 0 {
 		t.Fatal("a buffer returned while the Link still sent it")
 	}
@@ -626,7 +659,7 @@ func TestMuxFrameHeaderInReusedStorage(t *testing.T) {
 // Received bytes stay in the Link's buffer, which returns once they are read.
 func TestMuxReceiveKeepsLinkBuffer(t *testing.T) {
 	p := newMuxPair(t)
-	s := p.a.newStreamLocked(2, false)
+	s := p.a.newStreamLocked(2)
 	if _, err := s.Write([]byte("hello")); err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +690,7 @@ func TestMuxReceiveKeepsLinkBuffer(t *testing.T) {
 // once no Link still sends their earlier frame, and arrive unchanged.
 func TestMuxResendsKeptBuffers(t *testing.T) {
 	p := newMuxPair(t)
-	old := p.a.newStreamLocked(2, false)
+	old := p.a.newStreamLocked(2)
 	old.Begin(0)
 	keep := hop.NewKeep(nil)
 	old.SetRetention(keep)
@@ -674,7 +707,7 @@ func TestMuxResendsKeptBuffers(t *testing.T) {
 	old.failLocked(errStreamReset)
 	p.a.mu.Unlock()
 
-	next := p.a.newStreamLocked(4, false)
+	next := p.a.newStreamLocked(4)
 	next.Begin(0)
 	chunks, ok := keep.From(0)
 	if !ok || len(chunks) != 1 {
@@ -723,7 +756,8 @@ func TestMuxResendsKeptBuffers(t *testing.T) {
 // while the Link writer has that much waiting, and continues once it pulls.
 func TestMuxWritersWaitForTheLink(t *testing.T) {
 	p := newMuxPair(t)
-	s := p.a.newStreamLocked(2, false)
+	s := p.a.newStreamLocked(2)
+	granted(s, muxWindow)
 	wrote := make(chan int, 1)
 	go func() {
 		n, _ := s.Write(make([]byte, 3*muxQueue))
@@ -768,7 +802,7 @@ func TestMuxWritersWaitForTheLink(t *testing.T) {
 		p.a.mu.Lock()
 		sent := s.sendNext
 		p.a.mu.Unlock()
-		p.a.receiveAck(s.id, sent, sent+muxWindow, 0, false)
+		p.a.receiveAck(s.id, sent, sent+muxWindow, sent, 0, false)
 		time.Sleep(time.Millisecond)
 	}
 }
@@ -777,14 +811,16 @@ func TestMuxWritersWaitForTheLink(t *testing.T) {
 // sending again on a new chain does, is queued at once with its share.
 func TestMuxLaterStreamIsNotQueuedBehindABacklog(t *testing.T) {
 	p := newMuxPair(t)
-	first := p.a.newStreamLocked(2, false)
+	first := p.a.newStreamLocked(2)
+	granted(first, muxWindow)
 	go first.Write(make([]byte, 3*muxQueue))
 	waitFor(t, "the queue to fill", func() bool {
 		p.a.mu.Lock()
 		defer p.a.mu.Unlock()
 		return p.a.queued >= muxQueue
 	})
-	later := p.a.newStreamLocked(4, false)
+	later := p.a.newStreamLocked(4)
+	granted(later, muxWindow)
 	wrote := make(chan error, 1)
 	go func() {
 		_, err := later.Write(make([]byte, muxQueue/4))
@@ -875,7 +911,7 @@ func TestMuxCarriesManyStreams(t *testing.T) {
 // allocates nothing.
 func TestMuxRelayForwardsReceivedBuffers(t *testing.T) {
 	p, q := newMuxPair(t), newMuxPair(t)
-	s := p.a.newStreamLocked(2, false)
+	s := p.a.newStreamLocked(2)
 	payload := bytes.Repeat([]byte("relay"), 1000)
 	if _, err := s.Write(payload); err != nil {
 		t.Fatal(err)
@@ -892,7 +928,7 @@ func TestMuxRelayForwardsReceivedBuffers(t *testing.T) {
 	}
 	received.Release() // the Link is done with it
 	up := <-p.accepted
-	down := q.a.newStreamLocked(2, false)
+	down := q.a.newStreamLocked(2)
 	go up.RelayTo(down)
 	t.Cleanup(up.Abort)
 	waitFor(t, "the relay to queue the frame", func() bool {
@@ -928,7 +964,7 @@ func TestMuxRelayForwardsReceivedBuffers(t *testing.T) {
 		t.Fatal("forwarded bytes changed", err)
 	}
 
-	next := q.a.newStreamLocked(4, false)
+	next := q.a.newStreamLocked(4)
 	next.writeMu.Lock()
 	defer next.writeMu.Unlock()
 	allocs := testing.AllocsPerRun(100, func() {
@@ -940,7 +976,7 @@ func TestMuxRelayForwardsReceivedBuffers(t *testing.T) {
 		q.a.mu.Lock()
 		sent := next.sendNext
 		q.a.mu.Unlock()
-		q.a.receiveAck(next.id, sent, sent+muxWindow, 0, false)
+		q.a.receiveAck(next.id, sent, sent+muxWindow, sent, 0, false)
 	})
 	if allocs != 0 {
 		t.Fatalf("forwarding allocates %v times per frame", allocs)
@@ -966,8 +1002,8 @@ func TestMuxRejectsLinkWithFailingSizeProbe(t *testing.T) {
 		return link.Info{NetworkID: testutil.ID(1), EdgeID: testutil.ID(2), PeerID: testutil.ID(peer), CandidateID: ca.id, Transport: model.TCP}
 	}
 	oa, ob := linkOptions, linkOptions
-	oa.Streams, oa.SizeProbe, oa.Resume = p.a, true, true
-	ob.Accepted, ob.Streams, ob.SizeProbe, ob.Resume = true, p.b, true, true
+	oa.Streams, oa.SizeProbe = p.a, true
+	ob.Accepted, ob.Streams, ob.SizeProbe = true, p.b, true
 
 	la, err := link.New(p.ctx, &mtuDropChannel{memChannel: ca, maxSize: 1500}, info(3), testHeaders{}, oa)
 	if err != nil {
@@ -979,16 +1015,13 @@ func TestMuxRejectsLinkWithFailingSizeProbe(t *testing.T) {
 	}
 	t.Cleanup(func() { la.Close(); lb.Close() })
 
-	// streamHello and resumeHello arrive (both < 1500B), so la enters ready,
-	// yet 2048B sizeProbe never completes so la must NEVER become mux.current.
-	waitFor(t, "streamHello", func() bool {
+	// The Link carries streams, yet its 2048-byte size probe never
+	// completes, so it must never become mux.current.
+	waitFor(t, "streams ready", func() bool {
 		p.a.mu.Lock()
 		defer p.a.mu.Unlock()
 		return p.a.ready[la]
 	})
-	if !la.Resume() {
-		t.Fatal("resumeHello did not precede streamHello")
-	}
 	for range 10 {
 		p.a.maintain()
 		p.b.maintain()
@@ -996,34 +1029,6 @@ func TestMuxRejectsLinkWithFailingSizeProbe(t *testing.T) {
 			t.Fatal("link with failing 2048B size probe became mux.current")
 		}
 		time.Sleep(15 * time.Millisecond)
-	}
-}
-
-func TestMuxResumableImmediatelyOnStreamsAvailable(t *testing.T) {
-	p := newMuxPair(t)
-	ca, cb := memChannelPair()
-	info := func(peer int) link.Info {
-		return link.Info{NetworkID: testutil.ID(1), EdgeID: testutil.ID(2), PeerID: testutil.ID(peer), CandidateID: ca.id, Transport: model.TCP}
-	}
-	oa, ob := linkOptions, linkOptions
-	oa.Streams, oa.SizeProbe, oa.Resume = p.a, true, true
-	ob.Accepted, ob.Streams, ob.SizeProbe, ob.Resume = true, p.b, true, true
-
-	la, err := link.New(p.ctx, ca, info(3), testHeaders{}, oa)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lb, err := link.New(p.ctx, cb, info(4), testHeaders{}, ob)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { la.Close(); lb.Close() })
-
-	for !p.a.Available() {
-		time.Sleep(time.Millisecond)
-	}
-	if !p.a.Resumable() {
-		t.Fatal("Available() became true before Resumable()")
 	}
 }
 
@@ -1150,8 +1155,8 @@ func (h *coordinatedMuxHarness) addStreamLink(t *testing.T, candidate string, tr
 	ca := &controllableChannel{memChannel: caRaw, dropped: dropped, renewDue: renewDue}
 	cb := &controllableChannel{memChannel: cbRaw, dropped: dropped, renewDue: renewDue}
 	oa, ob := linkOptions, linkOptions
-	oa.Streams, oa.SizeProbe, oa.Resume = h.muxA, true, true
-	ob.Accepted, ob.Streams, ob.SizeProbe, ob.Resume = true, h.muxB, true, true
+	oa.Streams, oa.SizeProbe = h.muxA, true
+	ob.Accepted, ob.Streams, ob.SizeProbe = true, h.muxB, true
 	la, err := link.New(h.ctx, ca, link.Info{NetworkID: testutil.ID(1), EdgeID: testutil.ID(2), PeerID: testutil.ID(4), CandidateID: candidate, Transport: transport}, testHeaders{}, oa)
 	if err != nil {
 		t.Fatal(err)
@@ -1213,9 +1218,7 @@ func TestMuxFollowsEdgeActiveFailoverAndPreferredSwitch(t *testing.T) {
 	}
 	part1 := bytes.Repeat([]byte("A"), 64<<10)
 	part2 := bytes.Repeat([]byte("B"), 128<<10)
-	if _, err := sA.Write(part1); err != nil {
-		t.Fatal(err)
-	}
+	wrote1 := writeAsync(sA, part1)
 	var sB *muxStream
 	select {
 	case sB = <-h.acceptedB:
@@ -1225,6 +1228,9 @@ func TestMuxFollowsEdgeActiveFailoverAndPreferredSwitch(t *testing.T) {
 	got1 := make([]byte, len(part1))
 	if _, err := io.ReadFull(sB, got1); err != nil || !bytes.Equal(got1, part1) {
 		t.Fatalf("part1 mismatch: err=%v", err)
+	}
+	if err := <-wrote1; err != nil {
+		t.Fatal(err)
 	}
 
 	// Blackhole A while sending part2: mux must fail over losslessly to B and
@@ -1276,12 +1282,13 @@ func TestMuxFollowsEdgeActiveFailoverAndPreferredSwitch(t *testing.T) {
 	bBefore := ca2.streamKinds.Load()
 	cBefore := ca3.streamKinds.Load()
 	part3 := bytes.Repeat([]byte("C"), 64<<10)
-	if _, err := sA.Write(part3); err != nil {
-		t.Fatal(err)
-	}
+	wrote3 := writeAsync(sA, part3)
 	got3 := make([]byte, len(part3))
 	if _, err := io.ReadFull(sB, got3); err != nil || !bytes.Equal(got3, part3) {
 		t.Fatalf("part3 failed after preferred switch: err=%v", err)
+	}
+	if err := <-wrote3; err != nil {
+		t.Fatal(err)
 	}
 	if ca3.streamKinds.Load() <= cBefore {
 		t.Fatal("traffic did not flow on newly active preferred link C")
@@ -1328,9 +1335,7 @@ func TestMuxRealignsAfterActiveTransientBlip(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := bytes.Repeat([]byte("R"), 32<<10)
-	if _, err := sA.Write(payload); err != nil {
-		t.Fatal(err)
-	}
+	wrote := writeAsync(sA, payload)
 	var sB *muxStream
 	select {
 	case sB = <-h.acceptedB:
@@ -1340,6 +1345,9 @@ func TestMuxRealignsAfterActiveTransientBlip(t *testing.T) {
 	got := make([]byte, len(payload))
 	if _, err := io.ReadFull(sB, got); err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("payload mismatch: err=%v", err)
+	}
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
 	}
 	if ca1.streamKinds.Load() <= aBefore {
 		t.Fatal("realigned active link A carried no stream frames")

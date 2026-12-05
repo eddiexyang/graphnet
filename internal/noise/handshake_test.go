@@ -69,9 +69,6 @@ func TestHandshakeAllSuitesAndKEX(t *testing.T) {
 			if ir.PeerIndex != 9 || rr.PeerIndex != 7 || string(ir.PeerParameters) != "cp-r" || string(rr.PeerParameters) != "cp-i" {
 				t.Fatalf("payloads %+v %+v", ir, rr)
 			}
-			if ir.ZeroRTT != rr.ZeroRTT {
-				t.Fatal("0-RTT secrets disagree")
-			}
 			_, ipub, _ := Ed25519PrivateToX25519(initiatorKey)
 			if rr.Peer != [32]byte(ipub) {
 				t.Fatal("responder did not learn the initiator")

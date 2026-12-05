@@ -91,10 +91,6 @@ func (b *Buffer) Advance(n int) {
 	}
 }
 
-// Wrap transfers ownership of an existing allocation, without copying it. Such
-// allocations are garbage collected rather than inserted into a size-class pool.
-func Wrap(data []byte) *Buffer { return &Buffer{Data: data} }
-
 // Retain adds an owner, which calls Release once it is done.
 func (b *Buffer) Retain() {
 	if b != nil {

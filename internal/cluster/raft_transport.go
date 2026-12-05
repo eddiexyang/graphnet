@@ -90,7 +90,7 @@ func (r *Runtime) Register(mux *http.ServeMux) {
 	r.registerStatus(mux)
 	mux.HandleFunc("GET /api/v1/cluster/raft", func(w http.ResponseWriter, req *http.Request) {
 		if !r.Authenticate(req) {
-			http.Error(w, "server identity required", 403)
+			http.Error(w, "server identity required", http.StatusForbidden)
 			return
 		}
 		rc := http.NewResponseController(w)
@@ -133,7 +133,7 @@ func (r *Runtime) Register(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST /api/v1/cluster/commit", func(w http.ResponseWriter, req *http.Request) {
 		if !r.Authenticate(req) {
-			http.Error(w, "server identity required", 403)
+			http.Error(w, "server identity required", http.StatusForbidden)
 			return
 		}
 		var command store.Command

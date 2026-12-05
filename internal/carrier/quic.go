@@ -19,12 +19,12 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/sockets"
-	"github.com/eddiexyang/graphnet/internal/wire"
 	quic "github.com/eddiexyang/graphnet/internal/quic"
 	"github.com/eddiexyang/graphnet/internal/quic/bbr"
 	"github.com/eddiexyang/graphnet/internal/quic/congestion"
 	"github.com/eddiexyang/graphnet/internal/quic/monotime"
+	"github.com/eddiexyang/graphnet/internal/sockets"
+	"github.com/eddiexyang/graphnet/internal/wire"
 	"golang.org/x/net/ipv4"
 )
 

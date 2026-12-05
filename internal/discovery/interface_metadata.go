@@ -1,3 +1,5 @@
+//go:build windows
+
 package discovery
 
 // Windows reports these properties independently of an adapter's display name.

@@ -1,28 +1,12 @@
+//go:build darwin || windows
+
 package tunnel
 
 import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"strconv"
-	"strings"
 )
-
-// Unit zero asks the kernel to allocate an unused utun; explicit names use n+1.
-func utunUnit(name string) (uint32, error) {
-	if name == "" {
-		return 0, nil
-	}
-	if !strings.HasPrefix(name, "utun") {
-		return 0, errors.New("macOS TUN name must be utun followed by a decimal index")
-	}
-	suffix := strings.TrimPrefix(name, "utun")
-	n, err := strconv.ParseUint(suffix, 10, 32)
-	if err != nil || n >= 1<<32-1 || strconv.FormatUint(n, 10) != suffix {
-		return 0, errors.New("invalid utun interface index")
-	}
-	return uint32(n) + 1, nil
-}
 
 type routeEntry struct {
 	prefix         netip.Prefix

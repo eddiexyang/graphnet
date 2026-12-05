@@ -250,13 +250,12 @@ func TestRepeatedInitGetsResp(t *testing.T) {
 
 // Two Links share a hole-punched connection: one whose reader stalls keeps
 // at most its credit in flight, and the other carries on.
-func TestSharedConnectionCredit(t *testing.T) {
+// sharedLinks opens count Links on one hole-punched connection.
+func sharedLinks(t *testing.T, ctx context.Context, count int) (dialers, acceptors []*NoiseChannel, raw []*carrier.StreamLink) {
+	t.Helper()
 	x, y := tcpConns(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
 	dialSide, acceptSide := carrier.NewStream(x, true), carrier.NewStream(y, true)
-	var dialers, acceptors []*NoiseChannel
-	for range 2 {
+	for range count {
 		l, err := dialSide.Open(StreamIndex(dialerPub, acceptorPub))
 		if err != nil {
 			t.Fatal(err)
@@ -278,8 +277,15 @@ func TestSharedConnectionCredit(t *testing.T) {
 		if a == nil || d.credit == nil || a.credit == nil {
 			t.Fatal("no credit on a shared connection")
 		}
-		dialers, acceptors = append(dialers, d), append(acceptors, a)
+		dialers, acceptors, raw = append(dialers, d), append(acceptors, a), append(raw, l)
 	}
+	return dialers, acceptors, raw
+}
+
+func TestSharedConnectionCredit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	dialers, acceptors, _ := sharedLinks(t, ctx, 2)
 	// The dialers read, as a Link always does, and so take in CREDIT.
 	for _, d := range dialers {
 		go func() {
@@ -325,5 +331,76 @@ func TestSharedConnectionCredit(t *testing.T) {
 	}()
 	if err := <-stalled; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// streamFrame is body framed for index, unsealed.
+func streamFrame(index uint32, body []byte) []byte {
+	frame := make([]byte, wire.StreamHeaderSize+len(body))
+	wire.PutStreamHeader(frame, index, len(body))
+	copy(frame[wire.StreamHeaderSize:], body)
+	return frame
+}
+
+// receiveClose reads c until the peer's CLOSE and returns its reason.
+func receiveClose(t *testing.T, ctx context.Context, c *NoiseChannel) byte {
+	t.Helper()
+	for {
+		buffers, err := c.ReceiveOwnedBatch(ctx)
+		packetbuf.ReleaseAll(buffers)
+		var closed PeerClosedError
+		if errors.As(err, &closed) {
+			return closed.Reason
+		}
+		if err != nil {
+			t.Fatal("no CLOSE:", err)
+		}
+	}
+}
+
+// CLOSE states why a Link on a shared connection ended, and the other Link
+// carries on.
+func TestSharedConnectionCloseReasons(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	dialers, acceptors, raw := sharedLinks(t, ctx, 4)
+
+	dialers[0].Close()
+	if r := receiveClose(t, ctx, acceptors[0]); r != wire.CloseNormal {
+		t.Errorf("close: reason %d", r)
+	}
+
+	dialers[1].closeFor(wire.CloseRetired)
+	dialers[1].Close()
+	if r := receiveClose(t, ctx, acceptors[1]); r != wire.CloseRetired {
+		t.Errorf("retirement: reason %d", r)
+	}
+
+	// A frame that does not open is a protocol error for its Link alone.
+	if err := raw[2].Send(ctx, streamFrame(raw[2].Index(), make([]byte, 40))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acceptors[2].ReceiveOwnedBatch(ctx); err == nil {
+		t.Fatal("a forged frame opened")
+	}
+	acceptors[2].Close()
+	if r := receiveClose(t, ctx, dialers[2]); r != wire.CloseProtocol {
+		t.Errorf("protocol error: reason %d", r)
+	}
+
+	// Frames past the credit end their Link; its acceptor reads nothing
+	// until then.
+	body := make([]byte, 8<<10)
+	for range (256<<10)/len(body) + 4 {
+		if err := raw[3].Send(ctx, streamFrame(raw[3].Index(), body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := acceptors[3].ReceiveOwnedBatch(ctx); !errors.Is(err, carrier.ErrCreditOverrun) {
+		t.Fatal("overrun:", err)
+	}
+	acceptors[3].Close()
+	if r := receiveClose(t, ctx, dialers[3]); r != wire.CloseCredit {
+		t.Errorf("overrun: reason %d", r)
 	}
 }

@@ -49,10 +49,6 @@ type DataPlaneOptions struct {
 	// QUICResetKey keys QUIC stateless resets; LoadQUICResetKey keeps one
 	// across restarts. A zero key is replaced by a random one.
 	QUICResetKey [32]byte
-	// noResume makes this Agent offer no resume capability, so it carries
-	// streams without TCP sessions. Tests use it for Edges whose ends
-	// differ.
-	noResume bool
 	// snatDial overrides the host TCP dialer for SNAT gateway egress in tests.
 	snatDial func(ctx context.Context, network, address string) (net.Conn, error)
 }
@@ -232,9 +228,6 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 			return fmt.Errorf("listen for peers: %w", err)
 		}
 		next.edges.EnableStreams(r.acceptTCP)
-		if r.options.noResume {
-			next.edges.DisableResume()
-		}
 		next.edges.EnableLinkState(r.linkStateHandler())
 		newManager = true
 	}
@@ -585,7 +578,7 @@ func (r *DataPlane) readTunnelPackets(network model.ID, device *runtimeTunnel, b
 			if !admitted {
 				continue
 			}
-			if r.captureTCP(state, network, raw, "") {
+			if r.captureTCP(state, network, raw, true) {
 				if owners[i] != nil {
 					state.tcp[network].engine.InjectOwned(owners[i])
 					owners[i] = nil

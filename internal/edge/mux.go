@@ -20,13 +20,12 @@ import (
 // acknowledges contiguous bytes, and unacknowledged frames are sent again when
 // the Edge moves streams to another Link (failure, renewal or rekey).
 const (
-	// The receive window of a stream without windowed acknowledgements, or on
-	// a Link whose kernel receive buffer is unknown: one stream at 3 Gbit/s
-	// over 80 ms.
+	// The receive buffer streams share on a Link whose kernel receive buffer
+	// is unknown: one stream at 3 Gbit/s over 80 ms.
 	muxWindow = 32 << 20
-	// A windowed stream's credit before its first acknowledgement.
+	// A stream's credit before its first acknowledgement.
 	muxInitialWindow = 16 << 10
-	// A windowed stream that consumed nothing this long stopped: it keeps its
+	// A stream that consumed nothing this long stopped: it keeps its
 	// credit but no longer shares the Link's buffer.
 	muxIdle         = time.Second
 	muxAckThreshold = 256 << 10
@@ -90,7 +89,7 @@ type mux struct {
 	queued  int
 	waiting int
 	drained chan struct{}
-	// share is each windowed stream's part of the current Link's kernel
+	// share is each stream's part of the current Link's kernel
 	// receive buffer, split between the streams consuming; maintain sets it.
 	// receiveWindow replaces the Link's buffer in tests.
 	defaultWindow uint64
@@ -150,13 +149,6 @@ func (m *mux) Available() bool {
 	return !m.closed && m.current != nil
 }
 
-// Resumable reports whether new streams can carry resumable TCP sessions.
-func (m *mux) Resumable() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return !m.closed && m.current != nil && m.current.Resume()
-}
-
 func (m *mux) Open(ctx context.Context) (*muxStream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -169,12 +161,10 @@ func (m *mux) Open(ctx context.Context) (*muxStream, error) {
 	if m.next == 0 {
 		return nil, errors.New("edge stream IDs exhausted")
 	}
-	s := m.newStreamLocked(m.next, m.current.Windows())
-	if s.windowed {
-		s.ackDue = true
-		m.enqueueLocked(s)
-		m.current.WakeStreams()
-	}
+	s := m.newStreamLocked(m.next)
+	s.ackDue = true
+	m.enqueueLocked(s)
+	m.current.WakeStreams()
 	if m.next > ^uint64(0)-2 {
 		m.next = 0
 	} else {
@@ -183,18 +173,13 @@ func (m *mux) Open(ctx context.Context) (*muxStream, error) {
 	return s, nil
 }
 
-func (m *mux) newStreamLocked(id uint64, windowed bool) *muxStream {
+func (m *mux) newStreamLocked(id uint64) *muxStream {
 	ctx, cancel := context.WithCancel(m.g.ctx)
-	initial := uint64(muxWindow)
-	if windowed {
-		initial = muxInitialWindow
-	}
-	s := &muxStream{m: m, id: id, ctx: ctx, cancel: cancel, peerLimit: initial, advertised: initial, windowed: windowed, window: initial, fresh: true, sendWake: make(chan struct{}, 1), readWake: make(chan struct{}, 1)}
+	initial := uint64(muxInitialWindow)
+	s := &muxStream{m: m, id: id, ctx: ctx, cancel: cancel, peerLimit: initial, advertised: initial, window: initial, fresh: true, sendWake: make(chan struct{}, 1), readWake: make(chan struct{}, 1)}
 	m.streams[id] = s
-	if windowed {
-		// It shares the Link's buffer from its first acknowledgement.
-		m.shareLocked()
-	}
+	// It shares the Link's buffer from its first acknowledgement.
+	m.shareLocked()
 	return s
 }
 
@@ -412,7 +397,7 @@ func (m *mux) maintain() {
 }
 
 // shareLocked splits the current Link's kernel receive buffer, which bounds
-// what is in flight on the Link, between the windowed streams consuming. A
+// what is in flight on the Link, between the streams consuming. A
 // stream that stopped consuming keeps the credit it was given, as a connection
 // whose reader stopped keeps its own buffer, and gets no more; it holds none
 // of the Link's buffer, whose bytes it already took. On a Link whose buffer is
@@ -428,7 +413,7 @@ func (m *mux) shareLocked() {
 	var localStalled uint64
 	now := time.Now()
 	for _, s := range m.streams {
-		if !s.windowed || s.err != nil {
+		if s.err != nil {
 			continue
 		}
 		if s.fresh || s.consumed != s.lastConsumed {
@@ -495,9 +480,7 @@ func (m *mux) shareLocked() {
 	}
 	m.share = share
 	for _, s := range m.streams {
-		if s.windowed {
-			s.window = min(s.window, share)
-		}
+		s.window = min(s.window, share)
 	}
 	for _, s := range consuming {
 		if defWin < uint64(muxWindow) {
@@ -657,19 +640,9 @@ func (m *mux) ReceiveStream(l *link.Link, raw []byte, owner *packetbuf.Buffer) b
 	case wire.MuxAck:
 		switch len(raw) {
 		case wire.MuxAckSize - 1:
-			m.receiveAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), 0, false)
+			m.receiveAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), binary.BigEndian.Uint64(raw[25:33]), 0, false)
 		case wire.MuxSessionAckSize - 1:
-			m.receiveAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), binary.BigEndian.Uint64(raw[25:33]), true)
-		default:
-			return false
-		}
-		return true
-	case wire.MuxWindowAck:
-		switch len(raw) {
-		case wire.MuxWindowAckSize - 1:
-			m.receiveWindowAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), binary.BigEndian.Uint64(raw[25:33]), 0, false)
-		case wire.MuxWindowSessionAckSize - 1:
-			m.receiveWindowAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), binary.BigEndian.Uint64(raw[25:33]), binary.BigEndian.Uint64(raw[33:41]), true)
+			m.receiveAck(id, binary.BigEndian.Uint64(raw[9:17]), binary.BigEndian.Uint64(raw[17:25]), binary.BigEndian.Uint64(raw[25:33]), binary.BigEndian.Uint64(raw[33:41]), true)
 		default:
 			return false
 		}
@@ -693,7 +666,7 @@ func (m *mux) ReceiveStream(l *link.Link, raw []byte, owner *packetbuf.Buffer) b
 // receiveData keeps received bytes in the Link's buffer when owner is not nil,
 // as an owner until they are read, and copies them otherwise.
 func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *packetbuf.Buffer) bool {
-	if flags&^(wire.MuxFin|wire.MuxEnd|wire.MuxWindowed) != 0 || flags&wire.MuxEnd != 0 && flags&wire.MuxFin == 0 || flags&wire.MuxFin != 0 && len(data) != 0 {
+	if flags&^(wire.MuxFin|wire.MuxEnd) != 0 || flags&wire.MuxEnd != 0 && flags&wire.MuxFin == 0 || flags&wire.MuxFin != 0 && len(data) != 0 {
 		return false
 	}
 	m.mu.Lock()
@@ -716,7 +689,7 @@ func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *pac
 			}
 			return true
 		}
-		s = m.newStreamLocked(id, flags&wire.MuxWindowed != 0)
+		s = m.newStreamLocked(id)
 		accepted = true
 	}
 	if s.err != nil {
@@ -766,17 +739,9 @@ func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *pac
 	return true
 }
 
-func (m *mux) receiveAck(id, received, limit, delivered uint64, explicit bool) {
-	m.receiveAckConsumed(id, received, limit, 0, false, delivered, explicit)
-}
-
-// receiveWindowAck takes a windowed stream's acknowledgement, which states
-// what the receiver consumed.
-func (m *mux) receiveWindowAck(id, received, limit, consumed, delivered uint64, explicit bool) {
-	m.receiveAckConsumed(id, received, limit, consumed, true, delivered, explicit)
-}
-
-func (m *mux) receiveAckConsumed(id, received, limit, consumed uint64, stated bool, delivered uint64, explicit bool) {
+// receiveAck takes an acknowledgement, which states what the receiver
+// consumed.
+func (m *mux) receiveAck(id, received, limit, consumed, delivered uint64, explicit bool) {
 	m.mu.Lock()
 	s := m.streams[id]
 	if s == nil || s.err != nil {
@@ -784,9 +749,7 @@ func (m *mux) receiveAckConsumed(id, received, limit, consumed uint64, stated bo
 		return
 	}
 	before := s.peerDeliveredLocked()
-	if stated {
-		s.peerConsumed = max(s.peerConsumed, consumed)
-	}
+	s.peerConsumed = max(s.peerConsumed, consumed)
 	if explicit {
 		s.explicitPeer = true
 		s.peerDelivered = max(s.peerDelivered, delivered)

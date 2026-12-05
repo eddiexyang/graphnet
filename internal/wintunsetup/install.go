@@ -52,7 +52,7 @@ func Ensure(ctx context.Context, directory, arch, archivePath string) (bool, err
 		}
 		client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if req.URL.Scheme != "https" {
-				return errors.New("Wintun redirect must use HTTPS")
+				return errors.New("the Wintun redirect must use HTTPS")
 			}
 			if len(via) >= 5 {
 				return errors.New("too many Wintun redirects")
@@ -65,7 +65,7 @@ func Ensure(ctx context.Context, directory, arch, archivePath string) (bool, err
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return false, fmt.Errorf("Wintun download: HTTP %d", resp.StatusCode)
+			return false, fmt.Errorf("download Wintun: HTTP %d", resp.StatusCode)
 		}
 		raw, err = boundedRead(resp.Body)
 		if err != nil {
@@ -92,7 +92,7 @@ func boundedRead(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	if len(b) > maxArchive {
-		return nil, errors.New("Wintun archive/member exceeds 8 MiB")
+		return nil, errors.New("the Wintun archive or member exceeds 8 MiB")
 	}
 	return b, nil
 }
@@ -113,7 +113,7 @@ func dllPresent(directory string) (bool, error) {
 
 func installArchive(directory, arch string, raw []byte, expectedHash string) (bool, error) {
 	if len(raw) > maxArchive || fmt.Sprintf("%x", sha256.Sum256(raw)) != expectedHash {
-		return false, errors.New("Wintun archive SHA-256 mismatch; no files installed")
+		return false, errors.New("the Wintun archive SHA-256 differs; no files installed")
 	}
 	memberArch, err := archiveArchitecture(arch)
 	if err != nil {

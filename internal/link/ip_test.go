@@ -51,7 +51,7 @@ func (c *pipeChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffe
 	if err != nil {
 		return nil, err
 	}
-	return []*packetbuf.Buffer{packetbuf.Wrap(b)}, nil
+	return []*packetbuf.Buffer{&packetbuf.Buffer{Data: b}}, nil
 }
 func (c *pipeChannel) Receive(ctx context.Context) ([]byte, error) {
 	select {
@@ -209,7 +209,7 @@ func TestIPOwnedFramesInPlace(t *testing.T) {
 	frame := testFrame(t, payload)
 	headroom := packetbuf.GetHeadroom(len(frame), 1)
 	copy(headroom.Data, frame)
-	plain := packetbuf.Wrap(bytes.Clone(frame))
+	plain := &packetbuf.Buffer{Data: bytes.Clone(frame)}
 	storage := []*byte{&headroom.Data[wire.OverlayHeaderSize], &plain.Data[wire.OverlayHeaderSize]}
 	if err := l.SendOwnedBatch(context.Background(), []*packetbuf.Buffer{headroom, plain}); err != nil {
 		t.Fatal(err)

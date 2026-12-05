@@ -8,8 +8,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
@@ -80,7 +82,9 @@ type NoiseChannel struct {
 	// resend answers a repeated UDP Init: the Resp the responder sent.
 	resend []byte
 	credit *credit
-	once   sync.Once
+	// closeReason is the CLOSE reason plus one, once a reason is known.
+	closeReason atomic.Uint32
+	once        sync.Once
 }
 
 // DialConfig is what the dialer knows before the handshake.
@@ -122,12 +126,30 @@ func (c *NoiseChannel) RenewalDue(after time.Duration) bool {
 func (c *NoiseChannel) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
 func (c *NoiseChannel) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
-// Close ends the Link; on a shared connection the peer learns it by CLOSE.
+// PeerClosedError is a CLOSE from the peer, with its reason.
+type PeerClosedError struct{ Reason byte }
+
+func (e PeerClosedError) Error() string {
+	return fmt.Sprintf("peer closed the Link, reason %d", e.Reason)
+}
+
+// closeFor records why the Link ends; the first reason is the one CLOSE
+// states.
+func (c *NoiseChannel) closeFor(reason byte) {
+	c.closeReason.CompareAndSwap(0, uint32(reason)+1)
+}
+
+// Close ends the Link; on a shared connection the peer learns it, and why,
+// by CLOSE.
 func (c *NoiseChannel) Close() error {
 	c.once.Do(func() {
 		if c.credit != nil {
+			reason := byte(wire.CloseNormal)
+			if r := c.closeReason.Load(); r != 0 {
+				reason = byte(r - 1)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			c.sendExempt(ctx, []byte{wire.MsgClose, wire.CloseNormal})
+			c.sendExempt(ctx, wire.AppendClose(nil, reason))
 			cancel()
 		}
 		c.leftoverMu.Lock()
@@ -501,6 +523,9 @@ func (c *NoiseChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buff
 	}
 	for {
 		frames, err := c.conn.ReceiveOwnedBatch(ctx)
+		if errors.Is(err, carrier.ErrCreditOverrun) {
+			c.closeFor(wire.CloseCredit)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -508,6 +533,7 @@ func (c *NoiseChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buff
 		for _, frame := range frames {
 			plain, err := c.open(ctx, frame.Data)
 			if err != nil {
+				c.closeFor(wire.CloseProtocol)
 				packetbuf.ReleaseAll(frames)
 				return nil, err
 			}
@@ -577,7 +603,11 @@ func (c *NoiseChannel) open(ctx context.Context, frame []byte) ([]byte, error) {
 			c.credit.grant(limit)
 			return nil, nil
 		case wire.MsgClose:
-			return nil, errors.New("peer closed the Link")
+			reason, err := wire.ParseClose(plain)
+			if err != nil {
+				return nil, err
+			}
+			return nil, PeerClosedError{Reason: reason}
 		}
 		if update, ok := c.credit.consumed(plain); ok {
 			if err := c.sendExempt(ctx, wire.AppendCredit(nil, update)); err != nil {

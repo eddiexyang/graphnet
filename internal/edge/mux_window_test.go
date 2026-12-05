@@ -8,31 +8,25 @@ import (
 	"time"
 )
 
-// windowedPair connects a pair whose Links' kernel receive buffers are budget
+// bufferedPair connects a pair whose Links' kernel receive buffers are budget
 // bytes, and runs both Edges' maintenance as their schedulers would.
-func windowedPair(t *testing.T, budget int) *muxPair {
+func bufferedPair(t *testing.T, budget int) *muxPair {
 	t.Helper()
 	p := newMuxPair(t)
 	window := func() (int, bool) { return budget, true }
 	p.a.receiveWindow, p.b.receiveWindow = window, window
 	p.connect(t, true)
 	waitFor(t, "streams", p.a.Available)
-	go func() {
-		for p.ctx.Err() == nil {
-			p.a.maintain()
-			p.b.maintain()
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
+	p.runSchedulers()
 	return p
 }
 
-// openWindowed opens a stream whose windows follow the Link's buffer, as
-// Open does on a Link that confirmed them.
-func (p *muxPair) openWindowed() *muxStream {
+// openStream opens a stream as Open does, without its first
+// acknowledgement.
+func (p *muxPair) openStream() *muxStream {
 	p.a.mu.Lock()
 	defer p.a.mu.Unlock()
-	s := p.a.newStreamLocked(p.a.next, true)
+	s := p.a.newStreamLocked(p.a.next)
 	p.a.next += 2
 	return s
 }
@@ -52,22 +46,19 @@ func (p *muxPair) consumed(s *muxStream) uint64 {
 
 // Streams consuming split the Link's buffer: together they are given no more
 // credit than it, and the sender learns what each consumed.
-func TestMuxWindowedStreamsSplitTheLinkBuffer(t *testing.T) {
+func TestMuxStreamsSplitTheLinkBuffer(t *testing.T) {
 	const budget = 4 << 20
-	p := windowedPair(t, budget)
+	p := bufferedPair(t, budget)
 	var senders, receivers [2]*muxStream
 	payloads := [2][]byte{make([]byte, 24<<20), make([]byte, 24<<20)}
 	for i := range senders {
 		rand.Read(payloads[i])
-		senders[i] = p.openWindowed()
+		senders[i] = p.openStream()
 		go func() {
 			senders[i].Write(payloads[i])
 			senders[i].CloseWrite()
 		}()
 		receivers[i] = p.accept(t)
-		if !receivers[i].windowed {
-			t.Fatal("the receiver did not take the stream as windowed")
-		}
 	}
 	got := [2]chan []byte{make(chan []byte, 1), make(chan []byte, 1)}
 	for i, r := range receivers {
@@ -115,10 +106,10 @@ func TestMuxWindowedStreamsSplitTheLinkBuffer(t *testing.T) {
 
 // A stream whose reader stops keeps only the credit it had, as a connection
 // keeps its own buffer, and another stream on the Link gets the whole buffer.
-func TestMuxStalledWindowedStreamKeepsItsShare(t *testing.T) {
+func TestMuxStalledStreamKeepsItsShare(t *testing.T) {
 	const budget = 4 << 20
-	p := windowedPair(t, budget)
-	stalled := p.openWindowed()
+	p := bufferedPair(t, budget)
+	stalled := p.openStream()
 	go stalled.Write(make([]byte, 64<<20))
 	idle := p.accept(t)
 	if _, err := io.ReadFull(idle, make([]byte, 2<<20)); err != nil {
@@ -142,7 +133,7 @@ func TestMuxStalledWindowedStreamKeepsItsShare(t *testing.T) {
 	// Once it has consumed nothing for muxIdle, it no longer shares the
 	// Link's buffer.
 	time.Sleep(muxIdle)
-	other := p.openWindowed()
+	other := p.openStream()
 	payload := make([]byte, 32<<20)
 	rand.Read(payload)
 	go func() {
@@ -167,10 +158,10 @@ func TestMuxStalledWindowedStreamKeepsItsShare(t *testing.T) {
 
 // One stream may have as much in flight as the Link's buffer allows, past the
 // fixed window of streams without it.
-func TestMuxWindowedStreamUsesTheWholeBuffer(t *testing.T) {
+func TestMuxStreamUsesTheWholeBuffer(t *testing.T) {
 	const budget = 3 * muxWindow / 2
-	p := windowedPair(t, budget)
-	s := p.openWindowed()
+	p := bufferedPair(t, budget)
+	s := p.openStream()
 	go s.Write(make([]byte, 2*budget))
 	r := p.accept(t)
 	if _, err := io.ReadFull(r, make([]byte, 1<<20)); err != nil {

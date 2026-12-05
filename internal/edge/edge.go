@@ -27,7 +27,7 @@ type Edge struct {
 	mu                sync.Mutex
 	links             map[string]*link.Link
 	linkCandidates    map[string]link.Candidate
-	linkCaps          map[string]linkCaps
+	linkSetups        map[string]linkSetup
 	attempts          map[string]*attempt
 	retained          map[string]link.Candidate
 	suppressed        map[string]string
@@ -53,7 +53,7 @@ type attempt struct {
 
 func (m *Manager) newEdge(cfg *policy) *Edge {
 	ctx, cancel := context.WithCancel(m.ctx)
-	g := &Edge{manager: m, selector: link.NewSelector(cfg.self, cfg.peer.Node.ID, cfg.peer.Edge.PreferredCandidate), ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), links: map[string]*link.Link{}, linkCandidates: map[string]link.Candidate{}, linkCaps: map[string]linkCaps{}, attempts: map[string]*attempt{}, retained: map[string]link.Candidate{}}
+	g := &Edge{manager: m, selector: link.NewSelector(cfg.self, cfg.peer.Node.ID, cfg.peer.Edge.PreferredCandidate), ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), links: map[string]*link.Link{}, linkCandidates: map[string]link.Candidate{}, linkSetups: map[string]linkSetup{}, attempts: map[string]*attempt{}, retained: map[string]link.Candidate{}}
 	g.policy.Store(cfg)
 	g.suppressed = map[string]string{}
 	g.retiring = map[string]*retirement{}
@@ -81,14 +81,9 @@ func (g *Edge) close() {
 	g.wg.Wait()
 }
 
-// linkCaps lists capabilities this side offered (dialer) or accepted from an
-// offer (acceptor, which announces each with a hello message).
-// linkCaps are a Link's capabilities: offered in HELLO, then confirmed in
-// HELLO_ACK.
-type linkCaps struct {
-	pathExchange, streams, quicStreams, linkState bool
-	sizeProbe, resume, windows                    bool
-	accepted                                      bool
+// linkSetup is what the HELLO exchange settled for a Link.
+type linkSetup struct {
+	accepted bool
 	// peerHeartbeat is the dialer's heartbeat, as its HELLO stated.
 	peerHeartbeat time.Duration
 	// heartbeat is the heartbeat the dialer stated; it never probes more
@@ -104,24 +99,24 @@ type linkCaps struct {
 // sessions. An acceptor also allows three of the dialer's heartbeats, so a
 // dialer with a slower setting is not taken for failed. A TCP-backed Link
 // stretches the timeout to its RTT; see Link.timeoutLocked.
-func linkTiming(failover time.Duration, caps linkCaps) (heartbeat, timeout time.Duration) {
+func linkTiming(failover time.Duration, setup linkSetup) (heartbeat, timeout time.Duration) {
 	timeout = failover / 2
-	if caps.accepted && caps.peerHeartbeat > 0 {
-		timeout = max(timeout, 3*min(caps.peerHeartbeat, model.MaxFailoverTime*time.Millisecond/3))
+	if setup.accepted && setup.peerHeartbeat > 0 {
+		timeout = max(timeout, 3*min(setup.peerHeartbeat, model.MaxFailoverTime*time.Millisecond/3))
 	}
 	heartbeat = timeout / 3
-	if !caps.accepted && caps.heartbeat > 0 && caps.heartbeat < heartbeat {
+	if !setup.accepted && setup.heartbeat > 0 && setup.heartbeat < heartbeat {
 		// The acceptor's timeout allows three of the heartbeats this side
 		// stated when the Link was set up; probing more slowly than that
 		// would have the acceptor take the Link for failed. The timeout still
 		// spans at most 64 heartbeats.
-		heartbeat = caps.heartbeat
+		heartbeat = setup.heartbeat
 		timeout = min(timeout, 64*heartbeat)
 	}
 	return heartbeat, timeout
 }
 
-func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, caps linkCaps) {
+func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, setup linkSetup) {
 	g.mu.Lock()
 	if g.ctx.Err() != nil {
 		g.mu.Unlock()
@@ -136,15 +131,16 @@ func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, ca
 	}
 	options := g.manager.linkOptions
 	if options.Heartbeat == 0 {
-		options.Heartbeat, options.Timeout = linkTiming(cfg.failover, caps)
+		options.Heartbeat, options.Timeout = linkTiming(cfg.failover, setup)
 	}
-	options.PathExchange = caps.pathExchange
-	options.Accepted = caps.accepted
-	options.HelloAck = caps.helloAck
-	if caps.streams {
+	options.Accepted = setup.accepted
+	options.HelloAck = setup.helloAck
+	t := candidate.Endpoint.Transport
+	streams := g.manager.streamsEnabled() && streamTransport(t)
+	if streams {
 		options.Streams = g.mux
 	}
-	if caps.quicStreams && channel.SupportsSubstreams() {
+	if streams && t == model.QUIC && channel.SupportsSubstreams() {
 		options.QUICStreams = true
 		options.QUICStreamHandler = g
 		options.Substreams = &link.SubstreamProvider{
@@ -157,12 +153,10 @@ func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, ca
 			ErrorCode: link.SubstreamErrorCode,
 		}
 	}
-	if caps.linkState {
+	if g.manager.linkStateEnabled() {
 		options.LinkState = g
 	}
-	options.SizeProbe = caps.sizeProbe
-	options.Resume = caps.resume
-	options.Windows = caps.windows
+	options.SizeProbe = streamTransport(t)
 	if h := g.manager.linkStateHandler(); h != nil {
 		options.Failed = h.LinkFailed
 	}
@@ -180,7 +174,7 @@ func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, ca
 	}
 	g.links[l.ID()] = l
 	g.linkCandidates[l.ID()] = candidate
-	g.linkCaps[l.ID()] = caps
+	g.linkSetups[l.ID()] = setup
 	if candidate.Endpoint.Source == model.Observed || candidate.Target.IsValid() {
 		g.retained[candidate.ID] = candidate
 	}

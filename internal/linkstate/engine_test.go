@@ -24,15 +24,15 @@ type message struct {
 // lab runs one engine per Agent of the test topology over an in-memory,
 // lossless network with a shared fake clock.
 type lab struct {
-	t        *testing.T
-	state    model.State
-	now      time.Time
-	engines  map[model.ID]*Engine // node ID -> engine
-	routes   map[model.ID]model.RouteUpdate
-	down     map[model.ID]bool // edge ID -> failed
-	fallback map[model.ID]bool // failed edge still carrying traffic
-	queue    []message
-	legacyD  bool
+	t              *testing.T
+	state          model.State
+	now            time.Time
+	engines        map[model.ID]*Engine // node ID -> engine
+	routes         map[model.ID]model.RouteUpdate
+	down           map[model.ID]bool // edge ID -> failed
+	fallback       map[model.ID]bool // failed edge still carrying traffic
+	queue          []message
+	withoutEngineD bool
 	// apply, when set, can fail route installs before they reach the table.
 	apply     func(node model.ID, u model.RouteUpdate) error
 	snapshots map[model.ID]model.Snapshot
@@ -107,7 +107,7 @@ func (l *lab) start(node model.Node) {
 			fallback := map[model.ID]bool{}
 			for _, p := range snapshot.Networks[0].Peers {
 				// A link is healthy only if both Agents run and the edge works.
-				if _, running := l.engines[p.Node.ID]; running || l.legacy(p.Node.ID) {
+				if _, running := l.engines[p.Node.ID]; running || l.withoutEngine(p.Node.ID) {
 					if !l.down[p.Edge.ID] {
 						up[p.Edge.ID] = true
 					} else if l.fallback[p.Edge.ID] {
@@ -142,8 +142,9 @@ func (l *lab) start(node model.Node) {
 	}
 }
 
-// legacy marks nodes deliberately run without the engine but still forwarding.
-func (l *lab) legacy(node model.ID) bool { return node == testutil.ID(23) && l.legacyD }
+// withoutEngine marks nodes deliberately run without the engine but still
+// forwarding.
+func (l *lab) withoutEngine(node model.ID) bool { return node == testutil.ID(23) && l.withoutEngineD }
 
 // run advances the clock in engine ticks, delivering messages, until quiet.
 func (l *lab) run(d time.Duration) {
@@ -260,10 +261,10 @@ func TestOwnLinkFailureReroutesInTheSameStep(t *testing.T) {
 
 func TestEndpointWithoutLinkStateDefersToNeighbour(t *testing.T) {
 	l := newLab(t, nodeD)
-	l.legacyD = true
+	l.withoutEngineD = true
 	l.run(time.Second)
 	if r := l.route(nodeA, nodeD); r.NextHop != nodeD {
-		t.Fatalf("A->D through a legacy D %+v", r)
+		t.Fatalf("A->D through D without an engine %+v", r)
 	}
 	l.down[testutil.ID(42)] = true // A-D
 	l.run(time.Second)
@@ -456,7 +457,7 @@ func TestSignatureSequenceBoundsAndClientLeafRole(t *testing.T) {
 	validSeq := uint64(l.now.UnixNano()) + 100
 
 	// 1. Forged origin: B signs an LSA claiming Origin = nodeC.
-	forgedOrigin := LSA{Network: netID, Origin: nodeC, Revision: 7, Sequence: validSeq, Sync: true}
+	forgedOrigin := LSA{Network: netID, Origin: nodeC, Revision: 7, Sequence: validSeq}
 	forgedOrigin.Sign(keyB)
 	raw, _ := json.Marshal(forgedOrigin)
 	if err := engA.Receive(netID, nodeB, raw); err == nil {
@@ -471,7 +472,7 @@ func TestSignatureSequenceBoundsAndClientLeafRole(t *testing.T) {
 	}
 
 	// 3. Tampered / bad signature on B's LSA is rejected.
-	badSig := LSA{Network: netID, Origin: nodeB, Revision: 7, Sequence: validSeq, Up: []model.ID{edgeAB}, Sync: true}
+	badSig := LSA{Network: netID, Origin: nodeB, Revision: 7, Sequence: validSeq, Up: []model.ID{edgeAB}}
 	badSig.Sign(keyB)
 	badSig.Up = nil // mutate signed field after signing
 	raw, _ = json.Marshal(badSig)
@@ -482,13 +483,13 @@ func TestSignatureSequenceBoundsAndClientLeafRole(t *testing.T) {
 	// 4. MaxUint64 and future (> now + MaxAge) sequences are rejected, including for own origin.
 	keyA := agentKeyFor(l.state, l.state.Agents[0].ID)
 	for _, seq := range []uint64{math.MaxUint64, uint64(l.now.Add(MaxAge + time.Second).UnixNano())} {
-		overB := LSA{Network: netID, Origin: nodeB, Revision: 7, Sequence: seq, Sync: true}
+		overB := LSA{Network: netID, Origin: nodeB, Revision: 7, Sequence: seq}
 		overB.Sign(keyB)
 		raw, _ = json.Marshal(overB)
 		if err := engA.Receive(netID, nodeB, raw); err == nil {
 			t.Fatalf("peer sequence %d was accepted", seq)
 		}
-		overSelf := LSA{Network: netID, Origin: nodeA, Revision: 7, Sequence: seq, Sync: true}
+		overSelf := LSA{Network: netID, Origin: nodeA, Revision: 7, Sequence: seq}
 		overSelf.Sign(keyA)
 		raw, _ = json.Marshal(overSelf)
 		if err := engA.Receive(netID, nodeB, raw); err == nil {
@@ -526,7 +527,7 @@ func TestResetAgeCannotResurrectStaleAdvertisement(t *testing.T) {
 	engA := l.engines[nodeA]
 	keyB := agentKeyFor(l.state, l.state.Agents[1].ID)
 	advert := func(born time.Time) []byte {
-		lsa := LSA{Network: netID, Origin: nodeB, Revision: 7, Sequence: uint64(born.UnixNano()), Up: []model.ID{edgeAB}, Sync: true}
+		lsa := LSA{Network: netID, Origin: nodeB, Revision: 7, Sequence: uint64(born.UnixNano()), Up: []model.ID{edgeAB}}
 		lsa.Sign(keyB)
 		lsa.AgeMS = 0 // what a replaying relay claims
 		raw, _ := json.Marshal(lsa)

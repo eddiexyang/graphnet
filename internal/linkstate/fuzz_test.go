@@ -31,7 +31,7 @@ func FuzzReceive(f *testing.F) {
 		Apply:    func(model.RouteUpdate) error { return nil },
 	})
 	e.Configure(snapshot)
-	valid := LSA{Network: n.ID, Origin: n.Nodes[0].ID, Revision: snapshot.Revision, Sequence: uint64(time.Now().UnixNano()), Sync: true}
+	valid := LSA{Network: n.ID, Origin: n.Nodes[0].ID, Revision: snapshot.Revision, Sequence: uint64(time.Now().UnixNano())}
 	valid.Sign(key0)
 	signedRaw, _ := json.Marshal(valid)
 	f.Add(signedRaw)

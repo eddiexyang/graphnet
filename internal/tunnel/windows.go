@@ -167,7 +167,7 @@ func Open(config Config) (Device, error) {
 	}
 	readEvent := session.ReadWaitEvent()
 	if readEvent == 0 || readEvent == windows.InvalidHandle {
-		return nil, errors.New("Wintun returned an invalid read event")
+		return nil, errors.New("the Wintun session returned an invalid read event")
 	}
 	d := &windowsDevice{ringDevice: &ringDevice{config: config,
 		ring: &windowsRing{adapter: adapter, session: session, readEvent: readEvent, closeEvent: closeEvent}}, luid: luid, index: int(iface.InterfaceIndex)}
@@ -201,7 +201,7 @@ func (d *windowsDevice) requireFamily(address netip.Addr) error {
 			return nil
 		}
 		if !errors.Is(err, windows.ERROR_NOT_FOUND) || time.Now().After(deadline) {
-			return fmt.Errorf("Wintun IP stack is unavailable: %w", err)
+			return fmt.Errorf("the Wintun IP stack is unavailable: %w", err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
