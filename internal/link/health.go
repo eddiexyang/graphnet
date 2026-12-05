@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -124,6 +125,7 @@ func (l *Link) healthLoop() {
 	defer l.stop()
 	now := time.Now()
 	next := now
+	var mtuSeen uint64
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -141,6 +143,10 @@ func (l *Link) healthLoop() {
 		if l.channel.NeedsRekey() {
 			l.logDown("rekey")
 			return
+		}
+		if total := l.mtuErrors().Total(); total != mtuSeen {
+			mtuSeen = total
+			l.record(model.EventMTUError, "")
 		}
 		l.mu.Lock()
 		for !next.After(now) {
@@ -208,6 +214,9 @@ func (l *Link) expiredLocked(now time.Time) bool {
 func (l *Link) logDown(reason string) {
 	wasUp := l.loggedUp.Load()
 	slog.Info("link down", l.logAttrs("reason", reason, "was_up", wasUp, "age", time.Since(l.started).Round(time.Second).String(), "rx_bytes", l.rx.Load(), "tx_bytes", l.tx.Load())...)
+	if wasUp {
+		l.record(model.EventLinkDown, reason)
+	}
 }
 
 // receivePing records a peer's ping, which is answered unless the Link
@@ -236,6 +245,7 @@ func (l *Link) receivePing(nonce, confirmed uint64, now time.Time) bool {
 	}
 	if recovered {
 		slog.Info("link recovered", l.logAttrs()...)
+		l.record(model.EventLinkRecovered, "")
 		l.notifyStreamsHealthy()
 	}
 	return true
@@ -262,6 +272,7 @@ func (l *Link) recordPong(nonce uint64, now time.Time) {
 	l.mu.Unlock()
 	if recovered {
 		slog.Info("link recovered", l.logAttrs("rtt_ms", sample.Milliseconds())...)
+		l.record(model.EventLinkRecovered, "")
 		l.notifyStreamsHealthy()
 	}
 	// Log outside the lock so probing and selection are not delayed.
@@ -275,6 +286,7 @@ func (l *Link) recordPong(nonce uint64, now time.Time) {
 func (l *Link) logUp(attrs ...any) {
 	if l.loggedUp.CompareAndSwap(false, true) {
 		slog.Info("link up", l.logAttrs(attrs...)...)
+		l.record(model.EventLinkUp, "")
 		if up := l.up.Load(); up != nil {
 			(*up)()
 		}
@@ -319,6 +331,7 @@ func (l *Link) hold() bool {
 	}
 	l.mu.Unlock()
 	slog.Info("link unhealthy", l.logAttrs("reason", reason)...)
+	l.record(model.EventLinkHeld, reason)
 	return true
 }
 

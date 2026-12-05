@@ -17,4 +17,5 @@ func (runtimeDefaults) LocalRouting() bool                      { return false }
 func (runtimeDefaults) Report() []model.LinkStatus              { return nil }
 func (runtimeDefaults) LinkStateReport() *model.LinkStateReport { return nil }
 func (runtimeDefaults) Counters() map[string]uint64             { return nil }
+func (runtimeDefaults) Events(uint64) []model.AgentEvent        { return nil }
 func (runtimeDefaults) Health() error                           { return nil }

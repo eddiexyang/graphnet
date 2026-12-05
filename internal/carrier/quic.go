@@ -61,6 +61,9 @@ type QUICConfig struct {
 	Authorize QUICAuthorize
 	Replay    *noise.ReplayFilter
 	Options   QUICOptions
+	// Refused learns of a handshake refused after message 1 opened: by
+	// Authorize, or as a replay. It must not block.
+	Refused func(error)
 }
 
 // QUICDial is what the dialer knows before the handshake.
@@ -91,6 +94,7 @@ type QUIC struct {
 	errOnce  sync.Once
 	err      error
 	wg       sync.WaitGroup
+	mtu      mtuCounter
 	// hub is the dialer's; migrated are the transports of the sockets the
 	// connection migrated to, which close with it.
 	hub       *QUICHub
@@ -106,6 +110,8 @@ func newQUIC(conn *quic.Conn, stream *quic.Stream, keys noise.Result, peer ed255
 	go q.readDatagrams()
 	return q
 }
+
+func (q *QUIC) MTUErrors() MTUErrors { return q.mtu.errors() }
 
 // Keys are the handshake's result: the Link ID and suite.
 func (q *QUIC) Keys() noise.Result { return q.keys }
@@ -247,6 +253,7 @@ func (q *QUIC) SendBatch(ctx context.Context, messages [][]byte) error {
 				if _, tooLarge := errors.AsType[*quic.DatagramTooLargeError](err); !tooLarge {
 					return err
 				}
+				q.mtu.noteDatagramTooLarge()
 			}
 			continue
 		}
@@ -340,20 +347,29 @@ func (*quicResponder) ReadServerMessage([]byte) (quic.NoiseKeys, []byte, bool, e
 }
 
 // Respond waits for more data while message 1 does not open, as when it
-// arrived in part, up to its largest size.
+// arrived in part, up to its largest size. A message 1 that opened but is
+// refused ends the handshake, silently.
 func (r *quicResponder) Respond(data, params []byte) ([]byte, quic.NoiseKeys, []byte, bool, error) {
 	if len(data) < 2 {
 		return nil, quic.NoiseKeys{}, nil, false, nil
 	}
 	var peer ed25519.PublicKey
+	refused := false
 	msg2, keys, err := noise.Respond(r.cfg.Identity, noise.Suite(data[0]), noise.QUIC, data[1:], r.cfg.Replay, func(in noise.Initiation) (noise.Response, error) {
 		var err error
 		if peer, err = r.cfg.Authorize(in); err != nil {
+			refused = true
 			return noise.Response{}, err
 		}
 		return noise.Response{Parameters: params}, nil
 	})
 	if err != nil {
+		if refused || errors.Is(err, noise.ErrHandshakeReplay) {
+			if r.cfg.Refused != nil {
+				r.cfg.Refused(err)
+			}
+			return nil, quic.NoiseKeys{}, nil, false, err
+		}
 		if len(data) <= 1+noise.MaxMessage1 {
 			return nil, quic.NoiseKeys{}, nil, false, nil
 		}

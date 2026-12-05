@@ -147,6 +147,14 @@ func (c *NoiseChannel) UseKernelWriteBacklog() error {
 	return nil
 }
 
+// MTUErrors are the carrier's counts of messages too large for the path.
+func (c *NoiseChannel) MTUErrors() carrier.MTUErrors {
+	if r, ok := c.conn.(carrier.MTUReporter); ok {
+		return r.MTUErrors()
+	}
+	return carrier.MTUErrors{}
+}
+
 // ReceiveWindow reports the kernel's receive buffer of a TCP connection.
 func (c *NoiseChannel) ReceiveWindow() (int, bool) {
 	if native, ok := c.conn.(carrier.ReceiveWindowed); ok {

@@ -106,6 +106,33 @@ export type Link = {
   loss: number
   rx_bytes: number
   tx_bytes: number
+  // state is where the Link stands in its Edge, since since; reason says why
+  // it is not selected, is held or failed.
+  state?: LinkState
+  reason?: { code: string; detail?: string }
+  since?: string
+  flaps?: number
+  mtu_errors?: { message_size?: number; datagram_too_large?: number; last?: string }
+}
+export type LinkState =
+  | 'dialing'
+  | 'handshaking'
+  | 'probing'
+  | 'healthy'
+  | 'selected'
+  | 'held'
+  | 'draining'
+  | 'retiring'
+  | 'failed'
+export type AgentEvent = {
+  seq: number
+  at: string
+  kind: string
+  network_id?: string
+  edge_id?: string
+  link_id?: string
+  transport?: Transport
+  reason?: string
 }
 export function linkRTT(link: Link | undefined): number | undefined {
   if (!link || !Number.isFinite(link.rtt_ms) || link.rtt_ms < 0) return undefined
@@ -148,6 +175,9 @@ export type AgentStatus = {
   runtime_error?: string
   links: Link[] | null
   link_state?: LinkStateReport
+  counters?: Record<string, number>
+  // The latest events the controller keeps of the Agent, oldest first.
+  events?: AgentEvent[]
 }
 export type LinkStateReport = {
   revision: number

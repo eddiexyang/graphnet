@@ -61,6 +61,7 @@ type UDP struct {
 // Datagram is one Link's frames on the UDP socket, received under its own
 // index.
 type Datagram struct {
+	mtu           mtuCounter
 	replyControl  []byte
 	batchSend     *udpBatchSend
 	hub           *UDP
@@ -452,8 +453,18 @@ func (d *Datagram) Send(ctx context.Context, frame []byte) error {
 	d.hub.mu.Lock()
 	remote, control := d.remote, d.replyControl
 	d.hub.mu.Unlock()
-	return d.hub.writeDatagramControl(ctx, frame, remote, control)
+	return d.noteSend(d.hub.writeDatagramControl(ctx, frame, remote, control))
 }
+
+// noteSend counts a send the kernel refused for the path's MTU.
+func (d *Datagram) noteSend(err error) error {
+	if err != nil && messageTooLong(err) {
+		d.mtu.noteMessageSize()
+	}
+	return err
+}
+
+func (d *Datagram) MTUErrors() MTUErrors { return d.mtu.errors() }
 
 func (h *UDP) writeDatagram(ctx context.Context, raw []byte, remote netip.AddrPort) error {
 	return h.writeDatagramControl(ctx, raw, remote, nil)

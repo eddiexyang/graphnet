@@ -2113,3 +2113,25 @@ td small,
 .inspector button.danger {
   border-color: #e4b8b1;
 }
+
+.event-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.event-timeline li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 8px;
+}
+.event-timeline time {
+  color: #819476;
+  font-variant-numeric: tabular-nums;
+}
+.event-timeline span {
+  grid-column: 2;
+  color: #819476;
+}

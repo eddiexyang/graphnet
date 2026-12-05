@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -72,6 +73,7 @@ func (l *Link) receiveSizeProbeReply(raw []byte, now time.Time) bool {
 	l.mu.Unlock()
 	if recovered {
 		slog.Info("link recovered", l.logAttrs("probe_bytes", sizeProbeBytes)...)
+		l.record(model.EventLinkRecovered, "")
 		l.notifyStreamsHealthy()
 	}
 	if first {

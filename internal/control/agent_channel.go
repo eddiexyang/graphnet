@@ -288,7 +288,9 @@ func (s *Server) readAgent(ctx context.Context, conn *websocket.Conn, id model.I
 					status.ReportedAt = status.LastSeen
 				}
 				message.Report.LinkState = keepRoutes(status.LinkState, message.Report.LinkState)
+				events := retainEvents(status.Events, message.Report.Events)
 				status.AgentReport = *message.Report
+				status.Events = events
 				s.statuses[id] = status
 			}
 			s.mu.Unlock()
@@ -325,6 +327,14 @@ func validateReport(snapshot model.Snapshot, report model.AgentReport) error {
 	if report.Resources != nil {
 		if err := report.Resources.Validate(); err != nil {
 			return err
+		}
+	}
+	if len(report.Events) > model.MaxReportedEvents {
+		return errors.New("too many events")
+	}
+	for _, e := range report.Events {
+		if len(e.Kind) > 32 || len(e.LinkID) > 128 || len(e.Reason) > 256 || e.Transport != "" && !e.Transport.Valid() {
+			return errors.New("invalid event")
 		}
 	}
 	if err := validateRoutes(snapshot, report.LinkState); err != nil {
@@ -472,7 +482,11 @@ func (s *Server) telemetry(state model.State) []model.AgentStatus {
 				continue
 			}
 			if !status.Connected {
+				if link.State == model.LinkDialing || link.State == model.LinkHandshaking {
+					continue
+				}
 				link.Healthy, link.Unhealthy, link.Active = false, false, false
+				link.State, link.Reason = "", model.LinkReason{}
 			}
 			links = append(links, link)
 		}
@@ -545,4 +559,25 @@ func validateRoutes(snapshot model.Snapshot, ls *model.LinkStateReport) error {
 		}
 	}
 	return nil
+}
+
+// retainEvents adds to kept the reported events newer than its last, and
+// keeps the latest model.MaxRetainedEvents. An Agent sends its events again
+// on a new connection, numbered from its start; a restarted Agent numbers
+// from 1 again but later in time.
+func retainEvents(kept, reported []model.AgentEvent) []model.AgentEvent {
+	out := slices.Clone(kept)
+	for _, e := range reported {
+		if n := len(out); n > 0 {
+			last := out[n-1]
+			if e.At.Before(last.At) || e.At.Equal(last.At) && e.Seq <= last.Seq {
+				continue
+			}
+		}
+		out = append(out, e)
+	}
+	if len(out) > model.MaxRetainedEvents {
+		out = out[len(out)-model.MaxRetainedEvents:]
+	}
+	return out
 }

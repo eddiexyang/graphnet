@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -86,6 +87,8 @@ type Options struct {
 	// Failed is called when the Link turns unhealthy or stops so routing can react
 	// without waiting for its next poll. It must not block.
 	Failed func()
+	// Record takes the Link's events. It must not block.
+	Record func(model.AgentEvent)
 }
 
 // Headers rebuilds the packet header an IP message does not carry from the
@@ -290,9 +293,18 @@ func (l *Link) setActive(active bool) {
 	if l.loggedActive.Swap(active) != active {
 		if active {
 			slog.Info("link selected", l.logAttrs()...)
+			l.record(model.EventLinkSelected, "")
 		} else {
 			slog.Info("link deselected", l.logAttrs()...)
+			l.record(model.EventLinkDeselected, "")
 		}
+	}
+}
+
+// record reports one of the Link's events.
+func (l *Link) record(kind, reason string) {
+	if l.options.Record != nil {
+		l.options.Record(model.AgentEvent{Kind: kind, NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, LinkID: l.ID(), Transport: l.info.Transport, Reason: reason})
 	}
 }
 
@@ -379,7 +391,39 @@ func (l *Link) Stats() model.LinkStatus {
 	if address := l.channel.LocalAddr(); address != nil {
 		local = address.String()
 	}
-	return model.LinkStatus{NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, LinkID: l.ID(), CandidateID: l.info.CandidateID, Transport: l.info.Transport, Local: local, ObservedLocal: l.observedLocal, Remote: l.channel.RemoteAddr().String(), Healthy: healthy, Unhealthy: !healthy && l.unhealthyLocked(), RTTMillis: float64(l.rtt) / float64(time.Millisecond), Loss: loss, RXBytes: l.rx.Load(), TXBytes: l.tx.Load(), Dropped: l.dropped.Load()}
+	status := model.LinkStatus{NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, LinkID: l.ID(), CandidateID: l.info.CandidateID, Transport: l.info.Transport, Local: local, ObservedLocal: l.observedLocal, Remote: l.channel.RemoteAddr().String(), Healthy: healthy, Unhealthy: !healthy && l.unhealthyLocked(), RTTMillis: float64(l.rtt) / float64(time.Millisecond), Loss: loss, RXBytes: l.rx.Load(), TXBytes: l.tx.Load(), Dropped: l.dropped.Load(), MTUErrors: l.mtuErrors()}
+	status.State, status.Reason = l.stateLocked(healthy)
+	return status
+}
+
+// stateLocked is where the Link stands by itself; its Edge refines it.
+func (l *Link) stateLocked(healthy bool) (model.LinkState, model.LinkReason) {
+	switch {
+	case l.held && l.sizeFailed:
+		return model.LinkHeld, model.LinkReason{Code: model.ReasonSizeProbeFailed}
+	case l.held:
+		return model.LinkHeld, model.LinkReason{Code: model.ReasonTimeout}
+	case healthy:
+		return model.LinkHealthy, model.LinkReason{}
+	case l.sizeFailed:
+		return model.LinkFailed, model.LinkReason{Code: model.ReasonSizeProbeFailed}
+	case l.unverified:
+		return model.LinkProbing, model.LinkReason{Code: model.ReasonSizeProbePending}
+	case !l.loggedUp.Load() && l.ctx.Err() == nil:
+		// The first heartbeat has not been answered yet.
+		return model.LinkProbing, model.LinkReason{}
+	}
+	return model.LinkFailed, model.LinkReason{Code: model.ReasonTimeout}
+}
+
+// mtuErrors are the carrier's counts of messages too large for the path.
+func (l *Link) mtuErrors() model.MTUErrors {
+	r, ok := l.channel.(carrier.MTUReporter)
+	if !ok {
+		return model.MTUErrors{}
+	}
+	m := r.MTUErrors()
+	return model.MTUErrors{MessageSize: m.MessageSize, DatagramTooLarge: m.DatagramTooLarge, Last: m.Last}
 }
 
 // Migrate moves a QUIC Link this side dialed to a fresh socket, as when the

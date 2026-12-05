@@ -173,9 +173,31 @@ func (e *Selector) Report() []model.LinkStatus {
 		active = e.selectLocked(time.Now())
 	}
 	result := make([]model.LinkStatus, 0, len(e.links))
-	for _, link := range e.links {
+	newest := e.newestLocked()
+	var preferred *Link
+	for id, link := range e.links {
+		if (link.Info().CandidateID == e.preferred || e.aliases[e.preferred] == id) && link.healthy() {
+			preferred = link
+		}
+	}
+	for id, link := range e.links {
 		stats := link.Stats()
 		stats.Active = link == active && (stats.Healthy || stats.Unhealthy)
+		switch {
+		case stats.Active && stats.Healthy:
+			stats.State, stats.Reason = model.LinkSelected, model.LinkReason{}
+		case stats.State != model.LinkHealthy:
+		case e.links[e.replacements[id]] != nil && e.links[e.replacements[id]].healthy():
+			stats.State, stats.Reason = model.LinkRetiring, model.LinkReason{Code: model.ReasonReplaced}
+		case link.RenewalDue() && link.Created().Before(newest[stats.CandidateID]):
+			stats.State, stats.Reason = model.LinkRetiring, model.LinkReason{Code: model.ReasonRenewal, Detail: "a newer Link of the candidate is up"}
+		case e.selection != nil && e.selection.target == id && !e.selection.confirmed:
+			stats.Reason = model.LinkReason{Code: model.ReasonHysteresis, Detail: "the switch to it awaits the other end"}
+		case preferred != nil && preferred != link:
+			stats.Reason = model.LinkReason{Code: model.ReasonLowerPriority, Detail: "the preferred candidate is up"}
+		case active != nil:
+			stats.Reason = model.LinkReason{Code: model.ReasonLowerPriority, Detail: "the selected Link is kept while it is healthy"}
+		}
 		result = append(result, stats)
 	}
 	slices.SortFunc(result, func(a, b model.LinkStatus) int { return cmp.Compare(a.LinkID, b.LinkID) })
@@ -218,12 +240,7 @@ func (e *Selector) activateLocked(selected *Link, now time.Time) {
 func (e *Selector) bestLocked(now time.Time) *Link {
 	// An old Link remains usable until a healthy replacement for the same
 	// candidate exists. Prefer that replacement before retiring the old Link.
-	newest := map[string]time.Time{}
-	for _, l := range e.links {
-		if l.healthy() && l.Created().After(newest[l.Info().CandidateID]) {
-			newest[l.Info().CandidateID] = l.Created()
-		}
-	}
+	newest := e.newestLocked()
 	var best, preferred, current *Link
 	var bestRTT float64
 	for id, link := range e.links {
@@ -257,4 +274,15 @@ func (e *Selector) bestLocked(now time.Time) *Link {
 		return current
 	}
 	return best
+}
+
+// newestLocked is when each candidate's newest healthy Link started.
+func (e *Selector) newestLocked() map[string]time.Time {
+	newest := map[string]time.Time{}
+	for _, l := range e.links {
+		if l.healthy() && l.Created().After(newest[l.Info().CandidateID]) {
+			newest[l.Info().CandidateID] = l.Created()
+		}
+	}
+	return newest
 }

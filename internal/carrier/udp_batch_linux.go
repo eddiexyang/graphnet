@@ -214,7 +214,7 @@ func (d *Datagram) SendBatchParts(ctx context.Context, payloads, tails [][]byte)
 				sent = 0
 				continue
 			}
-			return ctxError(ctx, err)
+			return d.noteSend(ctxError(ctx, err))
 		}
 		if n <= 0 {
 			return io.ErrNoProgress

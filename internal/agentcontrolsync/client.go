@@ -524,8 +524,10 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 	var previous model.AgentReport
 	var lastReport time.Time
 	settling := false
-	// The installed routes go to the controller once per route change.
+	// The installed routes go to the controller once per route change, and
+	// the events after sentEvents with the next full report.
 	sentRoutes := ""
+	var sentEvents uint64
 	// Publish discovery once per connection, including an intentionally empty set.
 	if err := c.sendEndpoints(ctx, conn); err != nil {
 		conn.CloseNow()
@@ -577,7 +579,8 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 		if conn.Subprotocol() == model.DeltaSubprotocol {
 			comparison.AppliedRevision = report.AppliedRevision
 		}
-		changed := reportChanged(comparison, report)
+		events := c.reconcile.Events(sentEvents)
+		changed := reportChanged(comparison, report) || len(events) > 0
 		if conn.Subprotocol() == model.DeltaSubprotocol && previous.Version != "" && !changed && !settling && time.Since(lastReport) < idleReportInterval {
 			if report.ConfigError == "" && (force || previous.AppliedRevision != report.AppliedRevision) {
 				writeCtx, stop := context.WithTimeout(ctx, 10*time.Second)
@@ -598,6 +601,7 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 			continue
 		}
 		out, sent := routedReport(report, routes, sentRoutes)
+		out.Events = events
 		writeCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 		err := wsjson.Write(writeCtx, conn, model.ControlMessage{Type: "ack", Report: &out})
 		stop()
@@ -607,6 +611,9 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 			return err
 		}
 		sentRoutes = sent
+		if len(events) > 0 {
+			sentEvents = events[len(events)-1].Seq
+		}
 		previous, lastReport = report, time.Now()
 		settling = changed
 	}

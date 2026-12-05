@@ -7,8 +7,9 @@ export type ConnectionEnd = {
   report?: Report
 }
 
-// A Session ID is shared by both ends; counters remain separate observations of
+// A Link ID is shared by both ends; counters remain separate observations of
 // the same traffic and must never be summed as two independent connections.
+// A Link being dialed is reported by its dialer alone.
 export function connectionViews(network: Network, edge: Edge, links: Report[]) {
   const a = network.nodes.find((n) => n.id === edge.a)
   const b = network.nodes.find((n) => n.id === edge.b)
@@ -32,15 +33,19 @@ export function connectionViews(network: Network, edge: Edge, links: Report[]) {
         candidate: first.candidate_id,
         transport: first.transport,
         state:
-          !reports.a || !reports.b
-            ? 'Awaiting peer'
-            : active && healthy
-              ? 'Active'
-              : reports.a.active || reports.b.active
-                ? 'Switching'
-                : healthy
-                  ? 'Standby'
-                  : 'Down',
+          first.state === 'dialing' || first.state === 'handshaking'
+            ? first.state === 'dialing'
+              ? 'Dialing'
+              : 'Handshaking'
+            : !reports.a || !reports.b
+              ? 'Awaiting peer'
+              : active && healthy
+                ? 'Active'
+                : reports.a.active || reports.b.active
+                  ? 'Switching'
+                  : healthy
+                    ? 'Standby'
+                    : 'Down',
         ends: [
           {
             name: a?.name ?? 'A',

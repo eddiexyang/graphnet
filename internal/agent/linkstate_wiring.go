@@ -11,7 +11,7 @@ import (
 // newLinkState routes from advertisements exchanged with neighbours, so
 // forwarding keeps converging whether or not the controller is reachable.
 func (r *DataPlane) newLinkState() *linkstate.Engine {
-	r.damper = linkstate.NewEdgeDamper()
+	r.damper = linkstate.NewEdgeDamper(r.events.Add)
 	return linkstate.New(linkstate.Callbacks{
 		Identity: r.identity,
 		Send: func(network, peer model.ID, raw []byte) bool {

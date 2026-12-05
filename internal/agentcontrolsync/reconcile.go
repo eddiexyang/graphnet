@@ -25,6 +25,8 @@ type Runtime interface {
 	Report() []model.LinkStatus
 	LinkStateReport() *model.LinkStateReport
 	Counters() map[string]uint64
+	// Events returns the kept events numbered after seq, oldest first.
+	Events(seq uint64) []model.AgentEvent
 	// Health reports a runtime failure that the Agent's report carries.
 	Health() error
 }
@@ -48,6 +50,16 @@ type Reconciler struct {
 	// snapshot was accepted. It came from an earlier controller generation,
 	// so its revision is not reported or compared against the controller's.
 	restored []byte
+}
+
+// Events returns the runtime's events numbered after seq, at most
+// model.MaxReportedEvents of the latest.
+func (r *Reconciler) Events(seq uint64) []model.AgentEvent {
+	events := r.runtime.Events(seq)
+	if len(events) > model.MaxReportedEvents {
+		events = events[len(events)-model.MaxReportedEvents:]
+	}
+	return events
 }
 
 func NewReconciler(cache *Cache, runtime Runtime) *Reconciler {

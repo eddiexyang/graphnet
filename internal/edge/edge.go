@@ -35,14 +35,20 @@ type Edge struct {
 	draining          map[string]time.Time // disallowed Links kept until replaced
 	keepers           map[link.Path]string
 	wg                sync.WaitGroup
+	// observed holds when each reported Link entered its state and when
+	// each candidate went up or down; observedMu guards it.
+	observedMu sync.Mutex
+	observed   observed
 }
 type attempt struct {
-	last      time.Time
-	candidate link.Candidate
-	cancel    context.CancelFunc
-	inflight  bool
-	next      time.Time
-	delay     time.Duration
+	// handshaking is set once the carrier connected.
+	handshaking atomic.Bool
+	last        time.Time
+	candidate   link.Candidate
+	cancel      context.CancelFunc
+	inflight    bool
+	next        time.Time
+	delay       time.Duration
 }
 
 func (m *Manager) newEdge(cfg *policy) *Edge {
@@ -159,6 +165,12 @@ func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, ca
 	options.Windows = caps.windows
 	if h := g.manager.linkStateHandler(); h != nil {
 		options.Failed = h.LinkFailed
+	}
+	options.Record = func(e model.AgentEvent) {
+		if e.Kind == model.EventLinkUp || e.Kind == model.EventLinkDown {
+			g.flapped(candidate.ID, time.Now())
+		}
+		g.manager.recordEvent(e)
 	}
 	l, err := link.New(g.ctx, channel, link.Info{NetworkID: cfg.network, EdgeID: cfg.peer.Edge.ID, PeerID: cfg.peer.Node.ID, CandidateID: candidate.ID, Transport: candidate.Endpoint.Transport}, g.manager.headers, options)
 	if err != nil {

@@ -15,7 +15,7 @@ import {
   connectionConflicts,
   individualConnection,
 } from './groups'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ReactFlow,
   useReactFlow,
@@ -47,6 +47,7 @@ import { planAnchors, groupFrameDimensions } from './edgeGeometry'
 import { planRoutes, planLabels, type LineStyle } from './edgeRouting'
 import { activePath } from './activePath'
 import { ResourceDetails } from './Resources'
+import { EventTimeline, LinkHealth } from './Events'
 import { Badge, Field, NumberInput, useConfirm } from './components'
 import { connectionViews, endpointParts } from './connections'
 import {
@@ -1509,6 +1510,14 @@ export default function Topology({
                 {agentStatus.runtime_error}
               </p>
             )}
+            <FailureCounters counters={agentStatus?.counters} />
+            <h4>Events</h4>
+            <EventTimeline
+              events={(agentStatus?.events ?? []).filter(
+                (e) => !e.network_id || e.network_id === network.id,
+              )}
+              network={network}
+            />
             <h4>Advertised endpoints</h4>
             {agent?.endpoints?.length ? (
               agent.endpoints.map((ep) => (
@@ -1780,7 +1789,7 @@ export default function Topology({
             {connections.map((c) => (
               <div className="link-detail" key={c.id}>
                 <div>
-                  <strong title={c.id}>Session {shortID(c.id)}</strong>
+                  <strong title={c.id}>Link {shortID(c.id)}</strong>
                   <Badge>{!live ? 'Unknown' : c.state}</Badge>
                 </div>
                 {c.ends.map((end, index) => {
@@ -1798,12 +1807,15 @@ export default function Topology({
                         <span>Port {address.port}</span>
                       </div>
                       {end.report ? (
-                        <div className="link-metrics">
-                          <span>{latencyLabel(end.report)} RTT</span>
-                          <span>{(end.report.loss * 100).toFixed(1)}% loss</span>
-                          <span>↓ {bytes(end.report.rx_bytes)}</span>
-                          <span>↑ {bytes(end.report.tx_bytes)}</span>
-                        </div>
+                        <>
+                          <div className="link-metrics">
+                            <span>{latencyLabel(end.report)} RTT</span>
+                            <span>{(end.report.loss * 100).toFixed(1)}% loss</span>
+                            <span>↓ {bytes(end.report.rx_bytes)}</span>
+                            <span>↑ {bytes(end.report.tx_bytes)}</span>
+                          </div>
+                          {live && <LinkHealth report={end.report} />}
+                        </>
                       ) : (
                         <small>Awaiting report</small>
                       )}
@@ -2000,6 +2012,16 @@ export default function Topology({
                 </button>
               ))}
             </div>
+            <h4>Events</h4>
+            <EventTimeline
+              events={network.nodes.flatMap((n) =>
+                (status.get(n.agent_id)?.events ?? [])
+                  .filter((e) => e.network_id === network.id)
+                  .map((e) => ({ ...e, agent: n.agent_id })),
+              )}
+              network={network}
+              agentName={(id) => network.nodes.find((n) => n.agent_id === id)?.name ?? shortID(id)}
+            />
           </>
         )}
         {selection && (
@@ -2034,6 +2056,38 @@ function TCPProxyField({ network, change }: { network: Network; change: (n: Netw
           {blocking.map((e) => `${name(e.a)}–${name(e.b)} (${e.transports.join(', ')})`).join('; ')}
         </small>
       )}
+    </>
+  )
+}
+
+const failureLabels: Record<string, string> = {
+  handshake_failed_unknown_peer: 'Unknown peer',
+  handshake_failed_kex_mismatch: 'Key exchange mismatch',
+  handshake_failed_suite_mismatch: 'Cipher mismatch',
+  handshake_failed_hello_rejected: 'HELLO refused',
+  handshake_failed_replay: 'Replayed handshake',
+  handshake_failed_timeout: 'Handshake timed out',
+  handshake_failed_refused: 'Handshake refused by peer',
+  handshake_failed_undecryptable: 'Undecryptable data',
+  mtu_dropped: 'Packets over the MTU',
+}
+
+// FailureCounters lists the Agent's handshake failures by reason and its
+// packets dropped for the MTU, when any.
+function FailureCounters({ counters }: { counters?: Record<string, number> }) {
+  const shown = Object.entries(failureLabels).filter(([key]) => (counters?.[key] ?? 0) > 0)
+  if (!shown.length) return null
+  return (
+    <>
+      <h4>Failures</h4>
+      <dl className="inspector-summary">
+        {shown.map(([key, label]) => (
+          <Fragment key={key}>
+            <dt>{label}</dt>
+            <dd>{counters![key]}</dd>
+          </Fragment>
+        ))}
+      </dl>
     </>
   )
 }

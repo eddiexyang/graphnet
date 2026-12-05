@@ -11,7 +11,7 @@ func TestEdgeDamping(t *testing.T) {
 	const network, edge = model.ID("n"), model.ID("e")
 	up := map[model.ID]map[model.ID]bool{network: {edge: true}}
 	down := map[model.ID]map[model.ID]bool{}
-	d := NewEdgeDamper()
+	d := NewEdgeDamper(nil)
 	now := time.Unix(1000, 0)
 	reported := func(raw map[model.ID]map[model.ID]bool) bool {
 		return d.Filter(raw, nil, now)[network][edge]
@@ -86,7 +86,7 @@ func TestEdgeDampingGrace(t *testing.T) {
 	const network, edge = model.ID("n"), model.ID("e")
 	up := map[model.ID]map[model.ID]bool{network: {edge: true}}
 	down := map[model.ID]map[model.ID]bool{}
-	d := NewEdgeDamper()
+	d := NewEdgeDamper(nil)
 	now := time.Unix(1000, 0)
 	reported := func(raw map[model.ID]map[model.ID]bool) bool {
 		return d.Filter(raw, nil, now)[network][edge]

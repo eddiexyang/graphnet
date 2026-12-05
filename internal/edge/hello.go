@@ -132,12 +132,20 @@ func exchangeHello(ctx context.Context, channel *link.NoiseChannel, raw []byte, 
 func (m *Manager) authorize(in noise.Initiation) (ed25519.PublicKey, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	known := false
 	for _, g := range m.edges {
 		cfg := g.policy.Load()
 		peerX, err := noise.Ed25519PublicToX25519(cfg.peer.PublicKey)
-		if err == nil && peerX == in.Peer && noiseKEX(cfg.keyExchange) == in.KEX {
+		if err != nil || peerX != in.Peer {
+			continue
+		}
+		if noiseKEX(cfg.keyExchange) == in.KEX {
 			return bytes.Clone(cfg.peer.PublicKey), nil
 		}
+		known = true
 	}
-	return nil, errors.New("unknown peer or key exchange")
+	if known {
+		return nil, errKEXMismatch
+	}
+	return nil, errUnknownPeer
 }

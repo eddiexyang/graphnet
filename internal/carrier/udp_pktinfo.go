@@ -44,6 +44,9 @@ func udpReplyControl(oob []byte, remote netip.AddrPort) []byte {
 	return nil
 }
 
+// messageTooLong reports a datagram the kernel refused for the path's MTU.
+func messageTooLong(err error) bool { return errors.Is(err, syscall.EMSGSIZE) }
+
 func udpReadTruncated(flags int, err error) bool {
 	return flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 || errors.Is(err, syscall.EMSGSIZE)
 }

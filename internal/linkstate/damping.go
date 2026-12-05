@@ -42,11 +42,16 @@ type dampEdge struct {
 
 // EdgeDamper decides which edges with a healthy Link an Agent reports up.
 type EdgeDamper struct {
-	mu    sync.Mutex
-	edges map[dampKey]*dampEdge
+	mu     sync.Mutex
+	edges  map[dampKey]*dampEdge
+	record func(model.AgentEvent)
 }
 
-func NewEdgeDamper() *EdgeDamper { return &EdgeDamper{edges: map[dampKey]*dampEdge{}} }
+// NewEdgeDamper returns a damper that gives record, when not nil, each edge
+// it starts to hold down.
+func NewEdgeDamper(record func(model.AgentEvent)) *EdgeDamper {
+	return &EdgeDamper{edges: map[dampKey]*dampEdge{}, record: record}
+}
 
 func holdFor(failures int) time.Duration {
 	hold := dampHold
@@ -102,6 +107,9 @@ func (d *EdgeDamper) Filter(raw map[model.ID]map[model.ID]bool, grace map[model.
 				out[key.network][key.edge] = true
 			} else if !e.announced {
 				slog.Info("edge held down", "network", key.network, "edge", key.edge, "hold", e.hold.String(), "failures", e.failures)
+				if d.record != nil {
+					d.record(model.AgentEvent{Kind: model.EventEdgeDamped, NetworkID: key.network, EdgeID: key.edge, Reason: e.hold.String()})
+				}
 				e.announced = true
 			}
 			continue

@@ -23,7 +23,7 @@ var layer = map[string]int{
 	"internal/packetbuf": 0, "internal/sockets": 0, "internal/ippkt": 0, "internal/wire": 0,
 	"internal/noise":   1,
 	"internal/carrier": 2,
-	"internal/link":    3, "internal/hop": 3,
+	"internal/link":    3, "internal/hop": 3, "internal/eventlog": 3,
 	"internal/edge": 4, "internal/streamproxy": 4,
 	"internal/forwarding": 5, "internal/routing": 5, "internal/linkstate": 5, "internal/tunnel": 5,
 	"internal/discovery": 5, "internal/gateway": 5, "internal/netstacklink": 5,

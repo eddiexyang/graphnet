@@ -24,7 +24,109 @@ type LinkStatus struct {
 	// counts the Edge's streams, on its active Link.
 	Dropped        uint64 `json:"dropped,omitempty"`
 	StreamSessions uint32 `json:"stream_sessions,omitempty"`
+	// State is where the Link stands in its Edge, since Since. Reason says
+	// why a Link is not selected, is held or failed.
+	State  LinkState  `json:"state,omitempty"`
+	Reason LinkReason `json:"reason,omitzero"`
+	Since  time.Time  `json:"since,omitzero"`
+	// Flaps counts the Link's candidate going up or down within FlapWindow.
+	Flaps     uint32    `json:"flaps,omitempty"`
+	MTUErrors MTUErrors `json:"mtu_errors,omitzero"`
 }
+
+// AttemptLinkID is the LinkID of a candidate being dialed, which has no
+// Link yet; Link IDs are hexadecimal, so the two never collide.
+func AttemptLinkID(candidate string) string { return "attempt:" + candidate }
+
+// FlapWindow is the window LinkStatus.Flaps counts in.
+const FlapWindow = 10 * time.Minute
+
+type LinkState string
+
+const (
+	LinkDialing     LinkState = "dialing"
+	LinkHandshaking LinkState = "handshaking"
+	// LinkProbing has not yet had its full-size probe answered.
+	LinkProbing  LinkState = "probing"
+	LinkHealthy  LinkState = "healthy"
+	LinkSelected LinkState = "selected"
+	// LinkHeld failed but stays open as its Edge's only path.
+	LinkHeld LinkState = "held"
+	// LinkDraining is replaced and finishes what it carries.
+	LinkDraining LinkState = "draining"
+	// LinkRetiring has a replacement or a duplicate and closes.
+	LinkRetiring LinkState = "retiring"
+	LinkFailed   LinkState = "failed"
+)
+
+// LinkReason is a reason code and a short explanation.
+type LinkReason struct {
+	Code   string `json:"code"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// Reason codes of LinkReason.
+const (
+	ReasonHysteresis                 = "hysteresis"
+	ReasonLowerPriority              = "lower_priority"
+	ReasonSizeProbePending           = "size_probe_pending"
+	ReasonSizeProbeFailed            = "size_probe_failed"
+	ReasonPreferredTransportFallback = "preferred_transport_fallback"
+	ReasonTimeout                    = "timeout"
+	ReasonDamped                     = "damped"
+	ReasonPolicyRevoked              = "policy_revoked"
+	ReasonReplaced                   = "replaced"
+	ReasonRenewal                    = "renewal"
+	ReasonDuplicate                  = "duplicate"
+)
+
+// MTUErrors counts a Link's messages too large for the path: refused by the
+// kernel (EMSGSIZE), and QUIC datagrams too large for a packet. Packets over
+// the network's MTU are dropped before a Link is chosen; the Agent counts
+// them as mtu_dropped.
+type MTUErrors struct {
+	MessageSize      uint64    `json:"message_size,omitempty"`
+	DatagramTooLarge uint64    `json:"datagram_too_large,omitempty"`
+	Last             time.Time `json:"last,omitzero"`
+}
+
+// Total is the number of MTU errors of every kind.
+func (m MTUErrors) Total() uint64 { return m.MessageSize + m.DatagramTooLarge }
+
+// AgentEvent is one entry of an Agent's event log, numbered by Seq from the
+// Agent's start.
+type AgentEvent struct {
+	Seq       uint64    `json:"seq"`
+	At        time.Time `json:"at"`
+	Kind      string    `json:"kind"`
+	NetworkID ID        `json:"network_id,omitempty"`
+	EdgeID    ID        `json:"edge_id,omitempty"`
+	LinkID    string    `json:"link_id,omitempty"`
+	Transport Transport `json:"transport,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+}
+
+// Kinds of AgentEvent.
+const (
+	EventLinkUp          = "link_up"
+	EventLinkDown        = "link_down"
+	EventLinkSelected    = "link_selected"
+	EventLinkDeselected  = "link_deselected"
+	EventLinkHeld        = "link_held"
+	EventLinkRecovered   = "link_recovered"
+	EventEdgeDamped      = "edge_damped"
+	EventMTUError        = "mtu_error"
+	EventHandshakeFailed = "handshake_failed"
+	EventRoutes          = "routes"
+)
+
+// MaxReportedEvents bounds the events of one report; the controller keeps
+// MaxRetainedEvents of each Agent.
+const (
+	MaxReportedEvents = 512
+	MaxRetainedEvents = 200
+)
+
 type AgentReport struct {
 	Update          *UpdateStatus  `json:"update,omitempty"`
 	Resources       *ResourceUsage `json:"resources,omitempty"`
@@ -41,6 +143,9 @@ type AgentReport struct {
 	Counters map[string]uint64 `json:"counters,omitempty"`
 	// Capabilities lists configuration features the Agent accepts.
 	Capabilities []string `json:"capabilities,omitempty"`
+	// Events are those since the last report on the connection; the
+	// controller's status holds the latest of them instead.
+	Events []AgentEvent `json:"events,omitempty"`
 }
 
 // CapabilityMultiExit marks Agents that accept a prefix advertised by

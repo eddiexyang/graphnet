@@ -80,6 +80,8 @@ type Manager struct {
 	streamWindow       uint64
 	quicBudget         *quic.StreamReceiveBudget
 	preferredTransport model.Transport
+	record             func(model.AgentEvent)
+	handshakeFailures  handshakeFailures
 	consumingStreams   atomic.Int64
 	stalledBytes       atomic.Int64
 }
@@ -94,6 +96,9 @@ type Options struct {
 	// use only this transport while healthy, falling back to other allowed
 	// transports when all preferred candidates fail and switching back on recovery.
 	PreferredTransport model.Transport
+	// Record takes the Agent's events: Link transitions, MTU errors and
+	// handshake failures. It must not block.
+	Record func(model.AgentEvent)
 }
 
 func New(parent context.Context, identity ed25519.PrivateKey, host string, port uint16, receive Receive, headers link.Headers, opts Options) (*Manager, error) {
@@ -105,8 +110,8 @@ func New(parent context.Context, identity ed25519.PrivateKey, host string, port 
 		quicBudget = quic.NewStreamReceiveBudget(opts.StreamWindow)
 		opts.QUIC.StreamReceiveBudget = quicBudget
 	}
-	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, quicBudget: quicBudget, preferredTransport: opts.PreferredTransport}
-	listener, udp, quicHub, err := listenTransports(parent, host, port, carrier.ListenTCP, carrier.QUICConfig{Identity: m.identity, ResetKey: opts.QUICResetKey, Authorize: m.authorize, Replay: &m.replay, Options: opts.QUIC})
+	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, quicBudget: quicBudget, preferredTransport: opts.PreferredTransport, record: opts.Record}
+	listener, udp, quicHub, err := listenTransports(parent, host, port, carrier.ListenTCP, carrier.QUICConfig{Identity: m.identity, ResetKey: opts.QUICResetKey, Authorize: m.authorize, Replay: &m.replay, Options: opts.QUIC, Refused: func(err error) { m.handshakeFailed(failureReason(err), "", "", model.QUIC) }})
 	if err != nil {
 		return nil, err
 	}
@@ -287,8 +292,9 @@ func (m *Manager) Report() []model.LinkStatus {
 	}
 	m.mu.Unlock()
 	result := []model.LinkStatus{}
+	now := time.Now()
 	for _, g := range edges {
-		links := g.selector.Report()
+		links := g.report(now)
 		streams := uint32(g.mux.streamCount() + g.quicStreamCount())
 		for i := range links {
 			if links[i].Active {
@@ -311,7 +317,9 @@ func (m *Manager) Report() []model.LinkStatus {
 
 // Counters reports data-plane event totals for the Agent's report.
 func (m *Manager) Counters() map[string]uint64 {
-	return map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
+	counters := map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
+	m.handshakeFailures.add(counters)
+	return counters
 }
 
 // NetworkChanged moves every QUIC Link this side dialed to a fresh socket,

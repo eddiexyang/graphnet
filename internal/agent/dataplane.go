@@ -18,6 +18,7 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/edge"
+	"github.com/eddiexyang/graphnet/internal/eventlog"
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/gateway"
 	"github.com/eddiexyang/graphnet/internal/ippkt"
@@ -86,6 +87,10 @@ type DataPlane struct {
 	linkState     *linkstate.Engine
 	damper        *linkstate.EdgeDamper
 	sessions      sessions
+	// events are this Agent's recent events, for its reports.
+	events *eventlog.Log
+	// mtuDropped counts packets over their network's MTU.
+	mtuDropped atomic.Uint64
 }
 
 func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options DataPlaneOptions) (*DataPlane, error) {
@@ -102,7 +107,7 @@ func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options D
 		rand.Read(options.QUICResetKey[:])
 	}
 	ctx, cancel := context.WithCancel(parent)
-	runtime := &DataPlane{identity: append(ed25519.PrivateKey{}, identity...), options: options, ctx: ctx, cancel: cancel, discoveryWake: make(chan struct{}, 1), repairWake: make(chan struct{}, 1)}
+	runtime := &DataPlane{identity: append(ed25519.PrivateKey{}, identity...), options: options, ctx: ctx, cancel: cancel, discoveryWake: make(chan struct{}, 1), repairWake: make(chan struct{}, 1), events: eventlog.New()}
 	runtime.linkState = runtime.newLinkState()
 	runtime.sessions.init()
 	if options.StreamReceiveWindow > 0 {
@@ -219,6 +224,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 				MaxConnectionReceiveWindow: r.options.QUICConnectionReceiveWindow,
 			},
 			QUICResetKey:       r.options.QUICResetKey,
+			Record:             r.events.Add,
 			StreamWindow:       r.options.StreamReceiveWindow,
 			PreferredTransport: r.options.PreferredTransport,
 		})
@@ -238,6 +244,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		return err
 	}
 	router.SetTCPIntercept(r.interceptTCP)
+	router.SetMTUDropped(&r.mtuDropped)
 	router.SetSessionReplay(r.handleReplayRequest)
 	next.router = router
 	for _, network := range snapshot.Networks {
@@ -378,8 +385,22 @@ func (r *DataPlane) Report() []model.LinkStatus {
 	if state == nil {
 		return nil
 	}
-	return state.edges.Report()
+	links := state.edges.Report()
+	// A Link of an edge damping holds down carries nothing routed.
+	held := map[[2]model.ID]linkstate.HeldEdge{}
+	for _, h := range r.damper.Held(time.Now()) {
+		held[[2]model.ID{h.Network, h.Edge}] = h
+	}
+	for i := range links {
+		if h, ok := held[[2]model.ID{links[i].NetworkID, links[i].EdgeID}]; ok && links[i].Active {
+			links[i].Reason = model.LinkReason{Code: model.ReasonDamped, Detail: fmt.Sprintf("held down for %s after %d failures", time.Duration(h.RemainingMS)*time.Millisecond, h.Failures)}
+		}
+	}
+	return links
 }
+
+// Events returns this Agent's kept events numbered after seq.
+func (r *DataPlane) Events(seq uint64) []model.AgentEvent { return r.events.Since(seq) }
 
 // Counters reports data-plane event totals.
 func (r *DataPlane) Counters() map[string]uint64 {
@@ -388,6 +409,7 @@ func (r *DataPlane) Counters() map[string]uint64 {
 		return nil
 	}
 	counters := state.edges.Counters()
+	counters["mtu_dropped"] = r.mtuDropped.Load()
 	for k, v := range r.sessionCounters() {
 		counters[k] = v
 	}

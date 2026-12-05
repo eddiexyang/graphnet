@@ -220,7 +220,7 @@ func (r *Router) TCPOutput(ctx context.Context, networkID model.ID, raw []byte) 
 		return ErrSource
 	}
 	if len(raw) > n.mtu {
-		return ErrMTU
+		return r.oversize()
 	}
 	next, ok := n.next(dest.id, flow)
 	if !ok {

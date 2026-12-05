@@ -2,6 +2,8 @@ package agent
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
 
 	"github.com/eddiexyang/graphnet/internal/linkstate"
 	"github.com/eddiexyang/graphnet/internal/model"
@@ -86,6 +88,7 @@ func (r *DataPlane) applyRoutesLocked(update model.RouteUpdate) error {
 		return err
 	}
 	r.routesChanged()
+	r.recordRoutes(next)
 	// Keep an owned copy for same-revision TUN repair; never recreate peer Links.
 	owned := model.RouteUpdate{Revision: update.Revision, Networks: []model.NetworkRoutes{}}
 	for _, n := range next.Networks {
@@ -93,4 +96,19 @@ func (r *DataPlane) applyRoutesLocked(update model.RouteUpdate) error {
 	}
 	r.lastRoutes = &owned
 	return nil
+}
+
+// recordRoutes records each network whose routes changed.
+func (r *DataPlane) recordRoutes(next model.Snapshot) {
+	previous := map[model.ID][]model.Route{}
+	if r.lastRoutes != nil {
+		for _, n := range r.lastRoutes.Networks {
+			previous[n.ID] = n.Routes
+		}
+	}
+	for _, n := range next.Networks {
+		if !reflect.DeepEqual(previous[n.ID], n.Routes) {
+			r.events.Add(model.AgentEvent{Kind: model.EventRoutes, NetworkID: n.ID, Reason: fmt.Sprintf("%d routes", len(n.Routes))})
+		}
+	}
 }

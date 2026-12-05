@@ -58,6 +58,9 @@ func udpReplyControl(oob []byte, remote netip.AddrPort) []byte {
 	return winsockReplyControl(oob, remote, strconv.IntSize/8)
 }
 
+// messageTooLong reports a datagram the kernel refused for the path's MTU.
+func messageTooLong(err error) bool { return errors.Is(err, windows.WSAEMSGSIZE) }
+
 func udpReadTruncated(flags int, err error) bool {
 	return flags&(windows.MSG_TRUNC|windows.MSG_CTRUNC) != 0 || errors.Is(err, windows.WSAEMSGSIZE)
 }

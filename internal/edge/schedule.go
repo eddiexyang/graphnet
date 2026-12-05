@@ -176,7 +176,7 @@ func (g *Edge) schedule() {
 				defer cancel()
 				defer g.wg.Done()
 				defer func() { <-slots }()
-				err := g.dial(dialCtx, candidate)
+				err := g.dial(dialCtx, candidate, &state.handshaking)
 				g.mu.Lock()
 				defer g.mu.Unlock()
 				state.inflight, state.cancel = false, nil

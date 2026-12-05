@@ -8,22 +8,33 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
-func (g *Edge) dial(ctx context.Context, candidate link.Candidate) error {
-	channel, offered, err := g.connect(ctx, candidate)
+// dial connects to candidate and registers the Link; handshaking is set once
+// the carrier connected.
+func (g *Edge) dial(ctx context.Context, candidate link.Candidate, handshaking *atomic.Bool) error {
+	channel, offered, err := g.connect(ctx, candidate, handshaking)
 	if err != nil {
+		if handshaking.Load() {
+			cfg := g.policy.Load()
+			reason := failRefused
+			if errors.Is(err, context.DeadlineExceeded) {
+				reason = failTimeout
+			}
+			g.manager.handshakeFailed(reason, cfg.network, cfg.peer.Edge.ID, candidate.Endpoint.Transport)
+		}
 		return err
 	}
 	g.register(channel, candidate, offered)
 	return nil
 }
 
-func (g *Edge) connect(ctx context.Context, candidate link.Candidate) (*link.NoiseChannel, linkCaps, error) {
+func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshaking *atomic.Bool) (*link.NoiseChannel, linkCaps, error) {
 	if err := candidate.Endpoint.Validate(); err != nil {
 		return nil, linkCaps{}, err
 	}
@@ -66,6 +77,8 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate) (*link.Noi
 		}
 		raw = conn
 	} else if candidate.Endpoint.Transport == model.QUIC {
+		// QUIC connects and handshakes in one.
+		handshaking.Store(true)
 		conn, err := g.manager.quic.DialAt(ctx, parsed, candidate.Family, target, carrier.QUICDial{Peer: cfg.peer.PublicKey, Suite: noiseSuite(cfg.cipher), KEX: noiseKEX(cfg.keyExchange), MTU: cfg.mtu})
 		if err != nil {
 			return nil, linkCaps{}, err
@@ -91,6 +104,7 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate) (*link.Noi
 		}
 		raw = conn
 	}
+	handshaking.Store(true)
 	var channel *link.NoiseChannel
 	if q, ok := raw.(*carrier.QUIC); ok {
 		channel = link.QUICChannel(q)

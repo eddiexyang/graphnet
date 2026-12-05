@@ -92,6 +92,7 @@ type Router struct {
 	deliverBatch   func(context.Context, model.ID, [][]byte) error
 	sendOwnedBatch func(context.Context, model.ID, model.ID, []*packetbuf.Buffer) error
 	tcpIntercept   atomic.Pointer[TCPIntercept]
+	mtuDropped     atomic.Pointer[atomic.Uint64]
 	sessionReplay  atomic.Pointer[SessionReplayHandler]
 }
 
@@ -132,6 +133,18 @@ func (r *Router) SendSessionReplay(ctx context.Context, networkID, destinationID
 		return err
 	}
 	return r.send(ctx, n.id, nextHop, frame)
+}
+
+// SetMTUDropped installs the counter of packets dropped for exceeding their
+// network's MTU, which outlives the Router.
+func (r *Router) SetMTUDropped(counter *atomic.Uint64) { r.mtuDropped.Store(counter) }
+
+// oversize counts a packet over its network's MTU and returns ErrMTU.
+func (r *Router) oversize() error {
+	if c := r.mtuDropped.Load(); c != nil {
+		c.Add(1)
+	}
+	return ErrMTU
 }
 
 // SetTCPIntercept installs or removes (nil) the transit TCP hook.
@@ -280,7 +293,7 @@ func (r *Router) FromTunnelBatch(ctx context.Context, networkID model.ID, packet
 
 func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*packetbuf.Buffer, model.ID, error) {
 	if len(raw) > n.mtu {
-		return nil, "", ErrMTU
+		return nil, "", r.oversize()
 	}
 	info, err := ippkt.InspectIP(raw)
 	if err != nil {
@@ -403,7 +416,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 		return ErrPeer
 	}
 	if len(raw) > n.mtu {
-		return ErrMTU
+		return r.oversize()
 	}
 	source, ok := n.byNode[p.Source]
 	if !ok || source.id == n.self.ID || !n.mayRelay(peerID, source) {
