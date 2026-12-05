@@ -8,6 +8,12 @@ burst ADDR PORT N SIZE SECONDS  N concurrent echo connections of SIZE bytes,
                                 which must all finish within SECONDS
 stall ADDR PORT SECONDS         send into a connection whose reader stopped
                                 and print the bytes accepted before blocking
+pchurn ADDR PORT N SIZE WORKERS [PAUSE]
+                                churn split over concurrent workers, each
+                                pausing PAUSE seconds between connections;
+                                each failure is printed with its time and error
+phases ADDR PORT N SIZE         time the connect, first echoed byte and end of
+                                N echo connections, and print the medians
 """
 import socket, sys, threading, time, os
 
@@ -125,6 +131,55 @@ def stall(addr, port, seconds):
     time.sleep(3600)
 
 
+def pchurn(addr, port, n, size, workers, pause=0.0):
+    lock = threading.Lock()
+    counts = {"ok": 0, "failed": 0}
+
+    def worker(k):
+        for _ in range(k):
+            time.sleep(pause)
+            try:
+                ok, why = echo_once(addr, port, size), "echo differed"
+            except OSError as e:
+                ok, why = False, repr(e)
+            with lock:
+                counts["ok" if ok else "failed"] += 1
+                if not ok:
+                    print(f"  failure at {time.strftime('%H:%M:%S')}.{int(time.time()*1000)%1000:03d}: {why}", file=sys.stderr, flush=True)
+
+    threads = [threading.Thread(target=worker, args=(n // workers,)) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(f"pchurn n={counts['ok'] + counts['failed']} failed={counts['failed']}")
+    return counts["failed"] == 0
+
+
+def phases(addr, port, n, size):
+    payload = os.urandom(size)
+    times = {"connect": [], "first_byte": [], "eof": []}
+    for _ in range(n):
+        start = time.time()
+        c = socket.create_connection((addr, port), timeout=30)
+        times["connect"].append(time.time() - start)
+        c.sendall(payload)
+        c.shutdown(socket.SHUT_WR)
+        first = c.recv(65536)
+        times["first_byte"].append(time.time() - start)
+        got = len(first)
+        while True:
+            b = c.recv(65536)
+            if not b:
+                break
+            got += len(b)
+        times["eof"].append(time.time() - start)
+        c.close()
+    for k, v in times.items():
+        v.sort()
+        print(f"{k}_ms median={v[len(v)//2]*1000:.1f} p90={v[len(v)*9//10]*1000:.1f}")
+
+
 if __name__ == "__main__":
     mode, args = sys.argv[1], sys.argv[2:]
     if mode == "serve":
@@ -133,5 +188,9 @@ if __name__ == "__main__":
         sys.exit(0 if churn(args[0], int(args[1]), int(args[2]), int(args[3])) else 1)
     elif mode == "burst":
         sys.exit(0 if burst(args[0], int(args[1]), int(args[2]), int(args[3]), float(args[4])) else 1)
+    elif mode == "pchurn":
+        sys.exit(0 if pchurn(args[0], int(args[1]), int(args[2]), int(args[3]), int(args[4]), float(args[5]) if len(args) > 5 else 0.0) else 1)
+    elif mode == "phases":
+        phases(args[0], int(args[1]), int(args[2]), int(args[3]))
     elif mode == "stall":
         stall(args[0], int(args[1]), float(args[2]))
