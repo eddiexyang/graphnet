@@ -1,6 +1,6 @@
 package carrier
 
-import quic "github.com/eddiexyang/quic-go"
+import quic "github.com/eddiexyang/graphnet/internal/quic"
 
 const (
 	DefaultQUICInitialStreamWindow uint64 = 64 << 10

@@ -21,10 +21,10 @@ import (
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/sockets"
 	"github.com/eddiexyang/graphnet/internal/wire"
-	quic "github.com/eddiexyang/quic-go"
-	"github.com/eddiexyang/quic-go/bbr"
-	"github.com/eddiexyang/quic-go/congestion"
-	"github.com/eddiexyang/quic-go/monotime"
+	quic "github.com/eddiexyang/graphnet/internal/quic"
+	"github.com/eddiexyang/graphnet/internal/quic/bbr"
+	"github.com/eddiexyang/graphnet/internal/quic/congestion"
+	"github.com/eddiexyang/graphnet/internal/quic/monotime"
 	"golang.org/x/net/ipv4"
 )
 

@@ -19,7 +19,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	quic "github.com/eddiexyang/quic-go"
+	quic "github.com/eddiexyang/graphnet/internal/quic"
 )
 
 // Receive transfers a packet to the callback. The optional batch callback to
