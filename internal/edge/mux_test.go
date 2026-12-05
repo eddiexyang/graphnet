@@ -165,17 +165,11 @@ var linkOptions = link.Options{Heartbeat: 20 * time.Millisecond, Timeout: 400 * 
 // acceptorStreams.
 func (p *muxPair) connect(t testing.TB, acceptorStreams bool) (*link.Link, *link.Link, *memChannel) {
 	t.Helper()
-	return p.connectWith(t, acceptorStreams, linkOptions)
-}
-
-// connectWith is connect with options for both Links.
-func (p *muxPair) connectWith(t testing.TB, acceptorStreams bool, options link.Options) (*link.Link, *link.Link, *memChannel) {
-	t.Helper()
 	ca, cb := memChannelPair()
 	info := func(peer int) link.Info {
 		return link.Info{NetworkID: testutil.ID(1), EdgeID: testutil.ID(2), PeerID: testutil.ID(peer), CandidateID: ca.id, Transport: model.TCP}
 	}
-	oa, ob := options, options
+	oa, ob := linkOptions, linkOptions
 	if acceptorStreams {
 		oa.Streams, ob.Streams = p.a, p.b
 	}
@@ -508,7 +502,7 @@ func TestMuxSparseACKAndCredit(t *testing.T) {
 		if transfer(p.b, p.a) != 1 || len(s.frames) != 0 {
 			t.Fatal("small unread messages were not acknowledged")
 		}
-		if s.peerLimit != r.consumed+r.window {
+		if s.peerLimit != r.consumed+r.windowLocked() {
 			t.Fatal("unread bytes granted receive credit")
 		}
 		before := s.peerLimit
@@ -855,11 +849,7 @@ func TestMuxLaterStreamIsNotQueuedBehindABacklog(t *testing.T) {
 // bounds their number.
 func TestMuxCarriesManyStreams(t *testing.T) {
 	p := newMuxPair(t)
-	// Setting up thousands of streams at once can hold a heartbeat reply
-	// past the usual test timeout; this test is about the streams.
-	options := linkOptions
-	options.Heartbeat, options.Timeout = 100*time.Millisecond, 5*time.Second
-	p.connectWith(t, true, options)
+	p.connect(t, true)
 	waitFor(t, "streams", p.a.Available)
 	const count = 5000
 	streams := make([]*muxStream, count)

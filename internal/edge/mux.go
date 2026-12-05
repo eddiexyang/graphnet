@@ -90,12 +90,18 @@ type mux struct {
 	waiting int
 	drained chan struct{}
 	// share is each stream's part of the current Link's kernel
-	// receive buffer, split between the streams consuming; maintain sets it.
+	// receive buffer, split between the streams consuming; see shareLocked.
+	// consuming and stalled are what the split counts: the streams consuming
+	// and the credit stopped streams hold. minShare is the lowest share since
+	// shareLocked last applied it to the stopped streams' windows.
 	// receiveWindow replaces the Link's buffer in tests.
 	defaultWindow uint64
 	lastConsuming int64
 	lastStalled   int64
+	consuming     int
+	stalled       uint64
 	share         uint64
+	minShare      uint64
 	receiveWindow func() (int, bool)
 }
 
@@ -108,7 +114,7 @@ func newMux(g *Edge, even bool, handler func(*muxStream)) *mux {
 	if g != nil && g.manager != nil && g.manager.streamWindow > 0 {
 		defWin = max(wire.MuxMaxData, g.manager.streamWindow)
 	}
-	m := &mux{g: g, even: even, handler: handler, ready: map[*link.Link]bool{}, streams: map[uint64]*muxStream{}, queuedStreams: map[*muxStream]bool{}, ended: map[uint64]time.Time{}, drained: make(chan struct{}), defaultWindow: defWin, share: defWin}
+	m := &mux{g: g, even: even, handler: handler, ready: map[*link.Link]bool{}, streams: map[uint64]*muxStream{}, queuedStreams: map[*muxStream]bool{}, ended: map[uint64]time.Time{}, drained: make(chan struct{}), defaultWindow: defWin, share: defWin, minShare: defWin}
 	// The peer's mux can outlive this Agent, retaining live stream IDs and
 	// tombstones across Link reconnections. A fresh random counter origin
 	// avoids deterministic reuse after an Agent restart or Edge recreation.
@@ -178,8 +184,11 @@ func (m *mux) newStreamLocked(id uint64) *muxStream {
 	initial := uint64(muxInitialWindow)
 	s := &muxStream{m: m, id: id, ctx: ctx, cancel: cancel, peerLimit: initial, advertised: initial, window: initial, fresh: true, sendWake: make(chan struct{}, 1), readWake: make(chan struct{}, 1)}
 	m.streams[id] = s
-	// It shares the Link's buffer from its first acknowledgement.
-	m.shareLocked()
+	// It shares the Link's buffer from its first acknowledgement. Only the
+	// count of streams consuming changes, so the split is redone without
+	// visiting every stream.
+	m.consuming++
+	m.splitLocked()
 	return s
 }
 
@@ -388,9 +397,10 @@ func (m *mux) maintain() {
 	m.shareLocked()
 	// ACK receipt independently of application consumption. Small messages
 	// release retransmission storage even when the reader has stopped; only
-	// consumed bytes increase the receive window.
+	// consumed bytes increase the receive window. A session hop also reports
+	// what it delivered.
 	for _, s := range m.streams {
-		if s.received != s.ackReceived || s.consumed+s.windowLocked() > s.advertised || s.session && !s.local && s.delivered != s.ackDelivered {
+		if s.received != s.ackReceived || s.consumed+s.windowLocked() > s.advertised || s.session && s.reportDueLocked() {
 			s.ackDue = true
 			m.enqueueLocked(s)
 			wake = m.current
@@ -407,33 +417,48 @@ func (m *mux) maintain() {
 // stream that stopped consuming keeps the credit it was given, as a connection
 // whose reader stopped keeps its own buffer, and gets no more; it holds none
 // of the Link's buffer, whose bytes it already took. On a Link whose buffer is
-// unknown, each stream has muxWindow.
+// unknown, each stream has muxWindow. It visits every stream, so it runs from
+// maintain; opening and ending streams only change the counts.
 func (m *mux) shareLocked() {
+	m.consuming, m.stalled = 0, 0
+	now := time.Now()
+	for _, s := range m.streams {
+		if s.fresh || s.consumed != s.lastConsumed {
+			s.fresh, s.lastConsumed, s.consuming = false, s.consumed, now
+		}
+		idle := now.Sub(s.consuming) >= muxIdle
+		if idle && !s.idle {
+			// It keeps the window it had while consuming.
+			s.window = m.consumingWindowLocked(s)
+		}
+		s.idle = idle
+		if !idle {
+			m.consuming++
+			continue
+		}
+		committed := uint64(s.recvBytes)
+		if s.advertised > s.consumed {
+			committed = max(committed, s.advertised-s.consumed)
+		}
+		s.committed = committed
+		m.stalled += committed
+	}
+	m.splitLocked()
+	for _, s := range m.streams {
+		if s.idle {
+			s.window = min(s.window, m.minShare)
+		}
+	}
+	m.minShare = m.share
+}
+
+// splitLocked sets share from the counts shareLocked keeps.
+func (m *mux) splitLocked() {
 	budget, known := 0, false
 	if m.receiveWindow != nil {
 		budget, known = m.receiveWindow()
 	} else if m.current != nil {
 		budget, known = m.current.ReceiveWindow()
-	}
-	var consuming []*muxStream
-	var localStalled uint64
-	now := time.Now()
-	for _, s := range m.streams {
-		if s.err != nil {
-			continue
-		}
-		if s.fresh || s.consumed != s.lastConsumed {
-			s.fresh, s.lastConsumed, s.consuming = false, s.consumed, now
-		}
-		if now.Sub(s.consuming) < muxIdle {
-			consuming = append(consuming, s)
-		} else {
-			committed := uint64(s.recvBytes)
-			if s.advertised > s.consumed {
-				committed = max(committed, s.advertised-s.consumed)
-			}
-			localStalled += committed
-		}
 	}
 	defWin := m.defaultWindow
 	if defWin == 0 {
@@ -446,15 +471,15 @@ func (m *mux) shareLocked() {
 			eff = defWin
 		}
 	}
-	divisor := int64(max(1, len(consuming)))
-	totalStalled := localStalled
+	divisor := int64(max(1, m.consuming))
+	totalStalled := m.stalled
 	if m.g != nil && m.g.manager != nil {
 		manager := m.g.manager
-		delta := int64(len(consuming)) - m.lastConsuming
-		m.lastConsuming = int64(len(consuming))
+		delta := int64(m.consuming) - m.lastConsuming
+		m.lastConsuming = int64(m.consuming)
 		muxTotal := manager.consumingStreams.Add(delta)
-		sdelta := int64(localStalled) - m.lastStalled
-		m.lastStalled = int64(localStalled)
+		sdelta := int64(m.stalled) - m.lastStalled
+		m.lastStalled = int64(m.stalled)
 		muxStalled := manager.stalledBytes.Add(sdelta)
 		var qConsuming int64
 		var qStalled uint64
@@ -485,19 +510,23 @@ func (m *mux) shareLocked() {
 		share = max(uint64(muxInitialWindow), avail/uint64(divisor))
 	}
 	m.share = share
-	for _, s := range m.streams {
-		s.window = min(s.window, share)
+	m.minShare = min(m.minShare, share)
+}
+
+// boundedLocked reports whether the mux runs in memory-bounded mode, where
+// a stream's credit grows only as its reader consumes.
+func (m *mux) boundedLocked() bool {
+	return m.defaultWindow > 0 && m.defaultWindow < uint64(muxWindow)
+}
+
+// consumingWindowLocked is the window of a stream that is consuming: its
+// share, which in memory-bounded mode ramps with what the stream consumed, so
+// newly opened or unread streams stay at muxInitialWindow until read.
+func (m *mux) consumingWindowLocked(s *muxStream) uint64 {
+	if m.boundedLocked() {
+		return min(m.share, max(uint64(muxInitialWindow), s.consumed*2))
 	}
-	for _, s := range consuming {
-		if defWin < uint64(muxWindow) {
-			// In memory-bounded mode, ramp credit only as the app actually consumes bytes
-			// so newly opened/unread streams stay at muxInitialWindow until read.
-			ramp := max(uint64(muxInitialWindow), s.consumed*2)
-			s.window = min(share, ramp)
-		} else {
-			s.window = share
-		}
-	}
+	return m.share
 }
 
 func (m *mux) close() {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/link"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // sessionPair opens a stream from a to b and starts both as session hops; b
@@ -160,4 +161,61 @@ func TestMuxSessionAcknowledgesTheEndAtOnce(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// shrinkShare lowers b's share to the least, as many streams opening there
+// do, so reading opens no window past what b already announced.
+func shrinkShare(p *muxPair) {
+	p.b.mu.Lock()
+	p.b.receiveWindow = func() (int, bool) { return wire.MuxMaxData, true }
+	p.b.shareLocked()
+	p.b.mu.Unlock()
+}
+
+// The end that delivers what it reads reports reading up to the FIN at once
+// even when its window shrank meanwhile, so the reading opens no credit: the
+// far end finishes the session on that report alone.
+func TestMuxSessionAcknowledgesTheEndInAShrunkWindow(t *testing.T) {
+	p := newMuxPair(t)
+	s, peer := sessionPair(t, p)
+	payload := bytes.Repeat([]byte("x"), 12<<10)
+	if _, err := s.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	s.CloseWrite()
+	waitFor(t, "the FIN", func() bool {
+		p.b.mu.Lock()
+		defer p.b.mu.Unlock()
+		return peer.finRecv
+	})
+	shrinkShare(p)
+	if raw, err := io.ReadAll(peer); err != nil || !bytes.Equal(raw, payload) {
+		t.Fatal("bytes changed", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for s.PeerDelivered() != 100+uint64(len(payload))+1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("delivered %d, want %d", s.PeerDelivered(), 100+len(payload)+1)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// What it read reaches the far end by the next maintenance even when that
+// opens no credit, so the far end's send buffer drains.
+func TestMuxSessionReportsReadingInAShrunkWindow(t *testing.T) {
+	p := newMuxPair(t)
+	s, peer := sessionPair(t, p)
+	payload := bytes.Repeat([]byte("x"), 12<<10)
+	if _, err := s.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the bytes", func() bool { return peer.Buffered() == len(payload) })
+	p.b.maintain() // acknowledges receipt
+	shrinkShare(p)
+	if _, err := io.ReadFull(peer, make([]byte, len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	p.b.maintain()
+	waitFor(t, "the delivered bytes", func() bool { return s.PeerDelivered() == 100+uint64(len(payload)) })
 }

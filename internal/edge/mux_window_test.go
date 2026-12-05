@@ -146,7 +146,7 @@ func TestMuxStalledStreamKeepsItsShare(t *testing.T) {
 		t.Fatal("the other stream was held up", err)
 	}
 	p.b.mu.Lock()
-	window := r.window
+	window := r.windowLocked()
 	p.b.mu.Unlock()
 	if window != budget {
 		t.Fatalf("the other stream had %d bytes of window, not the Link's %d", window, budget)

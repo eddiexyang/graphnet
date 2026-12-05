@@ -43,15 +43,19 @@ type muxStream struct {
 	received    uint64
 	ackReceived uint64
 	consumed    uint64
+	ackConsumed uint64 // consumed as the last acknowledgement stated
 	advertised  uint64
 	ackDue      bool
 	// peerKnows is set once the peer has this stream: it opened it, it sent
 	// on it, or this side sent it a data frame. An acknowledgement before
 	// then would reach a peer without the stream and be lost.
 	peerKnows bool
-	// The receive window; see mux.shareLocked. Acknowledgements state
-	// consumed, and the peer's state peerConsumed.
+	// The receive window; see mux.shareLocked. A stream consuming has its
+	// share; window is that of a stream that stopped, idle. Acknowledgements
+	// state consumed, and the peer's state peerConsumed.
 	window       uint64
+	idle         bool
+	committed    uint64    // credit an idle stream holds, as shareLocked counted it
 	fresh        bool      // not yet counted by shareLocked
 	lastConsumed uint64    // consumed when shareLocked last saw it change
 	consuming    time.Time // then
@@ -90,10 +94,24 @@ type muxStream struct {
 	progress      time.Time // when sent frames last saw an acknowledgement
 }
 
+// reportDueLocked reports a session hop whose far end has not learned how far
+// this end delivered: what it consumed if it delivers locally, else what the
+// next hop reported. The far end keeps those bytes until it learns, so this
+// is acknowledged even when it opens no window.
+func (s *muxStream) reportDueLocked() bool {
+	if s.local {
+		return s.consumed != s.ackConsumed
+	}
+	return s.delivered != s.ackDelivered
+}
+
 // windowLocked is the bytes past what the stream consumed that it lets the
 // sender send.
 func (s *muxStream) windowLocked() uint64 {
-	return s.window
+	if s.idle {
+		return min(s.window, s.m.minShare)
+	}
+	return s.m.consumingWindowLocked(s)
 }
 
 func (s *muxStream) ackFrameLocked() []byte {
@@ -118,6 +136,7 @@ func (s *muxStream) ackFrameLocked() []byte {
 	}
 	s.advertised = max(s.advertised, limit)
 	s.ackReceived = s.received
+	s.ackConsumed = s.consumed
 	s.ackDue = false
 	return raw
 }
@@ -609,14 +628,15 @@ func (s *muxStream) consume(n int) {
 	m := s.m
 	m.mu.Lock()
 	s.consumed += uint64(n)
-	if m.defaultWindow > 0 && m.defaultWindow < uint64(muxWindow) && s.window < m.share {
+	if s.idle && m.boundedLocked() && s.window < m.share {
 		s.window = min(m.share, max(uint64(muxInitialWindow), s.consumed*2))
 	}
 	var l *link.Link
-	// A session hop that read up to its FIN acknowledges at once: the far end
-	// finishes the session only when it learns that everything was delivered.
+	// A session hop that read up to its FIN acknowledges at once, whether or
+	// not that opens its window: the far end finishes the session only when
+	// it learns that everything was delivered.
 	window := s.windowLocked()
-	if (s.consumed+window > s.advertised && s.consumed+window-s.advertised >= min(muxAckThreshold, window/4) || s.session && s.finRecv && s.consumed == s.finAt && s.consumed+window > s.advertised) && s.err == nil {
+	if (s.consumed+window > s.advertised && s.consumed+window-s.advertised >= min(muxAckThreshold, window/4) || s.session && s.finRecv && s.consumed == s.finAt && s.consumed != s.ackConsumed) && s.err == nil {
 		s.ackDue = true
 		m.enqueueLocked(s)
 		l = m.current
@@ -845,7 +865,7 @@ func (s *muxStream) Close() error {
 			s.failLocked(net.ErrClosed)
 			m.resetLocked(s.id)
 		} else {
-			if s.session && (s.consumed+s.windowLocked() > s.advertised || s.received != s.ackReceived || !s.local && s.delivered != s.ackDelivered) {
+			if s.session && (s.consumed+s.windowLocked() > s.advertised || s.received != s.ackReceived || s.reportDueLocked()) {
 				// The far end learns what this end delivered from this ACK.
 				s.ackDue = true
 				m.enqueueLocked(s)
@@ -898,6 +918,11 @@ func (s *muxStream) failLocked(err error) {
 	}
 	s.frames, s.recv, s.recvBytes = nil, nil, 0
 	s.ackDue = false
+	if s.idle {
+		s.m.stalled -= s.committed
+	} else {
+		s.m.consuming--
+	}
 	delete(s.m.streams, s.id)
 	s.m.endedLocked(s.id)
 	s.cancel()
