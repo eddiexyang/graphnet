@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"net/netip"
 	"slices"
 	"sync/atomic"
@@ -24,7 +23,23 @@ var (
 	ErrPeer        = errors.New("packet arrived from an unconfigured neighbor")
 	ErrUnreachable = errors.New("no route to destination")
 	ErrMTU         = errors.New("packet exceeds network MTU")
+	ErrLoop        = errors.New("route would return the packet to its ingress neighbor")
 )
+
+// dropReasons name the counts of packets from peers that were neither
+// delivered nor forwarded; an oversize packet counts as MTU dropped instead.
+var dropReasons = [...]struct {
+	err  error
+	name string
+}{
+	{ErrNetwork, "network"},
+	{ErrPeer, "peer"},
+	{ErrSource, "source"},
+	{ErrDestination, "destination"},
+	{ErrUnreachable, "unreachable"},
+	{wire.ErrHopLimit, "hop_limit"},
+	{ErrLoop, "loop"},
+}
 
 // TCPIntercept may take a transit TCP packet before it is forwarded. It must
 // copy raw if it keeps it, and return true only when it consumed the packet.
@@ -94,6 +109,33 @@ type Router struct {
 	tcpIntercept   atomic.Pointer[TCPIntercept]
 	mtuDropped     atomic.Pointer[atomic.Uint64]
 	sessionReplay  atomic.Pointer[SessionReplayHandler]
+	// dropped counts packets from peers by dropReasons, and those malformed
+	// or otherwise refused.
+	dropped      [len(dropReasons)]atomic.Uint64
+	droppedOther atomic.Uint64
+}
+
+// Dropped reports the packets from peers that were neither delivered nor
+// forwarded, by reason, as peer_packets_dropped_<reason>.
+func (r *Router) Dropped() map[string]uint64 {
+	counts := map[string]uint64{"peer_packets_dropped_other": r.droppedOther.Load()}
+	for i, reason := range dropReasons {
+		counts["peer_packets_dropped_"+reason.name] = r.dropped[i].Load()
+	}
+	return counts
+}
+
+func (r *Router) countDrop(err error) {
+	if errors.Is(err, ErrMTU) {
+		return
+	}
+	for i, reason := range dropReasons {
+		if errors.Is(err, reason.err) {
+			r.dropped[i].Add(1)
+			return
+		}
+	}
+	r.droppedOther.Add(1)
 }
 
 // SetSessionReplay installs or removes (nil) the handler for KindSessionReplay control frames.
@@ -389,7 +431,10 @@ func (r *Router) FromPeerOwnedBatch(ctx context.Context, peerID model.ID, owners
 	}
 	for i, owner := range owners {
 		current = i
-		result = errors.Join(result, r.fromPeer(ctx, peerID, owner.Data, deliver, forward))
+		if err := r.fromPeer(ctx, peerID, owner.Data, deliver, forward); err != nil {
+			r.countDrop(err)
+			result = errors.Join(result, err)
+		}
 	}
 	flushSend()
 	flushDeliver()
@@ -444,7 +489,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 			return ErrUnreachable
 		}
 		if nextHop == peerID {
-			return fmt.Errorf("route would return packet to ingress neighbor")
+			return ErrLoop
 		}
 		wire.DecrementOverlayHop(frame)
 		forward(n.id, nextHop)
@@ -471,7 +516,7 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 		return ErrUnreachable
 	}
 	if nextHop == peerID {
-		return fmt.Errorf("route would return packet to ingress neighbor")
+		return ErrLoop
 	}
 	// The hop limit ends here before a stream could carry the packet on.
 	if ippkt.IPHopLimit(raw) <= 1 {

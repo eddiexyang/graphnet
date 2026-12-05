@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +33,53 @@ func TestTCPOnAsymmetricEqualCostPaths(t *testing.T) {
 		t.Run(string(carrier), func(t *testing.T) {
 			agents, devices, state := graphAgents(t, carrier, streamOptions{}, 5, 0, asymmetricPaths(func(int) model.Transport { return carrier }))
 			n := state.Networks[0]
+			// Each Agent's next hops toward A and C as they change.
+			var history []string
+			var historyMu sync.Mutex
+			sampled := make(chan struct{})
+			stop := make(chan struct{})
+			go func() {
+				defer close(sampled)
+				last := make([]string, len(agents))
+				start := time.Now()
+				for {
+					for i, agent := range agents {
+						toA, _, _ := agent.state.Load().router.NextHop(n.ID, n.Nodes[0].Address)
+						toC, _, _ := agent.state.Load().router.NextHop(n.ID, n.Nodes[2].Address)
+						if now := fmt.Sprintf("A via %s, C via %s", toA, toC); now != last[i] {
+							last[i] = now
+							historyMu.Lock()
+							history = append(history, fmt.Sprintf("%5dms agent %d: %s", time.Since(start).Milliseconds(), i, now))
+							historyMu.Unlock()
+						}
+					}
+					select {
+					case <-stop:
+						return
+					case <-time.After(50 * time.Millisecond):
+					}
+				}
+			}()
+			t.Cleanup(func() {
+				close(stop)
+				<-sampled
+				if !t.Failed() {
+					return
+				}
+				for _, line := range history {
+					t.Log(line)
+				}
+				// Where each Agent sends toward A and C, and what its Links
+				// carried and dropped.
+				for i, agent := range agents {
+					toA, _, _ := agent.state.Load().router.NextHop(n.ID, n.Nodes[0].Address)
+					toC, _, _ := agent.state.Load().router.NextHop(n.ID, n.Nodes[2].Address)
+					t.Logf("agent %d: toward A %s, toward C %s, counters %v, link state %v", i, toA, toC, agent.Counters(), agent.linkState.Report().Counters)
+					for _, status := range agent.Report() {
+						t.Logf("  edge %s %s %s active=%v healthy=%v loss=%.2f rx=%d tx=%d dropped=%d", status.EdgeID, status.Remote, status.Transport, status.Active, status.Healthy, status.Loss, status.RXBytes, status.TXBytes, status.Dropped)
+					}
+				}
+			})
 			// Link-state routes settle after the Links come up.
 			waitFor(t, 10*time.Second, "A to reach C through B and C to reach A through D", func() bool {
 				forward, _, _ := agents[0].state.Load().router.NextHop(n.ID, n.Nodes[2].Address)

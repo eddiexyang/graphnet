@@ -410,6 +410,9 @@ func (r *DataPlane) Counters() map[string]uint64 {
 	}
 	counters["tcp_access_refused_remote"] = remote
 	counters["tcp_access_refused_local"] = local
+	for k, v := range state.router.Dropped() {
+		counters[k] = v
+	}
 	for k, v := range r.sessionCounters() {
 		counters[k] = v
 	}
