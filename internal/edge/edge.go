@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
@@ -21,20 +22,23 @@ type Edge struct {
 	manager           *Manager
 	policy            atomic.Pointer[policy]
 	selector          *link.Selector
-	ctx               context.Context
-	cancel            context.CancelFunc
-	wake              chan struct{}
-	mu                sync.Mutex
-	links             map[string]*link.Link
-	linkCandidates    map[string]link.Candidate
-	linkSetups        map[string]linkSetup
-	attempts          map[string]*attempt
-	retained          map[string]link.Candidate
-	suppressed        map[string]string
-	retiring          map[string]*retirement
-	draining          map[string]time.Time // disallowed Links kept until replaced
-	keepers           map[link.Path]string
-	wg                sync.WaitGroup
+	// early is a QUIC connection this side dialed that carries packets in
+	// 0-RTT and then 1-RTT datagrams until the Edge has an active Link.
+	early          atomic.Pointer[carrier.QUIC]
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wake           chan struct{}
+	mu             sync.Mutex
+	links          map[string]*link.Link
+	linkCandidates map[string]link.Candidate
+	linkSetups     map[string]linkSetup
+	attempts       map[string]*attempt
+	retained       map[string]link.Candidate
+	suppressed     map[string]string
+	retiring       map[string]*retirement
+	draining       map[string]time.Time // disallowed Links kept until replaced
+	keepers        map[link.Path]string
+	wg             sync.WaitGroup
 	// observed holds when each reported Link entered its state and when
 	// each candidate went up or down; observedMu guards it.
 	observedMu sync.Mutex

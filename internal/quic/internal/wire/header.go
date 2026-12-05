@@ -100,7 +100,7 @@ func Is0RTTPacket(b []byte) bool {
 	version := protocol.Version(binary.BigEndian.Uint32(b[1:5]))
 	//nolint:exhaustive // We only need to test QUIC versions that we support.
 	switch version {
-	case protocol.Version1:
+	case protocol.Version1, protocol.VersionGraphNet:
 		return b[0]>>4&0b11 == 0b01
 	case protocol.Version2:
 		return b[0]>>4&0b11 == 0b10

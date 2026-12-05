@@ -87,6 +87,15 @@ func TestIs0RTT(t *testing.T) {
 		require.False(t, Is0RTTPacket([]byte{zeroRTTHeader[0] | 0x80, 1, 2, 3, 4})) // short header
 		require.True(t, Is0RTTPacket(append(zeroRTTHeader, []byte("foobar")...)))
 	})
+
+	t.Run("GraphNet", func(t *testing.T) {
+		zeroRTTHeader := make([]byte, 5)
+		zeroRTTHeader[0] = 0x80 | 0b01<<4
+		binary.BigEndian.PutUint32(zeroRTTHeader[1:], uint32(protocol.VersionGraphNet))
+		require.True(t, Is0RTTPacket(zeroRTTHeader))
+		zeroRTTHeader[0] = 0x80 | 0b10<<4 // a v2 0-RTT type is a Handshake packet here
+		require.False(t, Is0RTTPacket(zeroRTTHeader))
+	})
 }
 
 func TestParseVersion(t *testing.T) {

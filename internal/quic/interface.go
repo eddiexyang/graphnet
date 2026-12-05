@@ -113,6 +113,9 @@ type NoiseHandshake = handshake.NoiseHandshake
 // NoiseKeys are the traffic secrets of a NoiseHandshake.
 type NoiseKeys = handshake.NoiseKeys
 
+// NoiseEarly lets a NoiseHandshake client send 0-RTT DATAGRAM frames.
+type NoiseEarly = handshake.NoiseEarly
+
 // Config contains all configuration data needed for a QUIC server or client.
 type Config struct {
 	// GetConfigForClient is called for incoming connections.

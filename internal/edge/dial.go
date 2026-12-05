@@ -83,6 +83,15 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshakin
 		if err != nil {
 			return nil, linkSetup{}, err
 		}
+		if conn.Early() {
+			// Packets for the peer go in 0-RTT while the handshake runs,
+			// and on this connection until the Edge has an active Link.
+			g.early.Store(conn)
+			if err := conn.AwaitHandshake(ctx); err != nil {
+				conn.Close()
+				return nil, linkSetup{}, err
+			}
+		}
 		raw = conn
 	} else {
 		if !target.IsValid() {

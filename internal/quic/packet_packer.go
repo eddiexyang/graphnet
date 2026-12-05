@@ -582,7 +582,25 @@ func (p *packetPacker) maybeGetAppDataPacketFor0RTT(sealer sealer, maxSize proto
 
 	hdr := p.getLongHeader(protocol.Encryption0RTT, v)
 	maxPayloadSize := maxSize - hdr.GetLength(v) - protocol.ByteCount(sealer.Overhead())
+	if v == protocol.VersionGraphNet {
+		return hdr, p.datagramFor0RTT(maxPayloadSize, v)
+	}
 	return hdr, p.maybeGetAppDataPacket(maxPayloadSize, false, false, now, v)
+}
+
+// datagramFor0RTT packs the next DATAGRAM frame alone, as 0-RTT under the
+// Noise handshake carries nothing else. One too large for a 0-RTT packet,
+// whose long header leaves less room, waits for 1-RTT.
+func (p *packetPacker) datagramFor0RTT(maxPayloadSize protocol.ByteCount, v protocol.Version) payload {
+	if p.datagramQueue == nil {
+		return payload{}
+	}
+	f := p.datagramQueue.Peek()
+	if f == nil || f.Length(v) > maxPayloadSize {
+		return payload{}
+	}
+	p.datagramQueue.Pop()
+	return payload{frames: []ackhandler.Frame{{Frame: f}}, length: f.Length(v)}
 }
 
 func (p *packetPacker) maybeGetShortHeaderPacket(

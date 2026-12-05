@@ -101,6 +101,27 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 	return nil
 }
 
+// SendEarly sends overlay frames as a Link would, on a dialed QUIC
+// connection whose handshake has not completed: they go in 0-RTT packets.
+// It takes the frames' buffers.
+func SendEarly(ctx context.Context, q *carrier.QUIC, frames []*packetbuf.Buffer) error {
+	defer packetbuf.ReleaseAll(frames)
+	messages := make([][]byte, 0, len(frames))
+	for i, buffer := range frames {
+		frame := buffer.Data
+		if len(frame) <= wire.OverlayHeaderSize || len(frame) > wire.MaxOverlayFrame {
+			return errors.New("invalid overlay frame size")
+		}
+		if wire.OverlayKind(frame) == wire.OverlayIP {
+			frames[i] = ipFrame(frame, frames, i)
+			messages = append(messages, frames[i].Data)
+			continue
+		}
+		messages = append(messages, append([]byte{wire.MsgData}, frame...))
+	}
+	return q.SendBatch(ctx, messages)
+}
+
 // ipFrame replaces the packet header with the two-byte IP message prefix, in
 // place for an owned buffer.
 func ipFrame(frame []byte, owners []*packetbuf.Buffer, i int) *packetbuf.Buffer {

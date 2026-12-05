@@ -41,10 +41,13 @@ type policy struct {
 type Manager struct {
 	// muxResent counts stream frames sent again after a Link change;
 	// stallResets, TCP session hops reset for a stall.
-	muxResent          atomic.Uint64
-	relayForwarded     atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
-	relayCopied        atomic.Uint64 // bytes a relay copied instead
-	stallResets        atomic.Uint64
+	muxResent      atomic.Uint64
+	relayForwarded atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
+	relayCopied    atomic.Uint64 // bytes a relay copied instead
+	stallResets    atomic.Uint64
+	// earlyPackets counts packets sent on a dialed QUIC connection before
+	// its Edge had an active Link: in 0-RTT, then as 1-RTT datagrams.
+	earlyPackets       atomic.Uint64
 	streamHandler      atomic.Pointer[StreamHandler]
 	linkState          atomic.Pointer[LinkStateHandler]
 	headers            link.Headers
@@ -281,6 +284,13 @@ func (m *Manager) SendOwnedBatch(ctx context.Context, network, remote model.ID, 
 		packetbuf.ReleaseAll(frames)
 		return link.ErrUnavailable
 	}
+	if q := g.early.Load(); q != nil {
+		if g.selector.Active() == nil && !q.Closed() {
+			m.earlyPackets.Add(uint64(len(frames)))
+			return link.SendEarly(ctx, q, frames)
+		}
+		g.early.CompareAndSwap(q, nil)
+	}
 	return g.selector.SendOwnedBatch(ctx, frames)
 }
 func (m *Manager) Report() []model.LinkStatus {
@@ -316,7 +326,7 @@ func (m *Manager) Report() []model.LinkStatus {
 
 // Counters reports data-plane event totals for the Agent's report.
 func (m *Manager) Counters() map[string]uint64 {
-	counters := map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
+	counters := map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load(), "quic_early_packets": m.earlyPackets.Load()}
 	m.handshakeFailures.add(counters)
 	return counters
 }

@@ -66,7 +66,7 @@ type baseServer struct {
 	receivedPackets chan receivedPacket
 
 	nextZeroRTTCleanup monotime.Time
-	zeroRTTQueues      map[protocol.ConnectionID]*zeroRTTQueue // only initialized if acceptEarlyConns == true
+	zeroRTTQueues      map[protocol.ConnectionID]*zeroRTTQueue // only initialized if the server takes 0-RTT
 
 	connContext func(context.Context, *ClientInfo) (context.Context, error)
 
@@ -280,7 +280,10 @@ func newServer(
 		disableVersionNegotiation: disableVersionNegotiation,
 		onClose:                   onClose,
 	}
-	if acceptEarly {
+	// A server that takes 0-RTT keeps 0-RTT packets that come before the
+	// Initial that opens their connection, whether or not it hands out
+	// connections before their handshake completes.
+	if acceptEarly || config.Allow0RTT {
 		s.zeroRTTQueues = map[protocol.ConnectionID]*zeroRTTQueue{}
 	}
 	go s.run()
@@ -468,7 +471,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 	}
 
 	if wire.Is0RTTPacket(p.data) {
-		if !s.acceptEarlyConns {
+		if s.zeroRTTQueues == nil {
 			if s.qlogger != nil {
 				s.qlogger.RecordEvent(qlog.PacketDropped{
 					Header: qlog.PacketHeader{

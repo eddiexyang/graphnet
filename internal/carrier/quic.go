@@ -2,6 +2,7 @@ package carrier
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -83,18 +84,22 @@ func SetQUICMTU(mtu int) { quic.SetMaxPacketSize(mtu + QUICOverhead) }
 // messages travel on stream 0 as [length 2][message], IP and DATA messages
 // in DATAGRAM frames; other streams carry per-hop byte streams.
 type QUIC struct {
-	conn     *quic.Conn
-	stream   *quic.Stream
-	keys     noise.Result
-	peer     ed25519.PublicKey
-	sendMu   sync.Mutex
-	sendBuf  []byte
-	received chan *packetbuf.Buffer
-	done     chan struct{}
-	errOnce  sync.Once
-	err      error
-	wg       sync.WaitGroup
-	mtu      mtuCounter
+	conn   *quic.Conn
+	stream *quic.Stream
+	keys   noise.Result
+	peer   ed25519.PublicKey
+	// initiator is a dialer's handshake, which fills keys once complete;
+	// early is set while it may send 0-RTT datagrams before that.
+	initiator *quicInitiator
+	early     bool
+	sendMu    sync.Mutex
+	sendBuf   []byte
+	received  chan *packetbuf.Buffer
+	done      chan struct{}
+	errOnce   sync.Once
+	err       error
+	wg        sync.WaitGroup
+	mtu       mtuCounter
 	// hub is the dialer's; migrated are the transports of the sockets the
 	// connection migrated to, which close with it.
 	hub       *QUICHub
@@ -113,8 +118,34 @@ func newQUIC(conn *quic.Conn, stream *quic.Stream, keys noise.Result, peer ed255
 
 func (q *QUIC) MTUErrors() MTUErrors { return q.mtu.errors() }
 
-// Keys are the handshake's result: the Link ID and suite.
+// Keys are the handshake's result: the Link ID and suite. A dialer that
+// sends 0-RTT data has them once AwaitHandshake returns.
 func (q *QUIC) Keys() noise.Result { return q.keys }
+
+// Early reports a dialed connection that sends datagrams before its
+// handshake completes: IP and DATA messages sent now go in 0-RTT packets,
+// keyed without forward secrecy and replayable within the handshake's replay
+// window, as the design allows for x25519 alone.
+func (q *QUIC) Early() bool { return q.early }
+
+// Closed reports a connection that ended.
+func (q *QUIC) Closed() bool { return q.conn.Context().Err() != nil }
+
+// AwaitHandshake waits until the handshake completes, then fills Keys.
+func (q *QUIC) AwaitHandshake(ctx context.Context) error {
+	select {
+	case <-q.conn.HandshakeComplete():
+	case <-q.conn.Context().Done():
+		return context.Cause(q.conn.Context())
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if q.initiator != nil {
+		q.keys = q.initiator.keys
+		q.hub.remember(q.peer, q.keys.PeerParameters)
+	}
+	return nil
+}
 
 // Peer is the authenticated identity of the other side.
 func (q *QUIC) Peer() ed25519.PublicKey { return q.peer }
@@ -338,8 +369,8 @@ type quicResponder struct {
 	peer ed25519.PublicKey
 }
 
-func (*quicResponder) ClientMessage([]byte) ([]byte, error) {
-	return nil, errors.New("a server sends no client message")
+func (*quicResponder) ClientMessage([]byte) ([]byte, *quic.NoiseEarly, error) {
+	return nil, nil, errors.New("a server sends no client message")
 }
 
 func (*quicResponder) ReadServerMessage([]byte) (quic.NoiseKeys, []byte, bool, error) {
@@ -376,27 +407,35 @@ func (r *quicResponder) Respond(data, params []byte) ([]byte, quic.NoiseKeys, []
 		return nil, quic.NoiseKeys{}, nil, false, err
 	}
 	r.keys, r.peer = keys, peer
-	return msg2, quic.NoiseKeys{Suite: uint8(keys.Suite), Client: keys.Receive, Server: keys.Send}, keys.PeerParameters, true, nil
+	return msg2, quic.NoiseKeys{Suite: uint8(keys.Suite), Client: keys.Receive, Server: keys.Send, Early: keys.ZeroRTT}, keys.PeerParameters, true, nil
 }
 
-// quicInitiator is a client's side of the handshake.
+// quicInitiator is a client's side of the handshake. serverParams are the
+// transport parameters the server stated last time, if remembered.
 type quicInitiator struct {
-	cfg       noise.InitiatorConfig
-	initiator *noise.Initiator
-	keys      noise.Result
+	cfg          noise.InitiatorConfig
+	serverParams []byte
+	initiator    *noise.Initiator
+	keys         noise.Result
 }
 
-func (i *quicInitiator) ClientMessage(params []byte) ([]byte, error) {
+// ClientMessage offers 0-RTT when the exchange is x25519 and the server's
+// parameters are remembered.
+func (i *quicInitiator) ClientMessage(params []byte) ([]byte, *quic.NoiseEarly, error) {
 	i.cfg.Parameters = params
 	var err error
 	if i.initiator, err = noise.NewInitiator(i.cfg); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	msg1, err := i.initiator.Message1()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return append([]byte{byte(i.cfg.Suite)}, msg1...), nil
+	var early *quic.NoiseEarly
+	if secret := i.initiator.ZeroRTT(); secret != nil && i.serverParams != nil {
+		early = &quic.NoiseEarly{Suite: uint8(i.cfg.Suite), Secret: secret, ServerParams: i.serverParams}
+	}
+	return append([]byte{byte(i.cfg.Suite)}, msg1...), early, nil
 }
 
 // ReadServerMessage waits for more data while message 2 does not open, up
@@ -419,8 +458,12 @@ func (*quicInitiator) Respond([]byte, []byte) ([]byte, quic.NoiseKeys, []byte, b
 
 // QUICHub dials and accepts QUIC Links on a UDP hub's sockets.
 type QUICHub struct {
-	udp       *UDP
-	cfg       QUICConfig
+	udp *UDP
+	cfg QUICConfig
+	// servers holds each server's transport parameters from its last
+	// handshake, by identity, for 0-RTT.
+	serversMu sync.Mutex
+	servers   map[string][]byte
 	engines   map[*net.UDPConn]*quic.Transport
 	sockets   map[*net.UDPConn]*quicSocket
 	listeners []*quic.Listener
@@ -438,6 +481,7 @@ func (h *UDP) EnableQUIC(cfg QUICConfig) (*QUICHub, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	q := &QUICHub{udp: h, cfg: cfg, engines: map[*net.UDPConn]*quic.Transport{}, sockets: map[*net.UDPConn]*quicSocket{}, slots: make(chan struct{}, quicPending), accepted: make(chan *QUIC), cancel: cancel}
 	serverConfig := q.config()
+	serverConfig.Allow0RTT = true
 	serverConfig.NewHandshake = func() quic.NoiseHandshake { return &quicResponder{cfg: &q.cfg} }
 	for _, socket := range h.sockets {
 		setUDPSocketBuffers(socket)
@@ -658,11 +702,21 @@ func (q *QUICHub) DialAt(ctx context.Context, u *url.URL, family int, target net
 
 func (q *QUICHub) dial(ctx context.Context, remote netip.AddrPort, d QUICDial) (*QUIC, error) {
 	initiator := &quicInitiator{cfg: noise.InitiatorConfig{Identity: q.cfg.Identity, Peer: d.Peer, Suite: d.Suite, KEX: d.KEX, Carrier: noise.QUIC}}
+	early := d.KEX == noise.X25519
+	if early {
+		initiator.serverParams = q.remembered(d.Peer)
+		early = initiator.serverParams != nil
+	}
 	config := q.config()
 	config.InitialPacketSize = uint16(d.MTU + QUICOverhead)
 	config.NewHandshake = func() quic.NoiseHandshake { return initiator }
 	engine := q.engines[q.udp.socketFor(remote.Addr())]
-	conn, err := engine.Dial(ctx, net.UDPAddrFromAddrPort(remote), unusedTLS, config)
+	dial := engine.Dial
+	if early {
+		// The connection comes back before its handshake completes.
+		dial = engine.DialEarly
+	}
+	conn, err := dial(ctx, net.UDPAddrFromAddrPort(remote), unusedTLS, config)
 	if err != nil {
 		return nil, err
 	}
@@ -673,8 +727,27 @@ func (q *QUICHub) dial(ctx context.Context, remote netip.AddrPort, d QUICDial) (
 		return nil, err
 	}
 	link := newQUIC(conn, stream, initiator.keys, d.Peer)
-	link.hub = q
+	link.hub, link.initiator, link.early = q, initiator, early
+	if !early {
+		q.remember(d.Peer, initiator.keys.PeerParameters)
+	}
 	return link, nil
+}
+
+// remember keeps a server's transport parameters for its next 0-RTT.
+func (q *QUICHub) remember(peer ed25519.PublicKey, params []byte) {
+	q.serversMu.Lock()
+	defer q.serversMu.Unlock()
+	if q.servers == nil {
+		q.servers = map[string][]byte{}
+	}
+	q.servers[string(peer)] = bytes.Clone(params)
+}
+
+func (q *QUICHub) remembered(peer ed25519.PublicKey) []byte {
+	q.serversMu.Lock()
+	defer q.serversMu.Unlock()
+	return q.servers[string(peer)]
 }
 
 // Migrate moves a dialed connection to a fresh socket, as when the device

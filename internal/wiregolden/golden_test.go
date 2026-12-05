@@ -140,6 +140,9 @@ func carrierHandshake(t testing.TB, carrier noise.Carrier, suite noise.Suite, ke
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !bytes.Equal(i.ZeroRTT(), rr.ZeroRTT) || (kex == noise.X25519) != (len(rr.ZeroRTT) == 32) {
+		t.Fatalf("%s: 0-RTT secrets %x and %x", kex.Name(), i.ZeroRTT(), rr.ZeroRTT)
+	}
 	return msg1, msg2, ir, rr
 }
 
@@ -157,6 +160,9 @@ func TestHandshake(t *testing.T) {
 			s.add(name+"i2r", ir.Send[:])
 			s.add(name+"r2i", rr.Send[:])
 			s.add(name+"link_id", ir.LinkID[:])
+			if kex == noise.X25519 {
+				s.add(name+"0rtt", rr.ZeroRTT)
+			}
 		}
 	}
 	// On QUIC the client's Initial CRYPTO data is its suite and message 1,

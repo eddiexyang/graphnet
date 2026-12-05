@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"io"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -146,4 +147,63 @@ func TestQUICMigrate(t *testing.T) {
 		t.Fatal(err)
 	}
 	receive(t, dialer, 1)
+}
+
+// A dialer that met the server before sends IP messages in 0-RTT with an
+// x25519 exchange, before its handshake completes; the server delivers them
+// once the Link's stream opens. A post-quantum exchange sends nothing early.
+func TestQUICEarlyDatagrams(t *testing.T) {
+	_, identity, _ := ed25519.GenerateKey(nil)
+	_, dialIdentity, _ := ed25519.GenerateKey(nil)
+	public := identity.Public().(ed25519.PublicKey)
+	hub, target := quicHub(t, identity, dialIdentity.Public().(ed25519.PublicKey))
+	client, _ := quicHub(t, dialIdentity, public)
+	SetQUICMTU(1280)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	url := mustURL(t, "quic://"+target.String())
+	dial := func(kex noise.KEX) *QUIC {
+		t.Helper()
+		accepted := make(chan *QUIC, 1)
+		go func() {
+			l, _ := hub.Accept(ctx)
+			accepted <- l
+		}()
+		q, err := client.DialAt(ctx, url, 4, netip.Addr{}, QUICDial{Peer: public, Suite: noise.AES128GCM, KEX: kex, MTU: 1280})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { q.Close() })
+		ip := append([]byte{wire.MsgIP, 64}, bytes.Repeat([]byte{0x45}, 40)...)
+		if err := q.Send(ctx, ip); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.AwaitHandshake(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Send(ctx, []byte{wire.MsgHello}); err != nil {
+			t.Fatal(err)
+		}
+		var acceptor *QUIC
+		select {
+		case acceptor = <-accepted:
+		case <-ctx.Done():
+			t.Fatal("no accepted QUIC Link")
+		}
+		t.Cleanup(func() { acceptor.Close() })
+		got := receive(t, acceptor, 2)
+		if !slices.ContainsFunc(got, func(m []byte) bool { return bytes.Equal(m, ip) }) {
+			t.Fatalf("the IP message sent first did not arrive: %x", got)
+		}
+		return q
+	}
+	if dial(noise.X25519).Early() {
+		t.Fatal("0-RTT with a server never met")
+	}
+	if !dial(noise.X25519).Early() {
+		t.Fatal("no 0-RTT with a server met before")
+	}
+	if dial(noise.X25519MLKEM768).Early() {
+		t.Fatal("0-RTT with a post-quantum exchange")
+	}
 }

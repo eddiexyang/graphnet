@@ -215,7 +215,11 @@ type Conn struct {
 	// pacingDeadline is the time when the next packet should be sent
 	pacingDeadline monotime.Time
 
-	peerParams *wire.TransportParameters
+	// peerParams are the peer's transport parameters: remembered ones while
+	// a client sends 0-RTT data, then those the handshake carried. The
+	// application reads them, opening streams and sending datagrams, while
+	// the handshake replaces them.
+	peerParams atomic.Pointer[wire.TransportParameters]
 
 	timer *time.Timer
 	// keepAlivePingSent stores whether a keep alive PING is in flight.
@@ -802,7 +806,7 @@ func (c *Conn) Context() context.Context {
 }
 
 func (c *Conn) supportsDatagrams() bool {
-	return c.peerParams.MaxDatagramFrameSize > 0
+	return c.peerParams.Load().MaxDatagramFrameSize > 0
 }
 
 // ConnectionState returns basic details about the QUIC connection.
@@ -813,9 +817,9 @@ func (c *Conn) ConnectionState() ConnectionState {
 	cs := c.cryptoStreamHandler.ConnectionState()
 	c.connState.TLS = cs.ConnectionState
 	c.connState.Used0RTT = cs.Used0RTT
-	if c.peerParams != nil {
+	if params := c.peerParams.Load(); params != nil {
 		c.connState.SupportsDatagrams.Remote = c.supportsDatagrams()
-		c.connState.SupportsStreamResetPartialDelivery.Remote = c.peerParams.EnableResetStreamAt
+		c.connState.SupportsStreamResetPartialDelivery.Remote = params.EnableResetStreamAt
 	}
 	c.connState.SupportsDatagrams.Local = c.config.EnableDatagrams
 	c.connState.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
@@ -950,8 +954,8 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	initialPacketSize := c.packetSize()
 	c.sentPacketHandler.MigratedPath(now, initialPacketSize)
 	maxPacketSize := protocol.ByteCount(protocol.PacketBufferSize())
-	if c.peerParams.MaxUDPPayloadSize > 0 && c.peerParams.MaxUDPPayloadSize < maxPacketSize {
-		maxPacketSize = c.peerParams.MaxUDPPayloadSize
+	if peerMax := c.peerParams.Load().MaxUDPPayloadSize; peerMax > 0 && peerMax < maxPacketSize {
+		maxPacketSize = peerMax
 	}
 	c.mtuDiscoverer.Reset(now, initialPacketSize, maxPacketSize)
 	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), packetInfo{}, utils.DefaultLogger) // TODO: find a better way
@@ -1330,8 +1334,8 @@ func (c *Conn) handleShortHeaderPacket(
 	c.pathManager.SwitchToPath(p.remoteAddr)
 	c.sentPacketHandler.MigratedPath(p.rcvTime, c.packetSize())
 	maxPacketSize := protocol.ByteCount(protocol.PacketBufferSize())
-	if c.peerParams.MaxUDPPayloadSize > 0 && c.peerParams.MaxUDPPayloadSize < maxPacketSize {
-		maxPacketSize = c.peerParams.MaxUDPPayloadSize
+	if peerMax := c.peerParams.Load().MaxUDPPayloadSize; peerMax > 0 && peerMax < maxPacketSize {
+		maxPacketSize = peerMax
 	}
 	c.mtuDiscoverer.Reset(p.rcvTime, c.packetSize(), maxPacketSize)
 	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
@@ -1829,6 +1833,13 @@ func (c *Conn) handleFrames(
 			return false, false, nil, err
 		}
 		data = data[l:]
+		if c.noise != nil && encLevel == protocol.Encryption0RTT && !frameType.IsDatagramFrameType() {
+			return false, false, nil, &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				FrameType:    uint64(frameType),
+				ErrorMessage: "0-RTT under the Noise handshake carries DATAGRAM frames alone",
+			}
+		}
 
 		if ackhandler.IsFrameTypeAckEliciting(frameType) {
 			isAckEliciting = true
@@ -2387,7 +2398,7 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 		})
 	}
 
-	c.peerParams = params
+	c.peerParams.Store(params)
 	c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit)
 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
 	c.streamsMap.HandleTransportParameters(params)
@@ -2404,14 +2415,14 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 		}
 	}
 
-	if c.perspective == protocol.PerspectiveClient && c.peerParams != nil && c.ConnectionState().Used0RTT && !params.ValidForUpdate(c.peerParams) {
+	if restored := c.peerParams.Load(); c.perspective == protocol.PerspectiveClient && restored != nil && c.ConnectionState().Used0RTT && !params.ValidForUpdate(restored) {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
 			ErrorMessage: "server sent reduced limits after accepting 0-RTT data",
 		}
 	}
 
-	c.peerParams = params
+	c.peerParams.Store(params)
 	// On the client side we have to wait for handshake completion.
 	// During a 0-RTT connection, we are only allowed to use the new transport parameters for 1-RTT packets.
 	if c.perspective == protocol.PerspectiveServer {
@@ -2454,7 +2465,7 @@ func (c *Conn) checkTransportParameters(params *wire.TransportParameters) error 
 }
 
 func (c *Conn) applyTransportParameters() {
-	params := c.peerParams
+	params := c.peerParams.Load()
 	// Our local idle timeout will always be > 0.
 	c.idleTimeout = c.config.MaxIdleTimeout
 	// If the peer advertised an idle timeout, take the minimum of the values.
@@ -2494,8 +2505,8 @@ func (c *Conn) applyTransportParameters() {
 // client states its packet size as max_udp_payload_size, and the server
 // sends packets of that size.
 func (c *Conn) packetSize() protocol.ByteCount {
-	if c.noise != nil && c.perspective == protocol.PerspectiveServer && c.peerParams != nil && c.peerParams.MaxUDPPayloadSize > 0 {
-		return min(c.peerParams.MaxUDPPayloadSize, protocol.ByteCount(protocol.PacketBufferSize()))
+	if params := c.peerParams.Load(); c.noise != nil && c.perspective == protocol.PerspectiveServer && params != nil && params.MaxUDPPayloadSize > 0 {
+		return min(params.MaxUDPPayloadSize, protocol.ByteCount(protocol.PacketBufferSize()))
 	}
 	return protocol.ByteCount(c.config.InitialPacketSize)
 }
@@ -2997,12 +3008,13 @@ func (c *Conn) OpenUniStreamSync(ctx context.Context) (*SendStream, error) {
 }
 
 func (c *Conn) newFlowController(id protocol.StreamID) *streamFlowController {
-	initialSendWindow := c.peerParams.InitialMaxStreamDataUni
+	params := c.peerParams.Load()
+	initialSendWindow := params.InitialMaxStreamDataUni
 	if protocol.StreamTypeOf(id) == protocol.StreamTypeBidi {
 		if protocol.StreamInitiator(id) == c.perspective {
-			initialSendWindow = c.peerParams.InitialMaxStreamDataBidiRemote
+			initialSendWindow = params.InitialMaxStreamDataBidiRemote
 		} else {
-			initialSendWindow = c.peerParams.InitialMaxStreamDataBidiLocal
+			initialSendWindow = params.InitialMaxStreamDataBidiLocal
 		}
 	}
 	fc := newStreamFlowController(
@@ -3123,10 +3135,11 @@ func (c *Conn) SendDatagram(p []byte) error {
 	}
 
 	f := &wire.DatagramFrame{DataLenPresent: true}
+	peerMax := c.peerParams.Load().MaxDatagramFrameSize
 	// The payload size estimate is conservative.
 	// Under many circumstances we could send a few more bytes.
 	maxDataLen := min(
-		f.MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
+		f.MaxDataLen(peerMax, c.version),
 		protocol.ByteCount(c.maxPayloadSizeEstimate.Load()),
 	)
 	if c.noise != nil {
@@ -3137,7 +3150,7 @@ func (c *Conn) SendDatagram(p []byte) error {
 		f.DataLenPresent = false
 		payload := protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) + 20 - protocol.ByteCount(c.srcConnIDLen) - 4
 		maxDataLen = min(
-			f.MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
+			f.MaxDataLen(peerMax, c.version),
 			f.MaxDataLen(payload, c.version),
 		)
 	}
@@ -3190,7 +3203,7 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	if c.perspective == protocol.PerspectiveServer {
 		return nil, errors.New("server cannot initiate connection migration")
 	}
-	if c.peerParams.DisableActiveMigration {
+	if c.peerParams.Load().DisableActiveMigration {
 		return nil, errors.New("server disabled connection migration")
 	}
 	if err := t.init(false); err != nil {

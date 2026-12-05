@@ -3504,3 +3504,28 @@ func testConnectionDatagrams(t *testing.T, enabled bool) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("bar"), d)
 }
+
+// Under the Noise handshake a 0-RTT packet carries DATAGRAM frames alone;
+// anything else in one is a protocol violation.
+func TestConnectionNoise0RTTCarriesDatagramsAlone(t *testing.T) {
+	config := &Config{DisablePathMTUDiscovery: true, EnableDatagrams: true, NewHandshake: func() NoiseHandshake { return testNoise{} }}
+	datagram, err := (&wire.DatagramFrame{Data: []byte("ip")}).Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	tc := newServerTestConnection(t, nil, config, false)
+	_, _, _, err = tc.conn.handleFrames(datagram, protocol.ConnectionID{}, protocol.Encryption0RTT, nil, monotime.Now())
+	require.NoError(t, err)
+
+	for _, frame := range []wire.Frame{
+		&wire.StreamFrame{StreamID: 0, Data: []byte("hello")},
+		&wire.PingFrame{},
+		&wire.MaxDataFrame{MaximumData: 1 << 20},
+	} {
+		data, err := frame.Append(nil, protocol.Version1)
+		require.NoError(t, err)
+		tc := newServerTestConnection(t, nil, config, false)
+		_, _, _, err = tc.conn.handleFrames(data, protocol.ConnectionID{}, protocol.Encryption0RTT, nil, monotime.Now())
+		var transportErr *qerr.TransportError
+		require.ErrorAs(t, err, &transportErr, "%T", frame)
+		require.Equal(t, qerr.ProtocolViolation, transportErr.ErrorCode, "%T", frame)
+	}
+}

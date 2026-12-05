@@ -10,15 +10,25 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/quic/internal/protocol"
+	"github.com/eddiexyang/graphnet/internal/quic/internal/wire"
 )
 
 // testNoise is a stand-in handshake: each side sends [length 2][params],
 // and the keys are fixed. The server refuses when refuse is set.
-type testNoise struct{ refuse bool }
+// testNoise frames transport parameters as its messages. A client with early
+// offers 0-RTT; a server with early takes it; serverParams, if set, records
+// what the client learned of the server.
+type testNoise struct {
+	refuse       bool
+	early        []byte
+	serverParams *[]byte
+	delay        time.Duration // a server's, before it answers
+}
 
 func framed(params []byte) []byte {
 	return append(binary.BigEndian.AppendUint16(nil, uint16(len(params))), params...)
@@ -33,10 +43,18 @@ func unframed(data []byte) ([]byte, bool) {
 
 var testKeys = NoiseKeys{Suite: 3, Client: [32]byte{1}, Server: [32]byte{2}}
 
-func (testNoise) ClientMessage(params []byte) ([]byte, error) { return framed(params), nil }
+func (n testNoise) ClientMessage(params []byte) ([]byte, *NoiseEarly, error) {
+	if n.early == nil || n.serverParams == nil || *n.serverParams == nil {
+		return framed(params), nil, nil
+	}
+	return framed(params), &NoiseEarly{Suite: testKeys.Suite, Secret: n.early, ServerParams: *n.serverParams}, nil
+}
 
-func (testNoise) ReadServerMessage(data []byte) (NoiseKeys, []byte, bool, error) {
+func (n testNoise) ReadServerMessage(data []byte) (NoiseKeys, []byte, bool, error) {
 	params, ok := unframed(data)
+	if ok && n.serverParams != nil {
+		*n.serverParams = params
+	}
 	return testKeys, params, ok, nil
 }
 
@@ -45,7 +63,10 @@ func (n testNoise) Respond(data, params []byte) ([]byte, NoiseKeys, []byte, bool
 		return nil, NoiseKeys{}, nil, false, errors.New("refused")
 	}
 	peer, ok := unframed(data)
-	return framed(params), testKeys, peer, ok, nil
+	time.Sleep(n.delay)
+	keys := testKeys
+	keys.Early = n.early
+	return framed(params), keys, peer, ok, nil
 }
 
 func noiseConfig(refuse bool) *Config {
@@ -348,5 +369,122 @@ func TestNoiseServerLeavesAmplificationLimit(t *testing.T) {
 	got, err := io.ReadAll(str)
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatal("server data stalled", len(got), err)
+	}
+}
+
+// packetTypes counts the 0-RTT packets in the datagrams a socket reads.
+type packetTypes struct {
+	net.PacketConn
+	mu      sync.Mutex
+	zeroRTT int
+}
+
+func (p *packetTypes) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, addr, err := p.PacketConn.ReadFrom(b)
+	if err == nil {
+		data := b[:n]
+		for len(data) > 0 && wire.IsLongHeaderPacket(data[0]) {
+			hdr, _, rest, err := wire.ParsePacket(data)
+			if err != nil {
+				break
+			}
+			if hdr.Type == protocol.PacketType0RTT {
+				p.mu.Lock()
+				p.zeroRTT++
+				p.mu.Unlock()
+			}
+			data = rest
+		}
+	}
+	return n, addr, err
+}
+
+// A client that remembers the server's transport parameters sends a
+// datagram in 0-RTT, before its handshake completes; the server, which
+// takes 0-RTT, delivers it.
+func TestNoise0RTTDatagram(t *testing.T) {
+	early := bytes.Repeat([]byte{7}, 32)
+	socket, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counted := &packetTypes{PacketConn: socket}
+	serverTransport := &Transport{Conn: counted}
+	defer serverTransport.Close()
+	serverConfig := noiseConfig(false)
+	serverConfig.Allow0RTT = true
+	// The server answers late, so the client sends before its handshake
+	// completes.
+	serverConfig.NewHandshake = func() NoiseHandshake { return testNoise{early: early, delay: 100 * time.Millisecond} }
+	ln, err := serverTransport.Listen(&tls.Config{}, serverConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		for {
+			c, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func() {
+				for {
+					message, err := c.ReceiveDatagram(ctx)
+					if err != nil {
+						return
+					}
+					c.SendDatagram(append([]byte("echo "), message...))
+				}
+			}()
+		}
+	}()
+	clientSocket, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientTransport := &Transport{Conn: clientSocket}
+	defer clientTransport.Close()
+	var serverParams []byte
+	clientConfig := func() *Config {
+		c := noiseConfig(false)
+		c.NewHandshake = func() NoiseHandshake { return testNoise{early: early, serverParams: &serverParams} }
+		return c
+	}
+	first, err := clientTransport.Dial(ctx, ln.Addr(), &tls.Config{}, clientConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.CloseWithError(0, "")
+	if serverParams == nil {
+		t.Fatal("the client learned nothing of the server")
+	}
+	counted.mu.Lock()
+	counted.zeroRTT = 0
+	counted.mu.Unlock()
+
+	conn, err := clientTransport.DialEarly(ctx, ln.Addr(), &tls.Config{}, clientConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "")
+	if err := conn.SendDatagram([]byte("early")); err != nil {
+		t.Fatal(err)
+	}
+	// A stream opened now waits for 1-RTT.
+	stream, err := conn.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.Write([]byte("late"))
+	reply, err := conn.ReceiveDatagram(ctx)
+	if err != nil || string(reply) != "echo early" {
+		t.Fatalf("reply %q, %v", reply, err)
+	}
+	counted.mu.Lock()
+	defer counted.mu.Unlock()
+	if counted.zeroRTT == 0 {
+		t.Fatal("the datagram did not travel in 0-RTT")
 	}
 }
