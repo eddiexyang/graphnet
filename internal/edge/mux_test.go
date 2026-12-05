@@ -1027,7 +1027,7 @@ func TestMuxResumableImmediatelyOnStreamsAvailable(t *testing.T) {
 	}
 }
 
-func TestTCPBackedIgnoresUnhealthyBackupWhenUDPActive(t *testing.T) {
+func TestMuxUnavailableOnBlackholedBackupLink(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	edgeA := link.NewSelector(testutil.ID(3), testutil.ID(4), "")
@@ -1091,9 +1091,6 @@ func TestTCPBackedIgnoresUnhealthyBackupWhenUDPActive(t *testing.T) {
 
 	if g.mux.Available() {
 		t.Fatal("blackholed TCP link became mux.Available")
-	}
-	if g.tcpBacked() {
-		t.Fatal("unhealthy backup TCP link marked Edge tcpBacked while healthy UDP link is active")
 	}
 }
 

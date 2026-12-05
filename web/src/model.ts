@@ -65,6 +65,7 @@ export type Network = {
   edges: Edge[]
   equal_cost_paths?: 'lowest-id' | 'ecmp'
   failover_time_ms?: number
+  tcp_proxy?: boolean
 }
 export type ServerEndpoint = {
   id: string
@@ -320,9 +321,18 @@ export function createEdge(network: Network, a: string, b: string): Edge | undef
     b,
     weight: 10,
     enabled: true,
-    transports: ['udp', 'tcp'],
+    transports: defaultTransports(network),
     methods: { ipv4_direct: true, ipv6_direct: true, hole_punch: false },
   }
+}
+// defaultTransports are a new Edge's: UDP and TCP, or TCP alone where the TCP
+// proxy needs reliable carriers.
+export function defaultTransports(network: Network): Transport[] {
+  return network.tcp_proxy ? ['tcp'] : ['udp', 'tcp']
+}
+// unreliableEdges are the Edges allowing UDP, which keep the TCP proxy off.
+export function unreliableEdges(network: Network): Edge[] {
+  return effectiveEdges(network).filter((e) => e.transports.includes('udp'))
 }
 export function nextAddress(network: Network) {
   try {

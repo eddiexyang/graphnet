@@ -24,18 +24,11 @@ var (
 	ErrPeer        = errors.New("packet arrived from an unconfigured neighbor")
 	ErrUnreachable = errors.New("no route to destination")
 	ErrMTU         = errors.New("packet exceeds network MTU")
-	// ErrTCPOverTCP drops a TCP packet whose next Edge sends on a TCP-backed
-	// Link; its sender receives a reset.
-	ErrTCPOverTCP = errors.New("TCP packet refused: its next Edge carries TCP only as streams")
 )
 
 // TCPIntercept may take a transit TCP packet before it is sent to next. It must
 // copy raw if it keeps it, and return true only when it consumed the packet.
 type TCPIntercept func(network model.ID, raw []byte, next model.ID) bool
-
-// TCPCarrier reports whether the Edge to next sends on a TCP, WS, WSS or gRPC
-// Link, which carries TCP only as streams.
-type TCPCarrier func(network, next model.ID) bool
 
 type Send func(context.Context, model.ID, model.ID, []byte) error
 type Deliver func(context.Context, model.ID, []byte) error
@@ -99,7 +92,6 @@ type Router struct {
 	deliverBatch   func(context.Context, model.ID, [][]byte) error
 	sendOwnedBatch func(context.Context, model.ID, model.ID, []*packetbuf.Buffer) error
 	tcpIntercept   atomic.Pointer[TCPIntercept]
-	tcpCarrier     atomic.Pointer[TCPCarrier]
 	sessionReplay  atomic.Pointer[SessionReplayHandler]
 }
 
@@ -140,48 +132,6 @@ func (r *Router) SendSessionReplay(ctx context.Context, networkID, destinationID
 		return err
 	}
 	return r.send(ctx, n.id, nextHop, frame)
-}
-
-// SetTCPCarrier installs or removes (nil) the check that keeps TCP packets
-// off TCP-backed Links.
-func (r *Router) SetTCPCarrier(carrier TCPCarrier) {
-	if carrier == nil {
-		r.tcpCarrier.Store(nil)
-		return
-	}
-	r.tcpCarrier.Store(&carrier)
-}
-
-func (r *Router) carriesTCP(network, next model.ID) bool {
-	carrier := r.tcpCarrier.Load()
-	return carrier != nil && (*carrier)(network, next)
-}
-
-// refuseTCP drops a TCP packet that would cross a TCP-backed Link and resets
-// its sender, so the connection ends instead of running TCP over TCP: through
-// the local TCP stack when it owns the connection, to the TUN when the sender
-// is local (from is nil), or back toward the source Node from, unless that
-// path also starts on a TCP-backed Link.
-func (r *Router) refuseTCP(ctx context.Context, n *network, raw []byte, from, to *node) error {
-	reset := ippkt.TCPReset(raw)
-	if reset == nil {
-		return ErrTCPOverTCP
-	}
-	if intercept := r.tcpIntercept.Load(); intercept != nil && (*intercept)(n.id, reset, "") {
-		return ErrTCPOverTCP
-	}
-	if from == nil {
-		return errors.Join(ErrTCPOverTCP, r.deliver(ctx, n.id, reset))
-	}
-	next, ok := n.next(from.id, func() uint64 { info, _ := ippkt.InspectIP(reset); return info.Flow })
-	if !ok || r.carriesTCP(n.id, next) {
-		return ErrTCPOverTCP
-	}
-	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: n.id.Wire(), Source: to.wire, Destination: from.wire, HopLimit: wire.DefaultHopLimit}, reset)
-	if err != nil {
-		return errors.Join(ErrTCPOverTCP, err)
-	}
-	return errors.Join(ErrTCPOverTCP, r.send(ctx, n.id, next, frame))
 }
 
 // SetTCPIntercept installs or removes (nil) the transit TCP hook.
@@ -351,9 +301,6 @@ func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*pack
 	if !ok {
 		return nil, "", ErrUnreachable
 	}
-	if ippkt.IsTCP(raw) && r.carriesTCP(n.id, nextHop) {
-		return nil, "", r.refuseTCP(ctx, n, raw, nil, nil)
-	}
 	// Room for the two-byte prefix of a Link's IP message.
 	buffer := packetbuf.GetHeadroom(wire.OverlayHeaderSize+len(raw), 2)
 	frame := buffer.Data[:wire.OverlayHeaderSize+len(raw)]
@@ -519,9 +466,6 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 	}
 	if intercept := r.tcpIntercept.Load(); intercept != nil && ippkt.IsTCP(raw) && (*intercept)(n.id, raw, nextHop) {
 		return nil
-	}
-	if ippkt.IsTCP(raw) && r.carriesTCP(n.id, nextHop) {
-		return r.refuseTCP(ctx, n, raw, source, destination)
 	}
 	wire.DecrementOverlayHop(frame)
 	ippkt.DecrementIPHopLimit(frame[wire.OverlayHeaderSize:])

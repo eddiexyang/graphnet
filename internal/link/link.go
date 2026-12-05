@@ -30,9 +30,6 @@ const (
 
 var ErrQueueFull = errors.New("link packet queue is full")
 
-// ErrTCPOverTCP refuses TCP packets on a TCP, WS, WSS or gRPC Link: TCP
-// crosses those Links only as streams.
-var ErrTCPOverTCP = errors.New("TCP packets are not sent on a TCP-backed Link")
 var ErrUnavailable = errors.New("edge has no healthy link")
 
 type Channel interface {
@@ -204,9 +201,6 @@ type Link struct {
 	linkStateOut    chan []byte
 	linkStateLost   atomic.Uint64
 	networkWire     [16]byte
-	// tcpPackets counts TCP packets refused on a TCP-backed Link: TCP over
-	// TCP, which access TCP termination exists to prevent.
-	tcpPackets atomic.Uint64
 	// Size probe state, guarded by mu. The zero value is a verified Link.
 	unverified   bool
 	sizeNonce    uint64
@@ -385,7 +379,7 @@ func (l *Link) Stats() model.LinkStatus {
 	if address := l.channel.LocalAddr(); address != nil {
 		local = address.String()
 	}
-	return model.LinkStatus{NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, LinkID: l.ID(), CandidateID: l.info.CandidateID, Transport: l.info.Transport, Local: local, ObservedLocal: l.observedLocal, Remote: l.channel.RemoteAddr().String(), Healthy: healthy, Unhealthy: !healthy && l.unhealthyLocked(), RTTMillis: float64(l.rtt) / float64(time.Millisecond), Loss: loss, RXBytes: l.rx.Load(), TXBytes: l.tx.Load(), Dropped: l.dropped.Load(), TCPPackets: l.tcpPackets.Load()}
+	return model.LinkStatus{NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, LinkID: l.ID(), CandidateID: l.info.CandidateID, Transport: l.info.Transport, Local: local, ObservedLocal: l.observedLocal, Remote: l.channel.RemoteAddr().String(), Healthy: healthy, Unhealthy: !healthy && l.unhealthyLocked(), RTTMillis: float64(l.rtt) / float64(time.Millisecond), Loss: loss, RXBytes: l.rx.Load(), TXBytes: l.tx.Load(), Dropped: l.dropped.Load()}
 }
 
 // Migrate moves a QUIC Link this side dialed to a fresh socket, as when the

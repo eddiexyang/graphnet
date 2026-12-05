@@ -12,6 +12,7 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/hop"
+	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -218,9 +219,8 @@ func (r *DataPlane) startIngress(ctx context.Context, request streamproxy.Reques
 }
 
 // openChain opens the next hop of a chain along the current routes and waits
-// for the chain to reach the egress. Toward an Agent without sessions, or an
-// Edge whose Link carries only packets, it fails with ErrLegacy: with no TCP
-// over TCP, the chain cannot continue. An Edge without a Link yet is retried.
+// for the chain to reach the egress. Toward an Agent without sessions it
+// fails with ErrLegacy. An Edge without a Link yet is retried.
 // openChain opens the next hop of a chain and returns it with the offset from
 // which it carries the downstream bytes: the egress's answer to At, or Down.
 func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, upstream model.ID, upstreamHop hop.Hop) (hop.Hop, model.ID, uint64, error) {
@@ -235,12 +235,11 @@ func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, 
 	if local {
 		return nil, "", 0, errors.New("TCP session egress is this Agent")
 	}
-	waitStreams(ctx, state, request.Network, next)
+	if err := state.edges.AwaitStreams(ctx, request.Network, next); err != nil {
+		return nil, "", 0, err
+	}
 	if !state.edges.ResumeAvailable(request.Network, next) {
-		if state.edges.StreamsAvailable(request.Network, next) || state.edges.PacketsOnly(request.Network, next) {
-			return nil, "", 0, streamproxy.ErrLegacy
-		}
-		return nil, "", 0, errNoCarriage
+		return nil, "", 0, streamproxy.ErrLegacy
 	}
 	h, err := state.edges.OpenStream(ctx, request.Network, next)
 	if err != nil {
@@ -296,12 +295,10 @@ func chainAnswer(request streamproxy.Request, from uint64) []byte {
 	return answer
 }
 
-var errNoCarriage = errors.New("the TCP session's next Edge has no Link")
-
 // noRoute reports a path that is missing for now: no route, or no Link on
 // the next Edge.
 func noRoute(err error) bool {
-	return errors.Is(err, streamproxy.ErrNoRoute) || errors.Is(err, forwarding.ErrUnreachable) || errors.Is(err, errNoCarriage)
+	return errors.Is(err, streamproxy.ErrNoRoute) || errors.Is(err, forwarding.ErrUnreachable) || errors.Is(err, link.ErrUnavailable)
 }
 
 func chainStatus(err error) byte {

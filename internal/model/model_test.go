@@ -2,6 +2,7 @@ package model_test
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/eddiexyang/graphnet/internal/model"
@@ -154,5 +155,43 @@ func TestKeyExchangeValidationAndDelta(t *testing.T) {
 	}
 	if delta := model.EndpointDeltaFrom(base, next); delta != nil {
 		t.Fatalf("EndpointDeltaFrom should decline key exchange change, got %+v", delta)
+	}
+}
+
+// The TCP proxy needs every Edge, group Edges included, to allow only
+// reliable carriers; the refusal names every Edge that allows UDP.
+func TestTCPProxyRequiresReliableEdges(t *testing.T) {
+	s := testutil.Topology()
+	n := &s.Networks[0]
+	n.TCPProxy = true
+	err := s.Validate()
+	if err == nil {
+		t.Fatal("the TCP proxy was accepted beside UDP Edges")
+	}
+	for _, e := range n.Edges {
+		if !strings.Contains(err.Error(), string(e.ID)) {
+			t.Fatalf("the refusal does not name Edge %s: %v", e.ID, err)
+		}
+	}
+	for i := range n.Edges {
+		n.Edges[i].Transports = []model.Transport{model.TCP, model.QUIC, model.WS, model.WSS}
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// With the proxy on, UDP cannot be added to an Edge or a group.
+	n.Edges[1].Transports = append(n.Edges[1].Transports, model.UDP)
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), string(n.Edges[1].ID)) || strings.Contains(err.Error(), string(n.Edges[0].ID)) {
+		t.Fatalf("UDP on one Edge: %v", err)
+	}
+	n.Edges[1].Transports = []model.Transport{model.TCP}
+	n.Edges = n.Edges[:1]
+	n.Groups = []model.FullMeshGroup{{ID: testutil.ID(90), Name: "Mesh", Members: []model.ID{n.Nodes[2].ID, n.Nodes[3].ID}, Transports: []model.Transport{model.UDP}, Methods: model.ConnectionMethods{IPv4Direct: true}}}
+	if err := s.Validate(); err == nil {
+		t.Fatal("the TCP proxy was accepted beside a UDP group")
+	}
+	n.TCPProxy = false
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Modal, Field, ErrorBox, NumberInput, useConfirm } from './components'
-import { newID, transports, type Edge, type Network } from './model'
+import { defaultTransports, newID, transports, type Edge, type Network } from './model'
 import {
   coveredEdges,
   internalEdges,
@@ -13,9 +13,11 @@ import {
 export function ConnectionPolicy({
   value,
   change,
+  tcpProxy,
 }: {
   value: Pick<Edge, 'transports' | 'methods'>
   change: (patch: Partial<Pick<Edge, 'transports' | 'methods'>>) => void
+  tcpProxy?: boolean
 }) {
   return (
     <>
@@ -26,6 +28,12 @@ export function ConnectionPolicy({
             <input
               type="checkbox"
               checked={value.transports.includes(t)}
+              disabled={tcpProxy && t === 'udp' && !value.transports.includes(t)}
+              title={
+                tcpProxy && t === 'udp'
+                  ? 'The TCP proxy allows only reliable transports'
+                  : undefined
+              }
               onChange={(e) =>
                 change({
                   transports: e.target.checked
@@ -85,7 +93,7 @@ export default function GroupEditor({
   close: () => void
 }) {
   const defaults = {
-    transports: ['udp', 'tcp'] as Edge['transports'],
+    transports: defaultTransports(network),
     methods: { ipv4_direct: true, ipv6_direct: true, hole_punch: false },
   }
   const [group, setGroup] = useState<FullMeshGroup>(
@@ -335,6 +343,7 @@ export default function GroupEditor({
         )}
         <ConnectionPolicy
           value={value}
+          tcpProxy={network.tcp_proxy}
           change={(patch) =>
             target.kind === 'group'
               ? setGroup({ ...group, ...patch })

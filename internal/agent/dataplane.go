@@ -64,6 +64,8 @@ type runtimeState struct {
 	// selfAddress is this Agent's overlay address per network, for replay
 	// requests of its TCP sessions.
 	selfAddress map[model.ID]netip.Addr
+	// tcpProxy holds the networks that carry TCP as streams.
+	tcpProxy map[model.ID]bool
 }
 
 type DataPlane struct {
@@ -132,7 +134,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	if previous != nil && (previous.snapshot.AgentID != snapshot.AgentID || previous.snapshot.Revision > snapshot.Revision) {
 		return errors.New("runtime identity change or revision rollback")
 	}
-	next := &runtimeState{snapshot: snapshot.Clone(), devices: map[model.ID]*runtimeTunnel{}, tcp: map[model.ID]*runtimeTCP{}, selfAddress: map[model.ID]netip.Addr{}}
+	next := &runtimeState{snapshot: snapshot.Clone(), devices: map[model.ID]*runtimeTunnel{}, tcp: map[model.ID]*runtimeTCP{}, selfAddress: map[model.ID]netip.Addr{}, tcpProxy: map[model.ID]bool{}}
 	for _, network := range snapshot.Networks {
 		next.selfAddress[network.ID] = network.Self.Address
 	}
@@ -236,10 +238,10 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		return err
 	}
 	router.SetTCPIntercept(r.interceptTCP)
-	router.SetTCPCarrier(next.edges.TCPCarrier)
 	router.SetSessionReplay(r.handleReplayRequest)
 	next.router = router
 	for _, network := range snapshot.Networks {
+		next.tcpProxy[network.ID] = network.TCPProxy
 		fingerprint := tcpFingerprint(network)
 		_, offload := next.devices[network.ID].Device.(tunnel.TCPPacketWriter)
 		if previous != nil && previous.tcp[network.ID] != nil && previous.tcp[network.ID].fingerprint == fingerprint && previous.tcp[network.ID].offload == offload {
@@ -542,8 +544,9 @@ func (r *DataPlane) readTunnelPackets(network model.ID, device *runtimeTunnel, b
 		for i := range n {
 			packets[i] = buffers[i][:sizes[i]]
 		}
-		// TCP goes to the local stack when its next Edge carries streams; other
-		// TCP is forwarded as packets. Consecutive datagrams stay batched.
+		// TCP goes to the local stack when the network has the TCP proxy;
+		// otherwise it is forwarded as packets. Consecutive datagrams stay
+		// batched.
 		start := 0
 		for i, raw := range packets[:n] {
 			if !ippkt.IsTCP(raw) {

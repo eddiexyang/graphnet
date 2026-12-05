@@ -5,6 +5,7 @@ const optionalFalseOrZero = new Set([
   'hole_punch_extension',
   'metric',
   'failover_time_ms',
+  'tcp_proxy',
   'preferred_candidate',
   'expires_at',
 ])

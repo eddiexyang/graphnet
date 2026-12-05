@@ -62,6 +62,7 @@ func startClientNetwork(t *testing.T, ctx context.Context, clientKey ed25519.Pri
 	for i := range n.Edges {
 		n.Edges[i].Transports = []model.Transport{carrier}
 	}
+	n.TCPProxy = model.ReliableTransport(carrier)
 	if err := state.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -397,13 +398,6 @@ func TestClientConnectionFollowsRouteChange(t *testing.T) {
 	}
 	if err := <-got; err != nil {
 		t.Fatal(err)
-	}
-	for _, runtime := range append(cn.runtimes, c.runtime) {
-		for _, l := range runtime.Report() {
-			if l.TCPPackets != 0 {
-				t.Fatalf("%d TCP packets on %s Link %s", l.TCPPackets, l.Transport, l.LinkID)
-			}
-		}
 	}
 }
 

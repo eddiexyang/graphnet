@@ -3,7 +3,6 @@ package link
 import (
 	"bytes"
 	"context"
-	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -228,26 +227,21 @@ func TestIPOwnedFramesInPlace(t *testing.T) {
 	}
 }
 
-// A TCP-backed Link counts the TCP packets it is given, which access TCP
-// termination must keep at zero; other packets and datagram Links are not
-// counted.
-func TestTCPBackedLinkRefusesTCPPackets(t *testing.T) {
+// Every Link carries TCP packets, a TCP Link too: without the TCP proxy,
+// TCP crosses as IP packets on any carrier.
+func TestEveryLinkCarriesTCPPackets(t *testing.T) {
 	tcp := make([]byte, 20)
 	tcp[0], tcp[9] = 0x45, 6
 	udp := bytes.Clone(tcp)
 	udp[9] = 17
-	for transport, want := range map[model.Transport]uint64{model.TCP: 1, model.UDP: 0} {
+	for _, transport := range []model.Transport{model.TCP, model.WS, model.QUIC, model.UDP} {
 		l := &Link{ctx: context.Background(), info: Info{Transport: transport}, dataReady: make(chan struct{}, 1)}
 		l.dataGeneration.Store(1)
-		err := l.SendBatch(context.Background(), [][]byte{testFrame(t, tcp), testFrame(t, udp)})
-		if want == 1 && !errors.Is(err, ErrTCPOverTCP) || want == 0 && err != nil {
+		if err := l.SendBatch(context.Background(), [][]byte{testFrame(t, tcp), testFrame(t, udp)}); err != nil {
 			t.Fatalf("%s Link: %v", transport, err)
 		}
-		if got := l.tcpPackets.Load(); got != want {
-			t.Fatalf("%s Link refused %d TCP packets, want %d", transport, got, want)
-		}
-		if queued := uint64(l.dataCount); queued != 2-want {
-			t.Fatalf("%s Link queued %d packets", transport, queued)
+		if l.dataCount != 2 {
+			t.Fatalf("%s Link queued %d packets", transport, l.dataCount)
 		}
 	}
 }

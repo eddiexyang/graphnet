@@ -2,6 +2,7 @@ package edge
 
 import (
 	"context"
+	"time"
 
 	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/link"
@@ -43,91 +44,33 @@ func streamTransport(t model.Transport) bool {
 	return t == model.TCP || t == model.QUIC || t == model.WS || t == model.WSS
 }
 
-// StreamsAvailable reports whether the Edge to remote can carry a new stream.
-func (m *Manager) StreamsAvailable(network, remote model.ID) bool {
+// AwaitStreams waits until the Edge to remote can carry a new stream: while
+// its streams move between Links they have none for a moment. It fails with
+// link.ErrUnavailable at once when the Edge has no Link.
+func (m *Manager) AwaitStreams(ctx context.Context, network, remote model.ID) error {
 	m.mu.Lock()
 	g := m.edges[key{network, remote}]
 	m.mu.Unlock()
-	return g != nil && (g.quicStreamLink() != nil || g.mux.Available())
+	if g == nil {
+		return link.ErrUnavailable
+	}
+	for g.quicStreamLink() == nil && !g.mux.Available() {
+		if !g.hasLink() {
+			return link.ErrUnavailable
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return nil
 }
 
-// StreamCarrier reports whether the Edge to remote carries TCP as streams:
-// its streams have a Link, or are moving between its TCP-backed Links, which
-// never carry TCP as packets.
-func (m *Manager) StreamCarrier(network, remote model.ID) bool {
-	m.mu.Lock()
-	g := m.edges[key{network, remote}]
-	m.mu.Unlock()
-	return g != nil && (g.quicStreamLink() != nil || g.mux.Available() || g.tcpBacked())
-}
-
-// tcpBacked reports whether the Edge carries TCP as streams rather than packets.
-func (g *Edge) tcpBacked() bool {
-	if g.selector.ActiveTCPBacked() {
-		return true
-	}
-	if g.selector.Active() != nil {
-		return false
-	}
+func (g *Edge) hasLink() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, l := range g.links {
-		if l.TCPBacked() {
-			return true
-		}
-	}
-	return false
-}
-
-func (g *Edge) allowsStreamLink() bool {
-	cfg := g.policy.Load()
-	if cfg == nil {
-		return false
-	}
-	for _, t := range cfg.peer.Edge.Transports {
-		if !streamTransport(t) {
-			continue
-		}
-		for _, ep := range cfg.peer.Endpoints {
-			if ep.Transport == t {
-				return true
-			}
-		}
-		for _, ep := range cfg.endpoints {
-			if ep.Transport == t {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// PacketsOnly reports whether the Edge to remote has a selected Link that
-// carries no streams, such as UDP: TCP crosses it only as packets.
-func (m *Manager) PacketsOnly(network, remote model.ID) bool {
-	streamOn := m.streamsEnabled()
-	m.mu.Lock()
-	g := m.edges[key{network, remote}]
-	m.mu.Unlock()
-	if g == nil {
-		return false
-	}
-	if streamOn && g.allowsStreamLink() {
-		return false
-	}
-	return g.selector.Active() != nil && !g.mux.Available() && !g.tcpBacked()
-}
-
-// TCPCarrier reports whether the Edge to remote sends on a TCP, WS, WSS or
-// gRPC Link, which carries TCP only as streams, never as packets.
-func (m *Manager) TCPCarrier(network, remote model.ID) bool {
-	m.mu.Lock()
-	g := m.edges[key{network, remote}]
-	m.mu.Unlock()
-	if g == nil {
-		return false
-	}
-	return g.selector.ActiveTCPBacked()
+	return len(g.links) > 0
 }
 
 // ResumeAvailable reports whether a stream to remote can carry a resumable TCP

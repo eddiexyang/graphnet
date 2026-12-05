@@ -228,7 +228,15 @@ type Network struct {
 	// which traffic leaves a failed Link: a Link times out after half of it,
 	// heartbeats every third of that, and the rest is left to reroute.
 	FailoverTime uint32 `json:"failover_time_ms,omitempty"`
+	// TCPProxy terminates TCP where it enters the Network and carries it to
+	// its exit as a stream on every hop. It requires every Edge to allow
+	// only reliable carriers; when off, TCP crosses as IP packets.
+	TCPProxy bool `json:"tcp_proxy,omitempty"`
 }
+
+// ReliableTransport reports a carrier that delivers in order without loss,
+// which TCPProxy requires of every Edge.
+func ReliableTransport(t Transport) bool { return t != UDP }
 
 type State struct {
 	Schema    int       `json:"schema"`

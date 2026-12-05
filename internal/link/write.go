@@ -6,7 +6,6 @@ import (
 	"net"
 
 	"github.com/eddiexyang/graphnet/internal/carrier"
-	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -38,7 +37,7 @@ func (l *Link) SendOwnedBatch(ctx context.Context, buffers []*packetbuf.Buffer) 
 }
 
 func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf.Buffer) error {
-	accepted, refused, consumed := 0, 0, 0
+	accepted, consumed := 0, 0
 	defer func() {
 		if owners != nil {
 			packetbuf.ReleaseAll(owners[consumed:])
@@ -67,14 +66,6 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 	limit := min(len(frames), len(l.data)-l.dataCount)
 	tcpBacked := l.tcpBacked()
 	for i, frame := range frames[:limit] {
-		if tcpBacked && wire.OverlayKind(frame) == wire.OverlayIP && ippkt.IsTCP(frame[wire.OverlayHeaderSize:]) {
-			l.tcpPackets.Add(1)
-			if owners != nil {
-				owners[i].Release()
-			}
-			refused, consumed = refused+1, i+1
-			continue
-		}
 		size := len(frame) + 1
 		if wire.OverlayKind(frame) == wire.OverlayIP {
 			size = len(frame) - wire.OverlayHeaderSize + 2
@@ -103,12 +94,9 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 	if l.dataCount > 0 {
 		l.notifyData()
 	}
-	if accepted+refused != len(frames) {
-		l.dropped.Add(uint64(len(frames) - accepted - refused))
+	if accepted != len(frames) {
+		l.dropped.Add(uint64(len(frames) - accepted))
 		return ErrQueueFull
-	}
-	if refused > 0 {
-		return ErrTCPOverTCP
 	}
 	return nil
 }
@@ -128,9 +116,6 @@ func ipFrame(frame []byte, owners []*packetbuf.Buffer, i int) *packetbuf.Buffer 
 	copy(buffer.Data[2:], frame[wire.OverlayHeaderSize:])
 	return buffer
 }
-
-// TCPBacked reports a Link over a reliable stream, TCP or QUIC.
-func (l *Link) TCPBacked() bool { return l.tcpBacked() }
 
 func (l *Link) tcpBacked() bool {
 	return l.info.Transport == model.TCP || l.info.Transport == model.QUIC || l.info.Transport == model.WS || l.info.Transport == model.WSS

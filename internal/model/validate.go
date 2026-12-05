@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -297,6 +298,9 @@ func (s State) Validate() error {
 			return err
 		}
 		pairs := map[[2]ID]bool{}
+		if err := n.validateTCPProxy(); err != nil {
+			return err
+		}
 		for _, e := range n.EffectiveEdges() {
 			if err := addID(e.ID); err != nil {
 				return err
@@ -341,4 +345,26 @@ func (s State) Validate() error {
 		}
 	}
 	return nil
+}
+
+// validateTCPProxy refuses the TCP proxy on a Network with an Edge that
+// allows an unreliable carrier, naming every such Edge.
+func (n Network) validateTCPProxy() error {
+	if !n.TCPProxy {
+		return nil
+	}
+	var refused []string
+	for _, e := range n.EffectiveEdges() {
+		if slices.ContainsFunc(e.Transports, func(t Transport) bool { return !ReliableTransport(t) }) {
+			names := make([]string, len(e.Transports))
+			for i, t := range e.Transports {
+				names[i] = string(t)
+			}
+			refused = append(refused, fmt.Sprintf("%s (%s–%s: %s)", e.ID, e.A, e.B, strings.Join(names, ", ")))
+		}
+	}
+	if len(refused) == 0 {
+		return nil
+	}
+	return fmt.Errorf("network %s: the TCP proxy needs every Edge to allow only tcp, ws, wss or quic; these allow udp: %s", n.ID, strings.Join(refused, "; "))
 }

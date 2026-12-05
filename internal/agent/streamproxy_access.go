@@ -115,13 +115,13 @@ func (f *tcpFlows) has(source, destination netip.AddrPort) bool {
 	return false
 }
 
-// captureTCP chooses the carriage per Edge. A connection is terminated here
-// only when the Edge toward its destination carries streams; otherwise its
-// packets are forwarded as they are. next is empty when not yet routed.
+// captureTCP terminates a connection here when its network carries TCP as
+// streams; otherwise its packets are forwarded as they are. next is empty
+// when not yet routed.
 func (r *DataPlane) captureTCP(state *runtimeState, network model.ID, raw []byte, next model.ID) bool {
 	fromTUN := next == ""
 	tcp := state.tcp[network]
-	if tcp == nil {
+	if tcp == nil || !state.tcpProxy[network] {
 		return false
 	}
 	source, destination, flags, ok := ippkt.TCPFlow(raw)
@@ -140,9 +140,6 @@ func (r *DataPlane) captureTCP(state *runtimeState, network model.ID, raw []byte
 			return false
 		}
 		next = hop
-	}
-	if !state.edges.StreamCarrier(network, next) {
-		return false
 	}
 	// A SYN from the local TUN is at its source, which spends no hop in the
 	// packet path; a transit SYN already spent this Node's. Either way the
@@ -308,17 +305,6 @@ func (r *DataPlane) accessPacket(state *runtimeState, ctx context.Context, netwo
 	return state.router.FromTunnel(ctx, network, raw)
 }
 
-// waitStreams waits while the Edge to next carries streams but they are
-// moving between its Links, which leaves them no Link for a moment.
-func waitStreams(ctx context.Context, state *runtimeState, network, next model.ID) {
-	for !state.edges.StreamsAvailable(network, next) && state.edges.StreamCarrier(network, next) && ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-}
-
 // OpenEmbeddedTCP opens a routed byte stream when the first Edge carries
 // streams. A nil stream and nil error leave the connection on the packet path.
 func (r *DataPlane) OpenEmbeddedTCP(ctx context.Context, network model.ID, from, to netip.AddrPort) (streamproxy.Conn, error) {
@@ -329,12 +315,11 @@ func (r *DataPlane) OpenEmbeddedTCP(ctx context.Context, network model.ID, from,
 	if !r.options.Embedded || !from.Addr().IsValid() || state.selfAddress[network] != from.Addr() {
 		return nil, forwarding.ErrSource
 	}
-	next, local, err := state.router.TCPNextHop(network, from, to)
+	_, local, err := state.router.TCPNextHop(network, from, to)
 	// A route can exist before the Link to its next hop is up, and briefly
-	// disappear while link state converges. Until a Link decides the
-	// carriage, a SYN sent as packets would only be lost and retransmitted a
-	// second later: wait for streams or a packet-only Link.
-	for wait := 10 * time.Millisecond; errors.Is(err, forwarding.ErrUnreachable) || err == nil && !local && !state.edges.StreamCarrier(network, next) && !state.edges.PacketsOnly(network, next); wait = min(2*wait, embeddedRetryMin) {
+	// disappear while link state converges; a SYN sent meanwhile would only
+	// be lost and retransmitted a second later.
+	for wait := 10 * time.Millisecond; errors.Is(err, forwarding.ErrUnreachable); wait = min(2*wait, embeddedRetryMin) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -345,9 +330,9 @@ func (r *DataPlane) OpenEmbeddedTCP(ctx context.Context, network model.ID, from,
 		if state = r.state.Load(); state == nil {
 			return nil, net.ErrClosed
 		}
-		next, local, err = state.router.TCPNextHop(network, from, to)
+		_, local, err = state.router.TCPNextHop(network, from, to)
 	}
-	if err != nil || local || !state.edges.StreamCarrier(network, next) {
+	if err != nil || local || !state.tcpProxy[network] {
 		return nil, nil
 	}
 	request, err := tcpRequest(state.router, network, from, to, 0, 0)
@@ -422,15 +407,12 @@ func (r *DataPlane) openTCP(ctx context.Context, request streamproxy.Request, in
 	if err != nil {
 		return nil, r.hopLimit(ctx, state, request, err)
 	}
-	if !local {
-		waitStreams(ctx, state, request.Network, next)
-	}
 	if local && snatDestination(state, request.Network, request.To.Addr()) {
 		return r.dialSNAT(ctx, state, request.Network, request.To)
 	}
-	if local || !state.edges.StreamsAvailable(request.Network, next) {
-		// The connection leaves the stream here: either it is delivered on this
-		// node, or its next Edge forwards packets. The local stack keeps the tuple.
+	if local {
+		// The connection leaves the stream here, delivered on this node. The
+		// local stack keeps the tuple.
 		tcp := state.tcp[request.Network]
 		if tcp == nil {
 			return nil, net.ErrClosed
@@ -442,6 +424,9 @@ func (r *DataPlane) openTCP(ctx context.Context, request streamproxy.Request, in
 			return nil, err
 		}
 		return &flowConn{Conn: conn, done: sync.OnceFunc(func() { tcp.flows.remove(request.From, request.To) })}, nil
+	}
+	if err := state.edges.AwaitStreams(ctx, request.Network, next); err != nil {
+		return nil, err
 	}
 	s, err := state.edges.OpenStream(ctx, request.Network, next)
 	if err != nil {

@@ -226,9 +226,6 @@ func (r *Router) TCPOutput(ctx context.Context, networkID model.ID, raw []byte) 
 	if !ok {
 		return ErrUnreachable
 	}
-	if r.carriesTCP(networkID, next) {
-		return r.refuseTCP(ctx, n, raw, nil, nil)
-	}
 	frame, err := wire.AppendOverlay(nil, wire.OverlayHeader{Network: networkID.Wire(), Source: source.wire, Destination: dest.wire, HopLimit: wire.DefaultHopLimit}, raw)
 	if err != nil {
 		return err

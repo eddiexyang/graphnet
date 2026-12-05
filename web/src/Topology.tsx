@@ -66,6 +66,8 @@ import {
   rate,
   shortID,
   transports,
+  defaultTransports,
+  unreliableEdges,
 } from './model'
 export type Selection =
   { type: 'node' | 'edge'; id: string } | { type: 'path'; id: string; target: string } | null
@@ -362,7 +364,7 @@ export default function Topology({
               group: target,
               weight: 10,
               enabled: true,
-              transports: ['udp', 'tcp'],
+              transports: defaultTransports(network),
               methods: { ipv4_direct: true, ipv6_direct: true, hole_punch: false },
             }
           : {
@@ -371,7 +373,7 @@ export default function Topology({
               group: groups[0].id,
               weight: 10,
               enabled: true,
-              transports: ['udp', 'tcp'],
+              transports: defaultTransports(network),
               methods: { ipv4_direct: true, ipv6_direct: true, hole_punch: false },
             }
       if (
@@ -1092,6 +1094,7 @@ export default function Topology({
                 </Field>
                 <ConnectionPolicy
                   value={scopeLink}
+                  tcpProxy={network.tcp_proxy}
                   change={(patch) => updateGroupLink(scopeLink.id, patch)}
                 />
               </fieldset>
@@ -1581,6 +1584,7 @@ export default function Topology({
               </Field>
               <ConnectionPolicy
                 value={selectedGroupLink}
+                tcpProxy={network.tcp_proxy}
                 change={(patch) => updateGroupLink(selectedGroupLink.id, patch)}
               />
             </fieldset>
@@ -1701,6 +1705,12 @@ export default function Topology({
                       <input
                         type="checkbox"
                         checked={edge.transports.includes(t)}
+                        disabled={network.tcp_proxy && t === 'udp' && !edge.transports.includes(t)}
+                        title={
+                          network.tcp_proxy && t === 'udp'
+                            ? 'The TCP proxy allows only reliable transports'
+                            : undefined
+                        }
                         onChange={(e) =>
                           updateEdge({
                             transports: e.target.checked
@@ -1903,6 +1913,7 @@ export default function Topology({
                   onInvalid={(bad) => markInvalid('network:failover', bad)}
                 />
               </Field>
+              <TCPProxyField network={network} change={change} />
             </fieldset>
             {!!network.groups?.length && (
               <>
@@ -1998,5 +2009,31 @@ export default function Topology({
         )}
       </aside>
     </div>
+  )
+}
+
+// TCPProxyField turns the TCP proxy on or off. It stays off while an Edge
+// allows UDP, and names those Edges.
+function TCPProxyField({ network, change }: { network: Network; change: (n: Network) => void }) {
+  const blocking = network.tcp_proxy ? [] : unreliableEdges(network)
+  const name = (id: string) => network.nodes.find((n) => n.id === id)?.name ?? shortID(id)
+  return (
+    <>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={!!network.tcp_proxy}
+          disabled={blocking.length > 0}
+          onChange={(e) => change({ ...network, tcp_proxy: e.target.checked || undefined })}
+        />
+        TCP proxy: carry TCP as streams from entry to exit
+      </label>
+      {blocking.length > 0 && (
+        <small>
+          Needs every Edge to allow only TCP, QUIC, WS or WSS. These allow UDP:{' '}
+          {blocking.map((e) => `${name(e.a)}–${name(e.b)} (${e.transports.join(', ')})`).join('; ')}
+        </small>
+      )}
+    </>
   )
 }

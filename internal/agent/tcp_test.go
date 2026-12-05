@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/edge"
 	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
@@ -321,6 +322,7 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 	for i := range state.Networks[0].Edges {
 		state.Networks[0].Edges[i].Transports = []model.Transport{carrier}
 	}
+	state.Networks[0].TCPProxy = model.ReliableTransport(carrier)
 	for _, configure := range configure {
 		configure(&state)
 	}
@@ -386,12 +388,8 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 						}
 					}
 					ready = ready && found
-					streams := false
-					for _, transport := range peer.Edge.Transports {
-						streams = streams || streamCarrier(transport)
-					}
-					if streams {
-						ready = ready && current.edges.StreamsAvailable(network.ID, peer.Node.ID)
+					if network.TCPProxy {
+						ready = ready && streamsReady(current.edges, network.ID, peer.Node.ID)
 						if !options.noResume[i] && !noResumeNode[peer.Node.ID] {
 							ready = ready && current.edges.ResumeAvailable(network.ID, peer.Node.ID)
 						}
@@ -411,9 +409,9 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 }
 
 func TestTCPStreamsAcrossGraph(t *testing.T) {
-	for _, carrier := range []model.Transport{model.TCP, model.QUIC} {
+	for _, carrier := range []model.Transport{model.TCP, model.WS, model.QUIC} {
 		t.Run(string(carrier), func(t *testing.T) {
-			agents, devices, state := streamAgents(t, carrier)
+			_, devices, state := streamAgents(t, carrier)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			target := state.Networks[0].Nodes[2].Address
@@ -478,33 +476,21 @@ func TestTCPStreamsAcrossGraph(t *testing.T) {
 			if devices[0].embedded == nil && devices[0].batches.Load() == 0 || devices[2].batches.Load() == 0 {
 				t.Fatal("TCP access bypassed the TUN batch interface")
 			}
-			if streamCarrier(carrier) && devices[2].gsos.Load() == 0 {
+			if model.ReliableTransport(carrier) && devices[2].gsos.Load() == 0 {
 				t.Fatal("native access TCP bypassed host segmentation offload")
 			}
 			if devices[0].embedded == nil && devices[0].readGSOs.Load() == 0 {
 				t.Fatal("native access TCP was split before stack ingress")
 			}
-			assertNoTCPOverTCP(t, agents[:])
 		})
 	}
 }
 
-// assertNoTCPOverTCP fails when any TCP-backed Link carried TCP packets.
-func assertNoTCPOverTCP(t *testing.T, agents []*DataPlane) {
-	t.Helper()
-	for i, agent := range agents {
-		for _, l := range agent.Report() {
-			if l.TCPPackets != 0 {
-				t.Fatalf("agent %d sent %d TCP packets on %s Link %s", i, l.TCPPackets, l.Transport, l.LinkID)
-			}
-		}
-	}
-}
-
-// streamCarrier reports transports whose Links carry streams, TCP and QUIC;
-// UDP is unreliable.
-func streamCarrier(carrier model.Transport) bool {
-	return carrier == model.TCP || carrier == model.QUIC || carrier == model.WS || carrier == model.WSS
+// streamsReady reports that the Edge to peer can carry a new stream now.
+func streamsReady(m *edge.Manager, network, peer model.ID) bool {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return m.AwaitStreams(ctx, network, peer) == nil
 }
 
 // Edges without stream support forward TCP as packets, end to end.

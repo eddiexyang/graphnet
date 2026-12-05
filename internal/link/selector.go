@@ -5,7 +5,6 @@ import (
 	"context"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
@@ -22,9 +21,6 @@ type Selector struct {
 	aliases      map[string]string
 	switched     time.Time
 	selection    *selectionState
-	// activeTCP is whether the selected Link is TCP-backed, read per packet
-	// without the lock.
-	activeTCP atomic.Bool
 }
 
 func newSelector(preferred string) *Selector {
@@ -117,7 +113,6 @@ func (e *Selector) Remove(id string) {
 	}
 	if e.active == id {
 		e.active = ""
-		e.activeTCP.Store(false)
 	}
 }
 func (e *Selector) Send(ctx context.Context, frame []byte) error {
@@ -153,10 +148,6 @@ func (e *Selector) sendLinkLocked() *Link {
 	}
 	return selected
 }
-
-// ActiveTCPBacked reports whether the selected Link is TCP-backed, healthy or
-// not, without taking the Edge lock.
-func (e *Selector) ActiveTCPBacked() bool { return e.activeTCP.Load() }
 
 // Active returns the selected Link while it is healthy or held as the Edge's
 // last path, or nil. Both ends of a coordinated Edge select the same Link.
@@ -219,7 +210,6 @@ func (e *Selector) activateLocked(selected *Link, now time.Time) {
 			old.setActive(false)
 		}
 		e.active, e.switched = id, now
-		e.activeTCP.Store(selected != nil && selected.tcpBacked())
 		if selected != nil {
 			selected.setActive(true)
 		}

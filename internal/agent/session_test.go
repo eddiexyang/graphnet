@@ -9,14 +9,12 @@ import (
 	"log/slog"
 	mrand "math/rand/v2"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/routing"
-	"github.com/eddiexyang/graphnet/internal/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -165,7 +163,6 @@ func TestTCPConnectionIsSession(t *testing.T) {
 			t.Errorf("ingress sessions %d, relayed chains %d", ingressCount(agents[0]), relaying(agents[1]))
 		}
 	})
-	assertNoTCPOverTCP(t, agents)
 }
 
 // A weight change moves an established connection to the new path while both
@@ -179,7 +176,6 @@ func TestTCPSessionFollowsRouteChange(t *testing.T) {
 		applyAll(t, agents, state)
 		waitFor(t, 10*time.Second, "the chain to move to D", func() bool { return relaying(agents[3]) > 0 && relaying(agents[1]) == 0 })
 	})
-	assertNoTCPOverTCP(t, agents)
 	if agents[0].Counters()["session_rebuilds"] == 0 {
 		t.Fatal("no rebuild counted")
 	}
@@ -202,7 +198,6 @@ func TestTCPSessionSurvivesRelayFailure(t *testing.T) {
 		agents[1].Close()
 		waitFor(t, 30*time.Second, "the chain to move to D", func() bool { return relaying(agents[3]) > 0 })
 	})
-	assertNoTCPOverTCP(t, []*DataPlane{agents[0], agents[2], agents[3]})
 }
 
 // The only path's Links fail and come back while the connection is busy; it
@@ -219,7 +214,6 @@ func TestTCPSessionSurvivesLinkFlap(t *testing.T) {
 		}
 		waitFor(t, 20*time.Second, "the chain back through B", func() bool { return relaying(agents[1]) > 0 })
 	})
-	assertNoTCPOverTCP(t, agents)
 }
 
 // Toward an Agent without sessions, as the first hop or the egress, the
@@ -233,7 +227,6 @@ func TestTCPSessionWithoutResume(t *testing.T) {
 					t.Error("a session crossed an Agent without sessions")
 				}
 			})
-			assertNoTCPOverTCP(t, agents)
 		})
 	}
 }
@@ -320,113 +313,6 @@ func TestTCPSessionEndsDuringReroute(t *testing.T) {
 		cancel()
 		time.Sleep(300 * time.Millisecond)
 	}
-	assertNoTCPOverTCP(t, agents)
-}
-
-// When the routes move a session onto a path whose Edge carries only
-// packets, the connection is reset: TCP never crosses a TCP Link as packets.
-func TestTCPSessionResetsOnPacketPath(t *testing.T) {
-	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 4, 4, func(s *model.State) {
-		for i := range s.Agents {
-			endpoint := s.Agents[i].Endpoints[0]
-			endpoint.ID, endpoint.Transport = testutil.ID(60+i), model.UDP
-			endpoint.URL = strings.Replace(endpoint.URL, "tcp://", "udp://", 1)
-			s.Agents[i].Endpoints = append(s.Agents[i].Endpoints, endpoint)
-		}
-		s.Networks[0].Edges[2].Transports = []model.Transport{model.UDP} // A-D
-	})
-	// Link-state routes settle after the Links come up; until then A may
-	// reach C through D.
-	waitFor(t, 10*time.Second, "A to reach C through B", func() bool { return nextHopToC(agents[0], state) == state.Networks[0].Nodes[1].ID })
-	address := state.Networks[0].Nodes[2].Address
-	listener, err := gonet.ListenTCP(devices[2].stack, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(address.As4()), Port: 8092}, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	accepted := make(chan net.Conn, 1)
-	go func() { conn, _ := listener.Accept(); accepted <- conn }()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	conn, err := devices[0].dialTCP(ctx, tcpip.AddrFrom4(address.As4()), 8092, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	server := <-accepted
-	defer server.Close()
-	if ingressCount(agents[0]) != 1 {
-		t.Fatal("no session over the TCP path")
-	}
-	state.Revision++
-	state.Networks[0].Edges[0].Weight = 100 // now A-D (UDP) -D-C
-	applyAll(t, agents, state)
-	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if _, err := conn.Read(make([]byte, 1)); err == nil || err == io.EOF {
-		t.Fatalf("connection on a packet path was not reset: %v", err)
-	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-		t.Fatal("connection on a packet path was kept waiting")
-	}
-	assertNoTCPOverTCP(t, agents)
-}
-
-// A connection opened as packets on a UDP path ends with a reset when its
-// route moves to TCP Links, which carry TCP only as streams: never TCP over
-// TCP.
-func TestTCPPacketFlowResetsOnTCPPath(t *testing.T) {
-	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 4, 4, func(s *model.State) {
-		for i := range s.Agents {
-			endpoint := s.Agents[i].Endpoints[0]
-			endpoint.ID, endpoint.Transport = testutil.ID(60+i), model.UDP
-			endpoint.URL = strings.Replace(endpoint.URL, "tcp://", "udp://", 1)
-			s.Agents[i].Endpoints = append(s.Agents[i].Endpoints, endpoint)
-		}
-		s.Networks[0].Edges[2].Transports = []model.Transport{model.UDP} // A-D
-		s.Networks[0].Edges[3].Transports = []model.Transport{model.UDP} // D-C
-		s.Networks[0].Edges[0].Weight = 100                              // A-D-C first
-	})
-	// A routes through B until link-state hears that A-D and D-C are up.
-	waitConverged(t, agents[0], state, 0)
-	waitFor(t, 10*time.Second, "the route through D", func() bool { return nextHopToC(agents[0], state) == state.Networks[0].Nodes[3].ID })
-	address := state.Networks[0].Nodes[2].Address
-	listener, err := gonet.ListenTCP(devices[2].stack, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(address.As4()), Port: 8093}, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	accepted := make(chan net.Conn, 1)
-	go func() { conn, _ := listener.Accept(); accepted <- conn }()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	conn, err := devices[0].dialTCP(ctx, tcpip.AddrFrom4(address.As4()), 8093, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	server := <-accepted
-	defer server.Close()
-	go io.Copy(io.Discard, server)
-	if ingressCount(agents[0]) != 0 {
-		t.Fatal("a session on a UDP path")
-	}
-	state.Revision++
-	state.Networks[0].Edges[0].Weight = 10
-	state.Networks[0].Edges[2].Weight = 100 // now A-B-C, all TCP
-	applyAll(t, agents, state)
-	waitFor(t, 5*time.Second, "the route through B", func() bool { return nextHopToC(agents[0], state) == state.Networks[0].Nodes[1].ID })
-	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	var writeErr error
-	for i := 0; i < 1024 && writeErr == nil; i++ {
-		_, writeErr = conn.Write(make([]byte, 16384))
-		time.Sleep(time.Millisecond)
-	}
-	if writeErr == nil {
-		_, writeErr = conn.Read(make([]byte, 1))
-	}
-	if timeout, ok := writeErr.(net.Error); writeErr == nil || ok && timeout.Timeout() {
-		t.Fatalf("connection on the TCP path was not reset: %v", writeErr)
-	}
-	assertNoTCPOverTCP(t, agents)
 }
 
 // Connections whose receivers stopped reading keep at most a send buffer

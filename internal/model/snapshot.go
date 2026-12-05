@@ -32,6 +32,8 @@ type NetworkConfig struct {
 	// FailoverTime is the Network's failover time in milliseconds; see
 	// Network.FailoverTime.
 	FailoverTime uint32 `json:"failover_time_ms,omitempty"`
+	// TCPProxy is the Network's; see Network.TCPProxy.
+	TCPProxy bool `json:"tcp_proxy,omitempty"`
 	// Topology lists the network's usable edges so Agents can compute routes
 	// from link-state advertisements without the controller.
 	Topology []TopologyEdge `json:"topology,omitempty"`

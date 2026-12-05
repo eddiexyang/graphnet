@@ -130,7 +130,9 @@ func newQUICStreamFixture(t *testing.T, seedOffset byte, quicOpts carrier.QUICOp
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if meshB.StreamsAvailable(netID, nodeA) && meshA.StreamsAvailable(netID, nodeB) {
+		ready, cancel := context.WithCancel(context.Background())
+		cancel()
+		if meshB.AwaitStreams(ready, netID, nodeA) == nil && meshA.AwaitStreams(ready, netID, nodeB) == nil {
 			return meshA, meshB, netID, nodeA, nodeB
 		}
 		time.Sleep(10 * time.Millisecond)

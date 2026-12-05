@@ -13,8 +13,8 @@ import (
 )
 
 // Every pairing of carriers on a two-hop path delivers: a TCP connection,
-// where the path allows one, and a datagram from A reach C, and each Edge's
-// Link uses its own transport.
+// as streams where every Edge is reliable and as packets otherwise, and a
+// datagram from A reach C, and each Edge's Link uses its own transport.
 func TestMixedCarriersDeliver(t *testing.T) {
 	pairs := [][2]model.Transport{{model.QUIC, model.TCP}, {model.TCP, model.QUIC}, {model.QUIC, model.UDP}, {model.UDP, model.QUIC}, {model.QUIC, model.QUIC}, {model.TCP, model.UDP}, {model.UDP, model.TCP}}
 	for _, pair := range pairs {
@@ -30,17 +30,14 @@ func TestMixedCarriersDeliver(t *testing.T) {
 				for i := range s.Networks[0].Edges {
 					s.Networks[0].Edges[i].Transports = []model.Transport{pair[i]}
 				}
+				s.Networks[0].TCPProxy = pair[0] != model.UDP && pair[1] != model.UDP
 			})
 			nodes := state.Networks[0].Nodes
 			for i, edge := range state.Networks[0].Edges {
 				waitCarrier(t, agents[i], edge.ID, pair[i])
 			}
 
-			// TCP from a packet-only first hop crosses as packets, which a
-			// later stream hop refuses rather than run TCP over TCP.
-			if pair[0] != model.UDP || pair[1] == model.UDP {
-				transferApplication(t, devices[0], devices[2], nodes[2].Address)
-			}
+			transferApplication(t, devices[0], devices[2], nodes[2].Address)
 
 			devices[2].setUDP(make(chan []byte, 16))
 			from := netip.AddrPortFrom(nodes[0].Address, 5000)

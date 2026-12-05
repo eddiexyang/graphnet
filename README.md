@@ -66,9 +66,10 @@ controller is unavailable.
 Nodes can advertise external subnets within a Network, with optional automatic
 gateway forwarding and Linux SNAT. External OS routes remain administrator-managed.
 
-## Known issues
-
-- **Mixed packet and stream transport paths:** TCP from an Agent whose first hop is packet-only `udp` crosses as packets; a later stream-backed hop (`tcp`, `quic`) refuses it rather than run TCP over TCP. Datagrams cross any mix. Keep TCP paths that start on `udp` on `udp`, or start them on `tcp` or `quic`.
+A Network's TCP proxy (`tcp_proxy`) terminates TCP where it enters the Network
+and carries it to its exit as a stream on every hop, so it survives Link changes.
+It requires every Edge to allow only `tcp`, `quic`, `ws` or `wss`. With it off,
+all traffic crosses as IP packets on any carrier, TCP over a `tcp` Link included.
 
 ## Development
 

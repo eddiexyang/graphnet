@@ -244,7 +244,6 @@ func TestTCPConnectionResetsOnExitChange(t *testing.T) {
 	if agents[0].Counters()["session_exit_resets"] == 0 {
 		t.Fatal("no exit reset counted on prefix withdrawal")
 	}
-	assertNoTCPOverTCP(t, agents)
 }
 
 // exitServer is the address B and D's prefix holds in the exit tests.
@@ -348,7 +347,7 @@ func TestSealedECMPKeepsEachFlowOnOneExit(t *testing.T) {
 // With ECMP between two exits of equal cost, TCP connections spread over both
 // exits.
 func TestECMPSpreadsConnections(t *testing.T) {
-	agents, devices, _ := exitAgents(t, model.TCP, 9, model.EqualCostECMP) // B: 10, D: 10
+	_, devices, _ := exitAgents(t, model.TCP, 9, model.EqualCostECMP) // B: 10, D: 10
 	server := tcpip.AddrFrom4(exitServer.As4())
 	accepted := make(chan int, 64)
 	for _, exit := range []int{1, 3} {
@@ -399,7 +398,6 @@ func TestECMPSpreadsConnections(t *testing.T) {
 	if used[1] == 0 || used[3] == 0 || used[1]+used[3] != 64 {
 		t.Fatalf("connections per exit %v, want both", used)
 	}
-	assertNoTCPOverTCP(t, agents)
 }
 
 // waitConverged waits until the routes the agent of Node index forwards on

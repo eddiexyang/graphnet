@@ -39,7 +39,6 @@ func TestTCPOnAsymmetricEqualCostPaths(t *testing.T) {
 				return forward == n.Nodes[1].ID && back == n.Nodes[3].ID
 			})
 			transferApplication(t, devices[0], devices[2], n.Nodes[2].Address)
-			assertNoTCPOverTCP(t, agents)
 		})
 	}
 }

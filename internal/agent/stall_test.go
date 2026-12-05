@@ -107,7 +107,6 @@ func TestTCPSessionSurvivesStalledHop(t *testing.T) {
 	if agents[0].Counters()["session_rebuilds"]+agents[0].Counters()["session_stall_resets"] <= resetsBefore {
 		t.Fatal("the stalled hop was neither reset nor rebuilt")
 	}
-	assertNoTCPOverTCP(t, agents)
 }
 
 // With the default detection time, the stalled hop's rebuild starts while the
