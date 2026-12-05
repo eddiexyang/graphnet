@@ -130,13 +130,17 @@ func TestQUICMigrate(t *testing.T) {
 	if err := acceptor.Migrate(ctx); err == nil {
 		t.Fatal("the acceptor migrated")
 	}
+	// The acceptor switches once a non-probing packet arrives on the new
+	// path.
 	message := []byte{wire.MsgPing, 7}
-	if err := dialer.Send(ctx, message); err != nil {
-		t.Fatal(err)
-	}
-	receive(t, acceptor, 1)
-	if acceptor.RemoteAddr().String() == before {
-		t.Fatal("the acceptor still sends to the old socket")
+	for acceptor.RemoteAddr().String() == before {
+		if err := dialer.Send(ctx, message); err != nil {
+			t.Fatal(err)
+		}
+		receive(t, acceptor, 1)
+		if ctx.Err() != nil {
+			t.Fatal("the acceptor still sends to the old socket")
+		}
 	}
 	if err := acceptor.Send(ctx, message); err != nil {
 		t.Fatal(err)
