@@ -14,8 +14,9 @@ import (
 
 const maxEvents = 512
 
+// Stats counts advertisements; Unsent are those no Link could take when sent.
 type Stats struct {
-	Sent, Received, Duplicate, Rejected, Expired, SPFRuns, Superseded, ApplyErrors atomic.Uint64
+	Sent, Unsent, Received, Duplicate, Rejected, Expired, SPFRuns, Superseded, ApplyErrors atomic.Uint64
 }
 
 // Event records local edge transitions, advertisements whose edge set changed
@@ -143,7 +144,7 @@ func (n *network) reportString(node, edge model.ID) string {
 
 func (e *Engine) counters() map[string]uint64 {
 	return map[string]uint64{
-		"lsa_sent": e.stats.Sent.Load(), "lsa_received": e.stats.Received.Load(),
+		"lsa_sent": e.stats.Sent.Load(), "lsa_unsent": e.stats.Unsent.Load(), "lsa_received": e.stats.Received.Load(),
 		"lsa_duplicate": e.stats.Duplicate.Load(), "lsa_rejected": e.stats.Rejected.Load(),
 		"lsa_expired": e.stats.Expired.Load(), "spf_runs": e.stats.SPFRuns.Load(),
 		"routes_superseded": e.stats.Superseded.Load(), "route_apply_errors": e.stats.ApplyErrors.Load(),

@@ -40,6 +40,8 @@ type lab struct {
 	// refuse, when set, makes sends to a node fail as if no Link could
 	// carry advertisements yet.
 	refuse func(to model.ID) bool
+	// lose, when set, drops a message in transit, as a UDP Link may.
+	lose func(m message) bool
 }
 
 func agentKeyFor(state model.State, agentID model.ID) ed25519.PrivateKey {
@@ -156,6 +158,9 @@ func (l *lab) run(d time.Duration) {
 			m := l.queue[0]
 			l.queue = l.queue[1:]
 			edge := l.edge(m.from, m.to)
+			if l.lose != nil && l.lose(m) {
+				continue
+			}
 			if dst := l.engines[m.to]; dst != nil && (!l.down[edge] || l.fallback[edge]) {
 				dst.Receive(m.network, m.from, m.raw)
 			}
@@ -571,5 +576,54 @@ func TestOwedDatabaseReachesANeighbourOnceItsLinkCarriesAdvertisements(t *testin
 		if owed := l.engines[id].networks[netID].owed; len(owed) != 0 {
 			t.Fatalf("%s still owes a database: %v", id, owed)
 		}
+	}
+}
+
+// An advertisement flooded while a neighbour's Links could not carry it is
+// owed to that neighbour and resent once one can, not left to the next
+// periodic synchronization.
+func TestRefusedFloodReachesTheNeighbourOnceItsLinkCarriesAdvertisements(t *testing.T) {
+	l := newLab(t)
+	l.run(time.Second)
+	netID := l.state.Networks[0].ID
+	refusing := true
+	l.refuse = func(to model.ID) bool { return refusing && to == nodeA }
+	l.down[l.edge(nodeD, nodeC)] = true
+	l.run(500 * time.Millisecond)
+	latest := l.engines[nodeC].networks[netID].sequence
+	if got := l.engines[nodeA].networks[netID].db[nodeC].lsa.Sequence; got == latest {
+		t.Fatal("A received C's advertisement while sends to it were refused")
+	}
+	refusing = false
+	l.run(500 * time.Millisecond)
+	if got := l.engines[nodeA].networks[netID].db[nodeC].lsa.Sequence; got != latest {
+		t.Fatalf("A holds C's advertisement %d, not the latest %d, within %s of its Links carrying advertisements", got, latest, 500*time.Millisecond)
+	}
+}
+
+// An advertisement lost in transit reaches the neighbour by the
+// reconciliation that follows the change, well before the periodic one.
+func TestLostFloodIsRepairedSoonAfterTheChange(t *testing.T) {
+	l := newLab(t)
+	l.run(time.Second)
+	netID := l.state.Networks[0].ID
+	losing := true
+	l.lose = func(m message) bool {
+		var envelope struct {
+			Kind string `json:"kind"`
+		}
+		json.Unmarshal(m.raw, &envelope)
+		return losing && m.to == nodeA && envelope.Kind == ""
+	}
+	l.down[l.edge(nodeD, nodeC)] = true
+	l.run(300 * time.Millisecond)
+	losing = false
+	latest := l.engines[nodeC].networks[netID].sequence
+	if got := l.engines[nodeA].networks[netID].db[nodeC].lsa.Sequence; got == latest {
+		t.Fatal("A received C's advertisement though its floods were lost")
+	}
+	l.run(2 * time.Second)
+	if got := l.engines[nodeA].networks[netID].db[nodeC].lsa.Sequence; got != latest {
+		t.Fatalf("A holds C's advertisement %d, not the latest %d, two seconds after the change", got, latest)
 	}
 }

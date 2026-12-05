@@ -19,12 +19,15 @@ import (
 
 const (
 	// Changes flood immediately; neighbours repair missing records through
-	// periodic database reconciliation. While a member of the component has
-	// no record here, origins refresh every UnsyncedRefreshInterval.
+	// periodic database reconciliation, and once more SyncAfterChange after
+	// a change, as a flood over a UDP Link may be lost. While a member of the
+	// component has no record here, origins refresh every
+	// UnsyncedRefreshInterval.
 	RefreshInterval         = 5 * time.Minute
 	MaxAge                  = 15 * time.Minute
 	UnsyncedRefreshInterval = 10 * time.Second
 	SyncInterval            = 10 * time.Second
+	SyncAfterChange         = time.Second
 	// SPFDelay batches the LSAs of one event; MinOriginateInterval bounds
 	// the origination rate of a flapping link.
 	SPFDelay             = 50 * time.Millisecond
@@ -116,6 +119,7 @@ type network struct {
 	self        *LSA
 	syncReady   bool
 	syncSent    time.Time
+	syncDue     time.Time // a reconciliation after a change, if pending
 	syncMembers []model.ID
 	// owed holds neighbours whose database dump could not be queued yet,
 	// with the time it was first owed.
@@ -239,14 +243,21 @@ func (e *Engine) Applied(update model.RouteUpdate, err error, took time.Duration
 // can carry them; what cannot be queued is owed and resent on every Step until
 // it is, or until periodic synchronization takes over.
 func (e *Engine) PeerReady(networkID, peer model.ID) {
+	e.owe(networkID, peer)
+	e.sendDatabase(networkID, peer)
+}
+
+// owe makes the database owed to a neighbour, which every Step then resends
+// until it is queued. An advertisement that could not be flooded to it is
+// owed the same way, rather than left to the next periodic synchronization.
+func (e *Engine) owe(networkID, peer model.ID) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if n := e.networks[networkID]; n != nil && n.neighbors[peer] {
 		if _, ok := n.owed[peer]; !ok {
 			n.owed[peer] = e.cb.Now()
 		}
 	}
-	e.mu.Unlock()
-	e.sendDatabase(networkID, peer)
 }
 
 // sendDatabase sends the database owed to peer and clears the debt once every
@@ -276,6 +287,7 @@ func (e *Engine) sendDatabase(networkID, peer model.ID) {
 	for _, raw := range out {
 		e.stats.Sent.Add(1)
 		if !e.cb.Send(networkID, peer, raw) {
+			e.stats.Unsent.Add(1)
 			queued = false
 			break
 		}
@@ -372,6 +384,7 @@ func (e *Engine) Receive(networkID, peer model.ID, raw []byte) error {
 		arrived = latest
 	}
 	n.db[lsa.Origin] = entry{lsa: lsa, up: up, fallback: fallback, arrived: arrived}
+	n.changed(now)
 	e.scheduleSPFLocked()
 	var targets []model.ID
 	if !n.config.Self.Client {
@@ -380,7 +393,10 @@ func (e *Engine) Receive(networkID, peer model.ID, raw []byte) error {
 	e.mu.Unlock()
 	for _, t := range targets {
 		e.stats.Sent.Add(1)
-		e.cb.Send(networkID, t, raw)
+		if !e.cb.Send(networkID, t, raw) {
+			e.stats.Unsent.Add(1)
+			e.owe(networkID, t)
+		}
 	}
 	return nil
 }
@@ -556,10 +572,11 @@ func (e *Engine) Step() {
 				e.eventLocked("originated", id, lsa.Origin, "", lsa.Sequence)
 				n.lastUp, n.lastFall = lsa.Up, lsa.Fallback
 			}
+			n.changed(now)
 			e.scheduleSPFLocked()
 		}
-		if now.Sub(n.syncSent) >= SyncInterval {
-			n.syncSent = now
+		if now.Sub(n.syncSent) >= SyncInterval || !n.syncDue.IsZero() && !now.Before(n.syncDue) {
+			n.syncSent, n.syncDue = now, time.Time{}
 			message := syncMessage{Kind: "digest", Network: id, Digest: n.digest(now)}
 			raw, _ := json.Marshal(message)
 			var peers []model.ID
@@ -596,7 +613,10 @@ func (e *Engine) Step() {
 			if !s.sync {
 				e.stats.Sent.Add(1)
 			}
-			e.cb.Send(s.network, p, s.raw)
+			if !e.cb.Send(s.network, p, s.raw) && !s.sync {
+				e.stats.Unsent.Add(1)
+				e.owe(s.network, p)
+			}
 		}
 	}
 	if update != nil {
@@ -702,4 +722,13 @@ func copyMap(m map[model.ID]bool) map[model.ID]bool {
 		out[k] = v
 	}
 	return out
+}
+
+// changed schedules a reconciliation SyncAfterChange after the database took
+// or made a new advertisement, so a neighbour that lost its flood has it
+// within a second rather than at the next periodic reconciliation.
+func (n *network) changed(now time.Time) {
+	if n.syncDue.IsZero() {
+		n.syncDue = now.Add(SyncAfterChange)
+	}
 }
