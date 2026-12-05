@@ -404,3 +404,170 @@ func TestSharedConnectionCloseReasons(t *testing.T) {
 		t.Errorf("overrun: reason %d", r)
 	}
 }
+
+// datagramFrom seals message as c would and sends it from conn.
+func datagramFrom(t *testing.T, c *NoiseChannel, n uint64, conn *net.UDPConn, to net.Addr, message []byte) {
+	t.Helper()
+	header := make([]byte, wire.UDPDataHeaderSize)
+	wire.PutUDPDataHeader(header, c.remoteIndex, uint32(n))
+	if _, err := conn.WriteTo(c.dgramSeal.Seal(header, n, header, message), to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A UDP Link follows its peer to a new address only for an authenticated
+// message with the highest counter yet.
+func TestUDPRoaming(t *testing.T) {
+	p := channels(t, noise.UDP, noise.AES128GCM, noise.X25519)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	listener := p.dialer.RemoteAddr()
+	original := p.acceptor.RemoteAddr().String()
+	socket := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	receive := func() {
+		t.Helper()
+		buffers, err := p.acceptor.ReceiveOwnedBatch(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packetbuf.ReleaseAll(buffers)
+	}
+	message := []byte{wire.MsgPing, 1}
+	older := p.dialer.dgramSeal.Next()
+	newer := p.dialer.dgramSeal.Next()
+
+	// A forged message from a new address does not move the Link.
+	forger := socket()
+	header := make([]byte, wire.UDPDataHeaderSize)
+	wire.PutUDPDataHeader(header, p.dialer.remoteIndex, uint32(newer+1))
+	forger.WriteTo(append(header, make([]byte, 32)...), listener)
+
+	moved := socket()
+	datagramFrom(t, p.dialer, newer, moved, listener, message)
+	receive()
+	if got := p.acceptor.RemoteAddr().String(); got != moved.LocalAddr().String() {
+		t.Fatalf("reply address %s, want %s (was %s)", got, moved.LocalAddr(), original)
+	}
+	// An authenticated but older message from elsewhere opens and does not
+	// move the Link.
+	late := socket()
+	datagramFrom(t, p.dialer, older, late, listener, message)
+	receive()
+	if got := p.acceptor.RemoteAddr().String(); got != moved.LocalAddr().String() {
+		t.Fatalf("an older counter moved the Link to %s", got)
+	}
+}
+
+// A Link message is at most wire.MaxPlaintext bytes: on TCP the largest frame
+// states 9099 body bytes.
+func TestMessageSizeLimit(t *testing.T) {
+	for _, kind := range []noise.Carrier{noise.UDP, noise.TCP} {
+		p := channels(t, kind, noise.AES128GCM, noise.X25519)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		largest := bytes.Repeat([]byte{wire.MsgIP}, wire.MaxPlaintext)
+		roundTrip(t, p.dialer, p.acceptor, [][]byte{largest})
+		if err := p.dialer.Send(ctx, append(largest, 0)); err == nil {
+			t.Errorf("%d: sent a %d-byte message", kind, wire.MaxPlaintext+1)
+		}
+		cancel()
+		if kind != noise.TCP {
+			continue
+		}
+		recorded := p.wire()
+		found := false
+		for i := 0; i+wire.StreamHeaderSize <= len(recorded); {
+			_, size, err := wire.ParseStreamHeader(recorded[i : i+wire.StreamHeaderSize])
+			if err != nil {
+				t.Fatal(err)
+			}
+			found = found || size == 9099
+			i += wire.StreamHeaderSize + size
+		}
+		if !found {
+			t.Error("no 9099-byte frame for the largest message")
+		}
+	}
+}
+
+// Thirty-two Links share one hole-punched connection in both directions,
+// with full-size messages, half of them read slowly; each Link's messages
+// all arrive, in order, before the deadline.
+func TestSharedConnectionManyLinks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	const links, messages = 32, 64
+	dialers, acceptors, _ := sharedLinks(t, ctx, links)
+	var wg sync.WaitGroup
+	errs := make(chan error, 4*links)
+	send := func(c *NoiseChannel, link int) {
+		defer wg.Done()
+		for i := range messages {
+			size := 1 + (i*977+link*131)%wire.MaxPlaintext
+			if i%8 == 0 {
+				size = wire.MaxPlaintext
+			}
+			message := bytes.Repeat([]byte{byte(i)}, size)
+			message[0] = wire.MsgIP
+			if err := c.Send(ctx, message); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}
+	// A side takes in CREDIT only while it reads, so each keeps reading, as
+	// a Link's read loop does, after its messages arrived.
+	receive := func(c *NoiseChannel, link int, slow bool) {
+		defer func() {
+			go func() {
+				for {
+					buffers, err := c.ReceiveOwnedBatch(ctx)
+					if err != nil {
+						return
+					}
+					packetbuf.ReleaseAll(buffers)
+				}
+			}()
+		}()
+		defer wg.Done()
+		for i := 0; i < messages; {
+			buffers, err := c.ReceiveOwnedBatch(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			for _, b := range buffers {
+				size := 1 + (i*977+link*131)%wire.MaxPlaintext
+				if i%8 == 0 {
+					size = wire.MaxPlaintext
+				}
+				if len(b.Data) != size || len(b.Data) > 1 && b.Data[1] != byte(i) {
+					errs <- errors.New("message out of order or changed")
+				}
+				i++
+			}
+			packetbuf.ReleaseAll(buffers)
+			if slow {
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}
+	for l := range links {
+		wg.Add(4)
+		go send(dialers[l], l)
+		go send(acceptors[l], l)
+		go receive(acceptors[l], l, l%2 == 0)
+		go receive(dialers[l], l, l%2 == 1)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}

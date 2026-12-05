@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -52,6 +53,34 @@ func FuzzStreamReceive(f *testing.F) {
 			cancel()
 			s.Close()
 			a.Close()
+		}
+	})
+}
+
+// Anyone can send to the UDP port: the demultiplexer takes any datagram
+// without panicking, and creates at most one pending Link per Init.
+func FuzzUDPReceive(f *testing.F) {
+	f.Add([]byte{wire.UDPInit, 1})
+	f.Add(append([]byte{wire.UDPInit, 1}, make([]byte, 112)...))
+	f.Add(append([]byte{wire.UDPData, 0, 0, 0, 1}, make([]byte, 40)...))
+	f.Add([]byte{0xc0, 0, 0, 0, 1})
+	hub, err := ListenUDP(context.Background(), "127.0.0.1:0")
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(func() { hub.Close() })
+	socket := hub.sockets[0]
+	remote := netip.MustParseAddrPort("192.0.2.1:4000")
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		hub.receivePackets(socket, []udpPacket{{raw: raw, remote: remote}})
+		for {
+			select {
+			case d := <-hub.accept:
+				d.Close()
+				continue
+			default:
+			}
+			break
 		}
 	})
 }

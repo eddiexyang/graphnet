@@ -16,6 +16,13 @@ import (
 // recordHeader is a QUIC substream record's [kind][length 2].
 const recordHeader = 3
 
+// recordBatches holds the buffers that gather a batch of records larger than
+// packetbuf's largest class: up to 64 KiB of bodies in eight records.
+var recordBatches = sync.Pool{New: func() any {
+	b := make([]byte, 64<<10+8*recordHeader)
+	return &b
+}}
+
 // RecordStream carries records [kind][length 2][body] on one QUIC stream of
 // the Link's connection, which QUIC itself protects. It holds no buffer while
 // idle, borrowing pooled storage only for the record in flight.
@@ -84,9 +91,18 @@ func (s *RecordStream) SendRecordChunks(kind byte, bodies [][]byte) (bool, error
 		}
 		total += recordHeader + len(body)
 	}
-	buf := packetbuf.Get(total)
-	defer buf.Release()
-	out := buf.Data[:0]
+	var out []byte
+	if total <= packetbuf.LargeSize {
+		buf := packetbuf.Get(total)
+		defer buf.Release()
+		out = buf.Data[:0]
+	} else if pooled := recordBatches.Get().(*[]byte); len(*pooled) >= total {
+		defer recordBatches.Put(pooled)
+		out = (*pooled)[:0]
+	} else {
+		recordBatches.Put(pooled)
+		out = make([]byte, 0, total)
+	}
 	for _, body := range bodies {
 		out = appendRecord(out, kind, body)
 	}

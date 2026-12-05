@@ -22,7 +22,7 @@ const (
 	ProxyOKAt     = 4
 	ProxyOKAtSize = 1 + 8
 	// ProxyNoRoute: a hop has no route or no Link toward the destination
-	// for now, as while routes converge. An older hop answers ProxyRefused.
+	// for now, as while routes converge.
 	ProxyNoRoute = 5
 	// ProxyEnded: the egress ended the connection after each end delivered
 	// the other's end, so the asking end lacks only that news.

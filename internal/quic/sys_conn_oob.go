@@ -153,7 +153,8 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 				c.buffers[i].Release()
 			}
 			buffer := getPacketBuffer()
-			buffer.Data = buffer.Data[:protocol.PacketBufferSize()]
+			// The packet buffer size may grow after getPacketBuffer read it.
+			buffer.Data = buffer.Data[:cap(buffer.Data)]
 			c.buffers[i] = buffer
 			c.messages[i].Buffers[0] = c.buffers[i].Data
 		}

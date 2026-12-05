@@ -29,10 +29,13 @@ var small, frame, large sync.Pool
 // 16 KiB class.
 const FrameSize = 9216
 
+// LargeSize is the largest pooled buffer; Get allocates larger ones afresh.
+const LargeSize = 16384
+
 func init() {
 	small.New = func() any { return &Buffer{storage: make([]byte, 2048), pool: &small} }
 	frame.New = func() any { return &Buffer{storage: make([]byte, FrameSize), pool: &frame} }
-	large.New = func() any { return &Buffer{storage: make([]byte, 16384), pool: &large} }
+	large.New = func() any { return &Buffer{storage: make([]byte, LargeSize), pool: &large} }
 }
 
 func Get(size int) *Buffer {
@@ -45,7 +48,7 @@ func Get(size int) *Buffer {
 		b = small.Get().(*Buffer)
 	case size <= FrameSize:
 		b = frame.Get().(*Buffer)
-	case size <= 16384:
+	case size <= LargeSize:
 		b = large.Get().(*Buffer)
 	default:
 		data := make([]byte, size)

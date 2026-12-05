@@ -116,9 +116,11 @@ var _ rawConn = &basicConn{}
 
 func (c *basicConn) ReadPacket() (receivedPacket, error) {
 	buffer := getPacketBuffer()
-	// The packet size should not exceed protocol.PacketBufferSize() bytes
-	// If it does, we only read a truncated packet, which will then end up undecryptable
-	buffer.Data = buffer.Data[:protocol.PacketBufferSize()]
+	// The packet size should not exceed the buffer, which holds
+	// protocol.PacketBufferSize() bytes as of getPacketBuffer. If it does, we
+	// only read a truncated packet, which will then end up undecryptable. The
+	// size may grow meanwhile, so the buffer's own capacity bounds the read.
+	buffer.Data = buffer.Data[:cap(buffer.Data)]
 	n, addr, err := c.ReadFrom(buffer.Data)
 	if err != nil {
 		return receivedPacket{}, err

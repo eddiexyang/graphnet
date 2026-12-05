@@ -64,3 +64,38 @@ func TestUDPFrames(t *testing.T) {
 		t.Fatal("init has no receiver")
 	}
 }
+
+// Peers choose every byte these parsers see. None may panic, and what one
+// accepts encodes back to the same bytes.
+func FuzzLinkMessages(f *testing.F) {
+	f.Add(AppendHello(nil, Hello{Network: [16]byte{1}, Edge: [16]byte{2}, Candidate: [16]byte{3}, Target: []byte{10, 0, 0, 1}}))
+	f.Add(AppendHelloAck(nil))
+	f.Add(AppendCredit(nil, 1<<20))
+	f.Add(AppendClose(nil, CloseCredit))
+	f.Add([]byte{UDPData, 0, 0, 0, 1, 0, 0, 0, 2})
+	f.Add([]byte{0x80, 0, 0, 1, 0x23, 0x8b})
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		if h, err := ParseHello(raw); err == nil && !bytes.Equal(AppendHello(nil, h), raw) {
+			t.Fatal("HELLO does not encode back")
+		}
+		if ParseHelloAck(raw) == nil && !bytes.Equal(AppendHelloAck(nil), raw) {
+			t.Fatal("HELLO_ACK does not encode back")
+		}
+		if limit, err := ParseCredit(raw); err == nil && !bytes.Equal(AppendCredit(nil, limit), raw) {
+			t.Fatal("CREDIT does not encode back")
+		}
+		if reason, err := ParseClose(raw); err == nil && !bytes.Equal(AppendClose(nil, reason), raw) {
+			t.Fatal("CLOSE does not encode back")
+		}
+		if len(raw) >= StreamHeaderSize {
+			if index, size, err := ParseStreamHeader(raw[:StreamHeaderSize]); err == nil {
+				header := make([]byte, StreamHeaderSize)
+				PutStreamHeader(header, index, size)
+				if !bytes.Equal(header, raw[:StreamHeaderSize]) {
+					t.Fatal("stream header does not encode back")
+				}
+			}
+		}
+		UDPReceiver(raw)
+	})
+}
