@@ -319,6 +319,12 @@ func (m *mux) switchLocked(l *link.Link) {
 		}
 		s.unsent = 0
 		s.ackDue = true
+		// A stream this side opened that the peer never answered may not
+		// have reached it: its first frame goes again, before the
+		// acknowledgement.
+		if !m.peerStream(s.id) && s.acked == 0 && s.received == 0 && !s.finRecv {
+			s.peerKnows = false
+		}
 		m.enqueueLocked(s)
 	}
 	if m.g != nil && m.g.manager != nil {
@@ -597,12 +603,15 @@ func (m *mux) PullStream(l *link.Link, dst [][]byte, owners []*packetbuf.Buffer)
 		s := m.pending[0]
 		m.pending[0] = nil
 		m.pending = m.pending[1:]
-		if s.ackDue {
+		ack := func() {
 			dst[n], owners[n] = s.ackFrameLocked(), nil
 			n++
 			if s.session {
 				s.finishLocked()
 			}
+		}
+		if s.ackDue && s.peerKnows {
+			ack()
 		}
 		for burst := 0; burst < muxBurst && n < len(dst) && s.unsent < len(s.frames); burst++ {
 			frame := s.frames[s.unsent]
@@ -611,8 +620,14 @@ func (m *mux) PullStream(l *link.Link, dst [][]byte, owners []*packetbuf.Buffer)
 			m.queueLocked(s, -len(frame.raw))
 			s.unsent++
 			n++
+			// Frames of one Link arrive in order: an acknowledgement after this
+			// frame finds the stream at the peer.
+			s.peerKnows = true
 		}
-		if s.ackDue || s.unsent < len(s.frames) {
+		if s.ackDue && s.peerKnows && n < len(dst) {
+			ack()
+		}
+		if s.ackDue && s.peerKnows || s.unsent < len(s.frames) {
 			m.pending = append(m.pending, s)
 		} else {
 			delete(m.queuedStreams, s)
@@ -692,6 +707,7 @@ func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *pac
 		s = m.newStreamLocked(id)
 		accepted = true
 	}
+	s.peerKnows = true
 	if s.err != nil {
 		m.mu.Unlock()
 		return true
@@ -749,6 +765,11 @@ func (m *mux) receiveAck(id, received, limit, consumed, delivered uint64, explic
 		return
 	}
 	before := s.peerDeliveredLocked()
+	wake := !s.peerKnows && s.ackDue
+	s.peerKnows = true
+	if wake {
+		m.enqueueLocked(s)
+	}
 	s.peerConsumed = max(s.peerConsumed, consumed)
 	if explicit {
 		s.explicitPeer = true
@@ -787,6 +808,9 @@ func (m *mux) receiveAck(id, received, limit, consumed, delivered uint64, explic
 	notify := s.onDelivered
 	changed := s.session && s.peerDeliveredLocked() != before
 	m.mu.Unlock()
+	if wake {
+		m.wake()
+	}
 	if changed && notify != nil {
 		notify()
 	}

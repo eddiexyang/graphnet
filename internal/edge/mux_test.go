@@ -165,11 +165,17 @@ var linkOptions = link.Options{Heartbeat: 20 * time.Millisecond, Timeout: 400 * 
 // acceptorStreams.
 func (p *muxPair) connect(t testing.TB, acceptorStreams bool) (*link.Link, *link.Link, *memChannel) {
 	t.Helper()
+	return p.connectWith(t, acceptorStreams, linkOptions)
+}
+
+// connectWith is connect with options for both Links.
+func (p *muxPair) connectWith(t testing.TB, acceptorStreams bool, options link.Options) (*link.Link, *link.Link, *memChannel) {
+	t.Helper()
 	ca, cb := memChannelPair()
 	info := func(peer int) link.Info {
 		return link.Info{NetworkID: testutil.ID(1), EdgeID: testutil.ID(2), PeerID: testutil.ID(peer), CandidateID: ca.id, Transport: model.TCP}
 	}
-	oa, ob := linkOptions, linkOptions
+	oa, ob := options, options
 	if acceptorStreams {
 		oa.Streams, ob.Streams = p.a, p.b
 	}
@@ -207,11 +213,12 @@ func (p *muxPair) accept(t *testing.T) *muxStream {
 	}
 }
 
+// Without the Edges' periodic maintenance: each opener's window reaches the
+// peer with its first frame, so both directions run on it at once.
 func TestMuxStreamsShareOneLink(t *testing.T) {
 	p := newMuxPair(t)
 	p.connect(t, true)
 	waitFor(t, "streams", p.a.Available)
-	p.runSchedulers()
 	const count = 16
 	var wg sync.WaitGroup
 	errs := make(chan error, count)
@@ -848,7 +855,11 @@ func TestMuxLaterStreamIsNotQueuedBehindABacklog(t *testing.T) {
 // bounds their number.
 func TestMuxCarriesManyStreams(t *testing.T) {
 	p := newMuxPair(t)
-	p.connect(t, true)
+	// Setting up thousands of streams at once can hold a heartbeat reply
+	// past the usual test timeout; this test is about the streams.
+	options := linkOptions
+	options.Heartbeat, options.Timeout = 100*time.Millisecond, 5*time.Second
+	p.connectWith(t, true, options)
 	waitFor(t, "streams", p.a.Available)
 	const count = 5000
 	streams := make([]*muxStream, count)
@@ -1439,3 +1450,41 @@ func TestMuxDoesNotPullBackToRenewingActive(t *testing.T) {
 func (c *memChannel) LocalAddr() net.Addr                 { return nil }
 func (c *memChannel) ReceiveWindow() (int, bool)          { return 0, false }
 func (c *memChannel) RenewalDue(after time.Duration) bool { return time.Since(c.Created()) >= after }
+
+// An opener announces its window only after its first data frame, which
+// creates the stream at the peer; announced earlier, the peer would drop it
+// and send on the initial window alone.
+func TestMuxOpenerAnnouncesWindowAfterItsFirstFrame(t *testing.T) {
+	p := newMuxPair(t)
+	p.a.current = &link.Link{}
+	p.a.receiveWindow = func() (int, bool) { return 4 << 20, true }
+	s, err := p.a.Open(p.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst [16][]byte
+	var owners [16]*packetbuf.Buffer
+	if n := p.a.PullStream(p.a.current, dst[:], owners[:]); n != 0 {
+		t.Fatalf("%d frames before the stream wrote anything", n)
+	}
+	if _, err := s.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	n := p.a.PullStream(p.a.current, dst[:], owners[:])
+	defer packetbuf.ReleaseAll(owners[:n])
+	if n != 2 || dst[0][1] != wire.MuxData || dst[1][1] != wire.MuxAck {
+		t.Fatalf("%d frames, want the data frame and then the acknowledgement", n)
+	}
+	for _, raw := range dst[:n] {
+		if !p.b.ReceiveStream(nil, raw[1:], nil) {
+			t.Fatal("invalid frame")
+		}
+	}
+	peer := <-p.accepted
+	p.b.mu.Lock()
+	limit := peer.peerLimit
+	p.b.mu.Unlock()
+	if limit <= muxInitialWindow {
+		t.Fatalf("the peer may send %d bytes, only the initial window", limit)
+	}
+}

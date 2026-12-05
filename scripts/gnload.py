@@ -135,14 +135,18 @@ def pchurn(addr, port, n, size, workers, pause=0.0):
     lock = threading.Lock()
     counts = {"ok": 0, "failed": 0}
 
+    took = []
+
     def worker(k):
         for _ in range(k):
             time.sleep(pause)
+            start = time.time()
             try:
                 ok, why = echo_once(addr, port, size), "echo differed"
             except OSError as e:
                 ok, why = False, repr(e)
             with lock:
+                took.append(time.time() - start)
                 counts["ok" if ok else "failed"] += 1
                 if not ok:
                     print(f"  failure at {time.strftime('%H:%M:%S')}.{int(time.time()*1000)%1000:03d}: {why}", file=sys.stderr, flush=True)
@@ -152,7 +156,9 @@ def pchurn(addr, port, n, size, workers, pause=0.0):
         t.start()
     for t in threads:
         t.join()
-    print(f"pchurn n={counts['ok'] + counts['failed']} failed={counts['failed']}")
+    took.sort()
+    q = lambda f: took[min(len(took) - 1, int(len(took) * f))] * 1000
+    print(f"pchurn n={counts['ok'] + counts['failed']} failed={counts['failed']} ms_p50={q(0.5):.1f} p90={q(0.9):.1f} p99={q(0.99):.1f} max={took[-1]*1000:.1f}")
     return counts["failed"] == 0
 
 

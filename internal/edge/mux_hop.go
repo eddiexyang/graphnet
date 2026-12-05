@@ -45,6 +45,10 @@ type muxStream struct {
 	consumed    uint64
 	advertised  uint64
 	ackDue      bool
+	// peerKnows is set once the peer has this stream: it opened it, it sent
+	// on it, or this side sent it a data frame. An acknowledgement before
+	// then would reach a peer without the stream and be lost.
+	peerKnows bool
 	// The receive window; see mux.shareLocked. Acknowledgements state
 	// consumed, and the peer's state peerConsumed.
 	window       uint64

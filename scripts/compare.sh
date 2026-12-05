@@ -126,7 +126,8 @@ kill $STALL 2>/dev/null
 # let everything settle, then count.
 [ "$CHURN" -gt 0 ] && out "$(ip netns exec gn-a python3 "$LOAD" churn $OB 7000 $CHURN 16384 2>"$D/churn.log")"
 kill $SERVE; ip netns exec gn-b pkill iperf3
-sleep 20
+# An ended connection waits up to 30 s for its far end's last delivery.
+sleep ${SETTLE:-45}
 out "fds_before=$FD0 fds_after=$(fds)"
 for n in a b; do
   i=$([ $n = a ] && echo 0 || echo 1)
