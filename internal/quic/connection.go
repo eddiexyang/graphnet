@@ -137,6 +137,10 @@ type Conn struct {
 	config      *Config
 
 	conn      sendConn
+	// addressed is conn as LocalAddr and RemoteAddr read it from any
+	// goroutine; the connection's own goroutine replaces conn when a
+	// client moves to another path.
+	addressed atomic.Pointer[addressedConn]
 	sendQueue sender
 
 	// lazily initialzed: most connections never migrate
@@ -292,6 +296,7 @@ var newConnection = func(
 		logger:              logger,
 		version:             v,
 	}
+	s.addressed.Store(&addressedConn{conn})
 	if qlogTrace != nil {
 		s.qlogger = qlogTrace.AddProducer()
 	}
@@ -422,6 +427,7 @@ var newClientConnection = func(
 		versionNegotiated:   hasNegotiatedVersion,
 		version:             v,
 	}
+	s.addressed.Store(&addressedConn{conn})
 	if qlogTrace != nil {
 		s.qlogger = qlogTrace.AddProducer()
 	}
@@ -959,6 +965,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	}
 	c.mtuDiscoverer.Reset(now, initialPacketSize, maxPacketSize)
 	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), packetInfo{}, utils.DefaultLogger) // TODO: find a better way
+	c.addressed.Store(&addressedConn{c.conn})
 	c.sendQueue.Close()
 	if c.conn.capabilities().GSO {
 		c.sendQueue = newSendQueueWithCapacity(c.conn, sendQueueCapacity)
@@ -3171,10 +3178,13 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 }
 
 // LocalAddr returns the local address of the QUIC connection.
-func (c *Conn) LocalAddr() net.Addr { return c.conn.LocalAddr() }
+func (c *Conn) LocalAddr() net.Addr { return c.addressed.Load().LocalAddr() }
 
 // RemoteAddr returns the remote address of the QUIC connection.
-func (c *Conn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.addressed.Load().RemoteAddr() }
+
+// addressedConn holds a sendConn for an atomic pointer.
+type addressedConn struct{ sendConn }
 
 // getPathManager lazily initializes the Conn's pathManagerOutgoing.
 // May create multiple pathManagerOutgoing objects if called concurrently.
