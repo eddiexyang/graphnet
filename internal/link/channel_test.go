@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"sync"
@@ -732,4 +734,99 @@ func TestCrossHandshake(t *testing.T) {
 			return streams[isX(s)].Accept(context.Background())
 		})
 	})
+}
+
+// Links on one punched connection under random message sizes, reading
+// paces and closing times: a Link left open gets every message whole and in
+// order, a closed one an ordered prefix, none overruns its credit, and all
+// of it ends in time.
+func TestSharedConnectionProperties(t *testing.T) {
+	// About 480 KiB a Link, past its first 256 KiB of credit.
+	const links, messages = 4, 120
+	for seed := range uint64(12) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(seed, 7))
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			dialers, acceptors, _ := sharedLinks(t, ctx, links)
+			for _, d := range dialers {
+				go func() {
+					for {
+						buffers, err := d.ReceiveOwnedBatch(ctx)
+						packetbuf.ReleaseAll(buffers)
+						if err != nil {
+							return
+						}
+					}
+				}()
+			}
+			sizes := make([][]int, links)
+			closeAfter := make([]int, links) // messages sent before closing; messages: never
+			pace := make([]time.Duration, links)
+			for i := range links {
+				for range messages {
+					sizes[i] = append(sizes[i], 1+rng.IntN(8<<10))
+				}
+				closeAfter[i] = messages
+				if rng.IntN(3) == 0 {
+					closeAfter[i] = rng.IntN(messages)
+				}
+				pace[i] = time.Duration(rng.IntN(3)) * time.Millisecond
+			}
+			message := func(link, n int) []byte {
+				m := make([]byte, sizes[link][n])
+				m[0] = wire.MsgData
+				for j := 1; j < len(m); j++ {
+					m[j] = byte(link*31 + n + j)
+				}
+				return m
+			}
+			errs := make(chan error, 2*links)
+			for i := range links {
+				go func() {
+					for n := range closeAfter[i] {
+						if err := dialers[i].Send(ctx, message(i, n)); err != nil {
+							errs <- fmt.Errorf("link %d send %d: %w", i, n, err)
+							return
+						}
+					}
+					if closeAfter[i] < messages {
+						dialers[i].Close()
+					}
+					errs <- nil
+				}()
+				go func() {
+					got := 0
+					for got < closeAfter[i] {
+						buffers, err := acceptors[i].ReceiveOwnedBatch(ctx)
+						for _, b := range buffers {
+							if got < messages && !bytes.Equal(b.Data, message(i, got)) {
+								err = fmt.Errorf("link %d message %d changed or out of order", i, got)
+							}
+							got++
+						}
+						packetbuf.ReleaseAll(buffers)
+						if errors.Is(err, carrier.ErrCreditOverrun) {
+							errs <- fmt.Errorf("link %d overran its credit", i)
+							return
+						}
+						if err != nil {
+							if closeAfter[i] < messages {
+								break // closed: what came is a prefix
+							}
+							errs <- fmt.Errorf("link %d after %d messages: %w", i, got, err)
+							return
+						}
+						time.Sleep(pace[i])
+					}
+					errs <- nil
+				}()
+			}
+			for range 2 * links {
+				if err := <-errs; err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
 }
