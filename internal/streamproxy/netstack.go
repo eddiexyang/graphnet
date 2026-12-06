@@ -329,10 +329,14 @@ func (e *Engine) InjectOwned(p *stack.PacketBuffer) {
 // reset carries an acknowledgement the new SYN's sender cannot accept, so it
 // discards the reset.
 func (e *Engine) reopen(p *stack.PacketBuffer) {
-	id, protocol, ok := synID(p)
-	if !ok {
-		return
+	if id, protocol, ok := synID(p); ok {
+		e.endTimeWait(protocol, id)
 	}
+}
+
+// endTimeWait closes the endpoint of id if it is in TIME-WAIT, so a new
+// connection can take the same addresses and ports.
+func (e *Engine) endTimeWait(protocol tcpip.NetworkProtocolNumber, id stack.TransportEndpointID) {
 	if ep, ok := e.stack.FindTransportEndpoint(protocol, tcp.ProtocolNumber, id, 1).(*tcp.Endpoint); ok && tcp.EndpointState(ep.State()) == tcp.StateTimeWait {
 		ep.Abort()
 	}
@@ -400,6 +404,11 @@ func (e *Engine) Dial(ctx context.Context, from, to netip.AddrPort) (Conn, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// The client opened this connection with these ports, so the one before
+	// it ended for the client: as Linux does for an outgoing connection with
+	// tcp_tw_reuse, the tuple is taken over from a previous connection still
+	// in TIME-WAIT here, which would otherwise refuse it for a minute.
+	e.endTimeWait(protocol, stack.TransportEndpointID{LocalAddress: tcpAddr(from.Addr()), LocalPort: from.Port(), RemoteAddress: tcpAddr(to.Addr()), RemotePort: to.Port()})
 	if err = endpoint.Bind(tcpip.FullAddress{NIC: 1, Addr: tcpAddr(from.Addr()), Port: from.Port()}); err != nil {
 		return nil, errors.New(err.String())
 	}

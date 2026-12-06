@@ -342,3 +342,75 @@ func TestEngineCountsRefusals(t *testing.T) {
 		t.Fatalf("refused by a later node %d, here %d; want 1 and 1", remote, local)
 	}
 }
+
+// The Engine dials a target with the client's tuple; after a connection on
+// which it closed first, it dials the same tuple again at once.
+func TestEngineDialsATupleStillInTimeWait(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	server := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
+	link := channel.New(64, 1280, "")
+	server.CreateNIC(1, link)
+	server.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}), PrefixLen: 24}}, stack.AddressProperties{})
+	server.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	engine, err := NewEngine(ctx, 1280, func(raw []byte) error {
+		p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(append([]byte(nil), raw...))})
+		link.InjectInbound(ipv4.ProtocolNumber, p)
+		p.DecRef()
+		return nil
+	}, func(context.Context, netip.AddrPort, netip.AddrPort) (Conn, error) { return nil, errors.New("no access connections here") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		engine.Close()
+		server.Close()
+		link.Close()
+	}()
+	go func() {
+		for {
+			p := link.ReadContext(ctx)
+			if p == nil {
+				return
+			}
+			view := p.ToView()
+			engine.Inject(view.AsSlice())
+			view.Release()
+			p.DecRef()
+		}
+	}()
+	listener, err := gonet.ListenTCP(server, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}), Port: 443}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				io.Copy(c, c)
+			}()
+		}
+	}()
+	from, to := netip.MustParseAddrPort("10.0.0.1:40001"), netip.MustParseAddrPort("10.0.0.2:443")
+	for i := range 3 {
+		dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
+		conn, err := engine.Dial(dialCtx, from, to)
+		dialCancel()
+		if err != nil {
+			t.Fatalf("connection %d with the same tuple: %v", i, err)
+		}
+		conn.(net.Conn).SetDeadline(time.Now().Add(3 * time.Second))
+		conn.Write([]byte("echo"))
+		conn.CloseWrite() // this end closes first
+		raw, err := io.ReadAll(conn)
+		conn.Close()
+		if err != nil || string(raw) != "echo" {
+			t.Fatalf("connection %d: %q, %v", i, raw, err)
+		}
+	}
+}
