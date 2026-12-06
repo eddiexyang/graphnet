@@ -601,12 +601,6 @@ func (m *mux) resetKindLocked(id uint64, abort bool) {
 	}
 }
 
-func frameHeader(raw []byte, kind byte, id uint64) {
-	raw[0] = wire.MsgStream
-	raw[1] = kind
-	binary.BigEndian.PutUint64(raw[2:10], id)
-}
-
 // PullStream hands the Link writer immutable frames. Frames stay referenced by
 // their stream until acknowledged, so a later Link can send them again; the
 // writer owns a data frame's buffer in owners until it has sent the frame.
@@ -619,11 +613,7 @@ func (m *mux) PullStream(l *link.Link, dst [][]byte, owners []*packetbuf.Buffer)
 	n := 0
 	for n < len(dst) && len(m.resets) > 0 {
 		reset := m.resets[0]
-		raw := make([]byte, wire.MuxHeader, wire.MuxResetSize)
-		frameHeader(raw, wire.MuxReset, reset.id)
-		if reset.abort {
-			raw = append(raw, 1)
-		}
+		raw := wire.AppendMuxReset(make([]byte, 0, wire.MuxResetSize), reset.id, reset.abort)
 		m.resets = m.resets[1:]
 		dst[n], owners[n] = raw, nil
 		n++

@@ -2,7 +2,6 @@ package link
 
 import (
 	"context"
-	"encoding/binary"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
@@ -117,20 +116,7 @@ func (l *Link) pullHopAcks(dst [][]byte) int {
 		if !ok {
 			continue
 		}
-		raw := make([]byte, wire.HopDeliveredSize)
-		raw[0] = wire.MsgHopDelivered
-		var flags byte
-		if entry.finConsumed {
-			flags |= wire.HopFlagFin
-		}
-		if entry.explicit {
-			flags |= wire.HopFlagExplicit
-		}
-		raw[1] = flags
-		binary.BigEndian.PutUint64(raw[2:10], id)
-		binary.BigEndian.PutUint64(raw[10:18], entry.consumed)
-		binary.BigEndian.PutUint64(raw[18:26], entry.delivered)
-		dst[n] = raw
+		dst[n] = wire.AppendHopDelivered(make([]byte, 0, wire.HopDeliveredSize), wire.HopDelivered{Stream: id, Consumed: entry.consumed, Delivered: entry.delivered, FinConsumed: entry.finConsumed, Explicit: entry.explicit})
 		n++
 	}
 	if len(l.hopAckOrder) > 0 {

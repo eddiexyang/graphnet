@@ -117,7 +117,7 @@ func SendEarly(ctx context.Context, q *carrier.QUIC, frames []*packetbuf.Buffer)
 			messages = append(messages, frames[i].Data)
 			continue
 		}
-		messages = append(messages, append([]byte{wire.MsgData}, frame...))
+		messages = append(messages, wire.AppendData(nil, frame))
 	}
 	return q.SendBatch(ctx, messages)
 }

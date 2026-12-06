@@ -2,7 +2,6 @@ package edge
 
 import (
 	"context"
-	"encoding/binary"
 	"io"
 	"math"
 	"net"
@@ -115,23 +114,14 @@ func (s *muxStream) windowLocked() uint64 {
 }
 
 func (s *muxStream) ackFrameLocked() []byte {
-	size := wire.MuxAckSize
 	relay := s.session && !s.local
-	if relay {
-		size += 8
-	}
-	raw := make([]byte, size)
-	frameHeader(raw, wire.MuxAck, s.id)
 	received := s.received
 	if s.finRecv {
 		received++
 	}
 	limit := max(s.advertised, s.consumed+s.windowLocked())
-	binary.BigEndian.PutUint64(raw[10:18], received)
-	binary.BigEndian.PutUint64(raw[18:26], limit)
-	binary.BigEndian.PutUint64(raw[26:34], s.consumed)
+	raw := wire.AppendMuxAck(make([]byte, 0, wire.MuxSessionAckSize), s.id, wire.MuxAckFields{Received: received, Limit: limit, Consumed: s.consumed, Delivered: s.delivered, Relay: relay})
 	if relay {
-		binary.BigEndian.PutUint64(raw[34:42], s.delivered)
 		s.ackDelivered = s.delivered
 	}
 	s.advertised = max(s.advertised, limit)
@@ -173,11 +163,7 @@ func (b *frameBuilder) space() *muxFrame {
 		}
 		buf := packetbuf.Get(wire.MuxDataHeader + wire.MuxMaxData)
 		// Pooled storage is not cleared: every header byte is written.
-		raw := buf.Data[:wire.MuxDataHeader]
-		frameHeader(raw, wire.MuxData, b.id)
-		raw[0] = wire.MsgStream
-		binary.BigEndian.PutUint64(raw[10:18], b.offset+uint64(b.bytes))
-		raw[18] = 0
+		raw := wire.AppendMuxData(buf.Data[:0], b.id, b.offset+uint64(b.bytes), 0)
 		b.frames = append(b.frames, muxFrame{raw: raw, buf: buf})
 		last++
 	}
@@ -417,9 +403,7 @@ func (s *muxStream) WriteKept(kept hop.Kept) (bool, error) {
 	}
 	at := kept.At - wire.MuxDataHeader
 	raw := kept.Owner.Data[at : kept.At+len(kept.Data) : kept.At+len(kept.Data)]
-	frameHeader(raw, wire.MuxData, s.id)
-	binary.BigEndian.PutUint64(raw[10:18], start)
-	raw[18] = 0
+	wire.AppendMuxData(raw[:0], s.id, start, 0)
 	kept.Owner.Retain()
 	b := &frameBuilder{id: s.id, offset: start, limit: len(kept.Data), bytes: len(kept.Data), frames: []muxFrame{{raw: raw, buf: kept.Owner, at: at}}}
 	if err := s.publish(b); err != nil {
@@ -536,13 +520,11 @@ func (s *muxStream) CloseWrite() error {
 		return err
 	}
 	s.writeClosed, s.finOffset = true, s.sendNext
-	raw := make([]byte, wire.MuxDataHeader)
-	frameHeader(raw, wire.MuxData, s.id)
-	binary.BigEndian.PutUint64(raw[10:18], s.sendNext)
-	raw[18] = wire.MuxFin
+	flags := byte(wire.MuxFin)
 	if s.session {
-		raw[18] |= wire.MuxEnd
+		flags |= wire.MuxEnd
 	}
+	raw := wire.AppendMuxData(make([]byte, 0, wire.MuxDataHeader), s.id, s.sendNext, flags)
 	if len(s.frames) == 0 {
 		s.progress = time.Now()
 	}
@@ -775,9 +757,7 @@ func (s *muxStream) forward(data []byte, owner *packetbuf.Buffer) error {
 	}
 	end := at + len(data)
 	raw := owner.Data[at-wire.MuxDataHeader : end : end]
-	frameHeader(raw, wire.MuxData, s.id)
-	binary.BigEndian.PutUint64(raw[10:18], start)
-	raw[18] = 0
+	wire.AppendMuxData(raw[:0], s.id, start, 0)
 	frames := [1]muxFrame{{raw: raw, buf: owner, at: at - wire.MuxDataHeader}}
 	b := frameBuilder{id: s.id, offset: start, limit: len(data), bytes: len(data), frames: frames[:]}
 	if err := s.publish(&b); err != nil {

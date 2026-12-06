@@ -1,7 +1,6 @@
 package link
 
 import (
-	"encoding/binary"
 	"log/slog"
 	"time"
 
@@ -16,8 +15,6 @@ import (
 // Each side probes on its own and counts a Link as verified only when its own
 // probe is answered.
 const (
-	// sizeProbeBytes spans more than one full TCP segment on common paths.
-	sizeProbeBytes = 2048
 	// sizeProbeInterval re-verifies a Link that is already in use.
 	sizeProbeInterval = time.Minute
 )
@@ -33,13 +30,12 @@ func (l *Link) answerSizeProbe(raw []byte) bool {
 	l.mu.Lock()
 	on := l.options.SizeProbe
 	l.mu.Unlock()
-	if !on || len(raw) != sizeProbeBytes {
+	nonce, reply, err := wire.ParseSizeProbe(raw)
+	if !on || err != nil || reply {
 		return false
 	}
-	reply := append([]byte{}, raw...)
-	reply[0] = wire.MsgSizeProbeReply
 	select {
-	case l.control <- reply:
+	case l.control <- wire.AppendSizeProbe(nil, nonce, true):
 		return true
 	case <-l.ctx.Done():
 		return false
@@ -47,10 +43,10 @@ func (l *Link) answerSizeProbe(raw []byte) bool {
 }
 
 func (l *Link) receiveSizeProbeReply(raw []byte, now time.Time) bool {
-	if len(raw) != sizeProbeBytes {
+	nonce, reply, err := wire.ParseSizeProbe(raw)
+	if err != nil || !reply {
 		return false
 	}
-	nonce := binary.BigEndian.Uint64(raw[1:9])
 	l.mu.Lock()
 	if !l.options.SizeProbe {
 		l.mu.Unlock()
@@ -72,12 +68,12 @@ func (l *Link) receiveSizeProbeReply(raw []byte, now time.Time) bool {
 	recovered := l.recoverLocked(now)
 	l.mu.Unlock()
 	if recovered {
-		slog.Info("link recovered", l.logAttrs("probe_bytes", sizeProbeBytes)...)
+		slog.Info("link recovered", l.logAttrs("probe_bytes", wire.SizeProbeSize)...)
 		l.record(model.EventLinkRecovered, "")
 		l.notifyStreamsHealthy()
 	}
 	if first {
-		l.logUp("rtt_ms", rtt.Milliseconds(), "probe_bytes", sizeProbeBytes)
+		l.logUp("rtt_ms", rtt.Milliseconds(), "probe_bytes", wire.SizeProbeSize)
 	}
 	return true
 }
@@ -99,9 +95,7 @@ func (l *Link) sizeProbeLocked(now time.Time) bool {
 	if !l.unverified && now.Sub(l.sizeVerified) < sizeProbeInterval {
 		return true
 	}
-	raw := make([]byte, sizeProbeBytes)
-	raw[0] = wire.MsgSizeProbe
-	binary.BigEndian.PutUint64(raw[1:9], l.sizeNonce+1)
+	raw := wire.AppendSizeProbe(nil, l.sizeNonce+1, false)
 	select {
 	case l.control <- raw:
 		l.sizeNonce++

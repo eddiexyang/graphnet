@@ -1,7 +1,6 @@
 package link
 
 import (
-	"encoding/binary"
 	"log/slog"
 	"time"
 
@@ -401,10 +400,7 @@ func (l *Link) heartbeat(now time.Time) bool {
 		return true
 	}
 	l.nextPing++
-	raw := make([]byte, wire.PingSize)
-	raw[0] = wire.MsgPing
-	binary.BigEndian.PutUint64(raw[1:], l.nextPing)
-	binary.BigEndian.PutUint64(raw[9:], l.lastPongNonce)
+	raw := wire.AppendPing(make([]byte, 0, wire.PingSize), l.nextPing, l.lastPongNonce)
 	select {
 	case l.control <- raw:
 		l.pending[l.nextPing] = now

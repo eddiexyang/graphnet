@@ -44,11 +44,7 @@ func (l *Link) SendRetirement(id string, ack bool) {
 	if err != nil || len(raw) != 32 {
 		return
 	}
-	kind := byte(wire.MsgRetire)
-	if ack {
-		kind = wire.MsgRetired
-	}
-	l.enqueueControl(append([]byte{kind}, raw...))
+	l.enqueueControl(wire.AppendRetire(nil, [32]byte(raw), ack))
 }
 
 func (l *Link) enqueueControl(raw []byte) {
@@ -63,11 +59,7 @@ func (l *Link) sendPathLocked() {
 	if !ok {
 		return
 	}
-	ack := byte(0)
-	if l.observedLocal != "" {
-		ack = 1
-	}
-	l.enqueueControl(append([]byte{wire.MsgPath, ack}, remote.String()...))
+	l.enqueueControl(wire.AppendPath(nil, l.observedLocal != "", remote.String()))
 }
 
 func (l *Link) handlePathControl(raw []byte) bool {
@@ -75,10 +67,11 @@ func (l *Link) handlePathControl(raw []byte) bool {
 		return false
 	}
 	if raw[0] == wire.MsgPath {
-		if len(raw) < 3 || len(raw) > wire.MaxPathSize || raw[1] > 1 {
+		ack, address, err := wire.ParsePath(raw)
+		if err != nil {
 			return false
 		}
-		observed, ok := endpointAddress(string(raw[2:]))
+		observed, ok := endpointAddress(address)
 		if !ok {
 			return false
 		}
@@ -89,20 +82,21 @@ func (l *Link) handlePathControl(raw []byte) bool {
 			return false
 		}
 		l.observedLocal = observed.String()
-		l.pathAcknowledged = l.pathAcknowledged || raw[1] == 1
-		if first || raw[1] == 0 {
+		l.pathAcknowledged = l.pathAcknowledged || ack
+		if first || !ack {
 			l.sendPathLocked()
 		}
 		return true
 	}
-	if (raw[0] != wire.MsgRetire && raw[0] != wire.MsgRetired) || len(raw) != wire.RetireSize {
+	id, ack, err := wire.ParseRetire(raw)
+	if err != nil {
 		return false
 	}
 	if _, ready := l.Path(); !ready {
 		return true
 	}
 	select {
-	case l.retirements <- Retirement{ID: hex.EncodeToString(raw[1:]), Ack: raw[0] == wire.MsgRetired}:
+	case l.retirements <- Retirement{ID: hex.EncodeToString(id[:]), Ack: ack}:
 	default:
 	}
 	return true

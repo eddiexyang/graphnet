@@ -2,7 +2,6 @@ package link
 
 import (
 	"crypto/rand"
-	"encoding/binary"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
@@ -51,10 +50,7 @@ func (e *Selector) Tick() {
 }
 
 func (l *Link) sendSelection(kind byte, term [16]byte, sequence uint64) {
-	raw := make([]byte, wire.SelectionSize)
-	raw[0] = kind
-	copy(raw[1:17], term[:])
-	binary.BigEndian.PutUint64(raw[17:], sequence)
+	raw := wire.AppendSelection(make([]byte, 0, wire.SelectionSize), wire.Selection{Kind: kind, Term: term, Sequence: sequence})
 	select {
 	case l.control <- raw:
 	default: // The Edge retries; never block forwarding on a full control queue.

@@ -219,6 +219,36 @@ func TestLinkMessages(t *testing.T) {
 	s.add("hello", wire.AppendHello(nil, hello))
 	s.add("hello_ack", wire.AppendHelloAck(nil))
 	s.add("credit", wire.AppendCredit(nil, 512<<10))
+	for _, reason := range []byte{wire.CloseNormal, wire.CloseProtocol, wire.CloseRetired, wire.CloseCredit} {
+		s.add(fmt.Sprintf("close/%d", reason), wire.AppendClose(nil, reason))
+	}
+	s.add("ping", wire.AppendPing(nil, 7, 6))
+	s.add("pong", wire.AppendPong(nil, 7))
+	term := [16]byte{0xa, 0xb, 0xc}
+	for _, kind := range []byte{wire.MsgPrepare, wire.MsgAccept, wire.MsgCommit, wire.MsgConfirm} {
+		s.add(fmt.Sprintf("selection/%d", kind), wire.AppendSelection(nil, wire.Selection{Kind: kind, Term: term, Sequence: 9}))
+	}
+	s.add("path", wire.AppendPath(nil, false, "198.51.100.7:24752"))
+	s.add("path/ack", wire.AppendPath(nil, true, "[2001:db8::7]:24752"))
+	linkID := [32]byte{1, 2, 3, 4, 31: 0xff}
+	s.add("retire", wire.AppendRetire(nil, linkID, false))
+	s.add("retired", wire.AppendRetire(nil, linkID, true))
+	s.add("size_probe", wire.AppendSizeProbe(nil, 3, false))
+	s.add("size_probe_reply", wire.AppendSizeProbe(nil, 3, true))
+	s.add("hop_delivered", wire.AppendHopDelivered(nil, wire.HopDelivered{Stream: 4, Consumed: 1 << 20, Delivered: 1<<20 - 5, FinConsumed: true, Explicit: true}))
+	packet := []byte{0x45, 0, 0, 20, 0, 0, 0x40, 0, 64, 6, 0, 0, 100, 64, 0, 1, 100, 64, 0, 2}
+	s.add("ip", wire.AppendIP(nil, 63, packet))
+	replay, err := wire.AppendOverlay(nil, wire.OverlayHeader{Kind: wire.OverlaySessionReplay, Network: networkID.Wire(), Source: initiatorID.Wire(), Destination: responderID.Wire(), HopLimit: 32}, []byte("0123456789abcdef0123"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.add("data", wire.AppendData(nil, replay))
+	s.add("link_state", wire.AppendLinkState(nil, []byte(`{"network":"n"}`)))
+	s.add("mux/data", append(wire.AppendMuxData(nil, 5, 1<<16, wire.MuxFin|wire.MuxEnd), "bytes"...))
+	s.add("mux/ack", wire.AppendMuxAck(nil, 5, wire.MuxAckFields{Received: 100, Limit: 1 << 20, Consumed: 90}))
+	s.add("mux/ack_relay", wire.AppendMuxAck(nil, 5, wire.MuxAckFields{Received: 100, Limit: 1 << 20, Consumed: 90, Delivered: 80, Relay: true}))
+	s.add("mux/reset", wire.AppendMuxReset(nil, 5, false))
+	s.add("mux/reset_abort", wire.AppendMuxReset(nil, 5, true))
 	s.check(t, "link.txt")
 }
 

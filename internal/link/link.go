@@ -327,7 +327,7 @@ func (l *Link) SendLinkState(payload []byte) bool {
 		return false
 	}
 	select {
-	case l.linkStateOut <- append([]byte{wire.MsgLinkState}, payload...):
+	case l.linkStateOut <- wire.AppendLinkState(nil, payload):
 		return true
 	default:
 		l.linkStateLost.Add(1)

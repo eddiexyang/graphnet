@@ -648,9 +648,7 @@ func TestMuxFrameHeaderInReusedStorage(t *testing.T) {
 	builder := newFrameBuilder(7, 100, 3)
 	builder.Write([]byte("abc"))
 	frame := builder.finish()[0]
-	want := make([]byte, wire.MuxDataHeader)
-	frameHeader(want, wire.MuxData, 7)
-	binary.BigEndian.PutUint64(want[10:18], 100)
+	want := wire.AppendMuxData(nil, 7, 100, 0)
 	if !bytes.Equal(frame.raw[:wire.MuxDataHeader], want) {
 		t.Fatalf("header %x, want %x", frame.raw[:wire.MuxDataHeader], want)
 	}

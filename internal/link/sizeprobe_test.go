@@ -40,8 +40,8 @@ func TestSizeProbeGatesHealth(t *testing.T) {
 		t.Fatal("link healthy before its size probe was answered")
 	}
 	probe := takeKind(l, wire.MsgSizeProbe)
-	if len(probe) != sizeProbeBytes {
-		t.Fatalf("probe length = %d, want %d", len(probe), sizeProbeBytes)
+	if len(probe) != wire.SizeProbeSize {
+		t.Fatalf("probe length = %d, want %d", len(probe), wire.SizeProbeSize)
 	}
 	reply := append([]byte{}, probe...)
 	reply[0] = wire.MsgSizeProbeReply
@@ -95,7 +95,7 @@ func TestHeldLinkRequiresFullSizedReplyAfterSizeProbeFailure(t *testing.T) {
 		t.Fatal("held link stopped probing")
 	}
 	probe := takeKind(l, wire.MsgSizeProbe)
-	if len(probe) != sizeProbeBytes {
+	if len(probe) != wire.SizeProbeSize {
 		t.Fatal("held link did not retry the failed size probe")
 	}
 	l.recordPong(l.nextPing, now.Add(time.Millisecond))
@@ -115,12 +115,12 @@ func TestSizeProbeAnswer(t *testing.T) {
 	if l.answerSizeProbe(make([]byte, 100)) {
 		t.Fatal("short probe answered")
 	}
-	probe := make([]byte, sizeProbeBytes)
+	probe := make([]byte, wire.SizeProbeSize)
 	probe[0] = wire.MsgSizeProbe
 	if !l.answerSizeProbe(probe) {
 		t.Fatal("probe not answered")
 	}
-	if reply := takeKind(l, wire.MsgSizeProbeReply); len(reply) != sizeProbeBytes {
+	if reply := takeKind(l, wire.MsgSizeProbeReply); len(reply) != wire.SizeProbeSize {
 		t.Fatal("probe reply is not full size")
 	}
 }

@@ -1,7 +1,6 @@
 package link
 
 import (
-	"encoding/binary"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
@@ -89,14 +88,11 @@ func (l *Link) readLoop() {
 				flush()
 			}
 		case wire.MsgHopDelivered:
-			if !l.quicStreams.Load() || len(raw) != wire.HopDeliveredSize {
+			h, err := wire.ParseHopDelivered(raw)
+			if !l.quicStreams.Load() || err != nil {
 				return
 			}
-			flags := raw[1]
-			streamID := binary.BigEndian.Uint64(raw[2:10])
-			consumed := binary.BigEndian.Uint64(raw[10:18])
-			delivered := binary.BigEndian.Uint64(raw[18:26])
-			l.options.QUICStreamHandler.ReceiveHopDelivered(l, streamID, consumed, delivered, flags&wire.HopFlagFin != 0, flags&wire.HopFlagExplicit != 0)
+			l.options.QUICStreamHandler.ReceiveHopDelivered(l, h.Stream, h.Consumed, h.Delivered, h.FinConsumed, h.Explicit)
 			l.sawStream(time.Now())
 		case wire.MsgLinkState:
 			if !l.linkStateReady.Load() || len(raw) < 2 {
@@ -113,14 +109,14 @@ func (l *Link) readLoop() {
 			}
 			l.sawStream(time.Now())
 		case wire.MsgPing:
-			if len(raw) != wire.PingSize {
+			nonce, lastPong, err := wire.ParsePing(raw)
+			if err != nil {
 				return
 			}
-			if !l.receivePing(binary.BigEndian.Uint64(raw[1:9]), binary.BigEndian.Uint64(raw[9:]), time.Now()) {
+			if !l.receivePing(nonce, lastPong, time.Now()) {
 				continue
 			}
-			response := append([]byte{}, raw[:wire.PongSize]...)
-			response[0] = wire.MsgPong
+			response := wire.AppendPong(make([]byte, 0, wire.PongSize), nonce)
 			select {
 			case l.control <- response:
 			case <-l.ctx.Done():
@@ -128,23 +124,20 @@ func (l *Link) readLoop() {
 			default:
 			}
 		case wire.MsgPrepare, wire.MsgAccept, wire.MsgCommit, wire.MsgConfirm:
-			if len(raw) != wire.SelectionSize {
+			s, err := wire.ParseSelection(raw)
+			if err != nil {
 				return
 			}
-			message := Selection{kind: raw[0], sequence: binary.BigEndian.Uint64(raw[17:])}
-			copy(message.term[:], raw[1:17])
-			if message.sequence == 0 || message.term == [16]byte{} {
-				return
-			}
+			message := Selection{kind: s.Kind, term: s.Term, sequence: s.Sequence}
 			select {
 			case l.selection <- message:
 			default:
 			}
 		case wire.MsgPong:
-			if len(raw) != wire.PongSize {
+			nonce, err := wire.ParsePong(raw)
+			if err != nil {
 				return
 			}
-			nonce := binary.BigEndian.Uint64(raw[1:])
 			l.recordPong(nonce, time.Now())
 		case wire.MsgSizeProbe:
 			if !l.answerSizeProbe(raw) {
