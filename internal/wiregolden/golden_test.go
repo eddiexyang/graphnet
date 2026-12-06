@@ -22,6 +22,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/wire"
+	"golang.org/x/crypto/blake2s"
 )
 
 var update = flag.Bool("update", false, "rewrite testdata/golden.txt")
@@ -146,6 +147,32 @@ func carrierHandshake(t testing.TB, carrier noise.Carrier, suite noise.Suite, ke
 	return msg1, msg2, ir, rr
 }
 
+// handshakeHashes computes h0 to h7 from the messages alone, as the design
+// states them: the hash chain needs nothing secret.
+func handshakeHashes(t testing.TB, suite noise.Suite, carrier noise.Carrier, msg1, msg2 []byte) [8][32]byte {
+	t.Helper()
+	names := map[noise.Suite]string{
+		noise.ChaChaPoly: "Noise_IK_25519_ChaChaPoly_BLAKE2s",
+		noise.AESGCM:     "Noise_IK_25519_AESGCM_BLAKE2s",
+		noise.AES128GCM:  "Noise_IK_25519_AES128GCM_BLAKE2s",
+	}
+	rs, err := noise.Ed25519PublicToX25519(responderKey.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mix := func(h [32]byte, data []byte) [32]byte { return blake2s.Sum256(append(h[:], data...)) }
+	var hs [8][32]byte
+	hs[0] = blake2s.Sum256([]byte(names[suite]))
+	hs[1] = mix(hs[0], append([]byte("GraphNet peer v3\x00"), byte(carrier)))
+	hs[2] = mix(hs[1], rs[:])
+	hs[3] = mix(hs[2], msg1[:32])
+	hs[4] = mix(hs[3], msg1[32:80])
+	hs[5] = mix(hs[4], msg1[80:])
+	hs[6] = mix(hs[5], msg2[:32])
+	hs[7] = mix(hs[6], msg2[32:])
+	return hs
+}
+
 // TestHandshake pins messages 1 and 2 and the keys of every suite and key
 // exchange, with randomness fixed.
 func TestHandshake(t *testing.T) {
@@ -162,6 +189,13 @@ func TestHandshake(t *testing.T) {
 			s.add(name+"link_id", ir.LinkID[:])
 			if kex == noise.X25519 {
 				s.add(name+"0rtt", rr.ZeroRTT)
+			}
+			hashes := handshakeHashes(t, suite, noise.UDP, msg1, msg2)
+			if hashes[7] != ir.LinkID || hashes[7] != rr.LinkID {
+				t.Fatalf("%s: h7 %x, Link ID %x", name, hashes[7], ir.LinkID)
+			}
+			for i, h := range hashes {
+				s.add(fmt.Sprintf("%sh%d", name, i), h[:])
 			}
 		}
 	}
