@@ -125,6 +125,8 @@ kill $STALL 2>/dev/null
 # Leaks: open and close connections, end every application connection,
 # let everything settle, then count.
 [ "$CHURN" -gt 0 ] && out "$(ip netns exec gn-a python3 "$LOAD" churn $OB 7000 $CHURN 16384 2>"$D/churn.log")"
+# Connections an Agent refused or packets it dropped, by reason (new builds).
+get /api/v1/telemetry | jq -r '.[] | "\(.agent_id[0:8]) " + ([.counters // {} | to_entries[] | select((.key | test("refused|peer_packets_dropped")) and .value > 0) | "\(.key)=\(.value)"] | join(" "))' | while read -r line; do out "counters $line"; done
 kill $SERVE; ip netns exec gn-b pkill iperf3
 # An ended connection waits up to 30 s for its far end's last delivery.
 sleep ${SETTLE:-45}

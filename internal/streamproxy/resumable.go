@@ -317,7 +317,8 @@ func (e *End) useLocked(hop hop.Hop, out, in uint64) {
 func (e *End) resend(h hop.Hop, out uint64) error {
 	chunks, ok := e.keep.From(out)
 	if !ok {
-		return ErrUnknownSession
+		base, end := e.keep.Bounds()
+		return fmt.Errorf("%w: this end keeps %d to %d, the other needs from %d", ErrUnknownSession, base, end, out)
 	}
 	defer func() {
 		for _, chunk := range chunks {
