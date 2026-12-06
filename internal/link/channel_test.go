@@ -8,7 +8,11 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -127,6 +131,29 @@ func channels(t testing.TB, kind noise.Carrier, suite noise.Suite, kex noise.KEX
 			l, _ := carrier.NewStream(y, false).Accept(context.Background())
 			acceptConn <- l
 		}()
+	case noise.WS:
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, brw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return
+			}
+			fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", carrier.WebSocketAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
+			brw.Flush()
+			ws, err := carrier.AcceptWebSocket(ctx, conn, brw.Reader, conn, conn.LocalAddr(), conn.RemoteAddr(), r.URL.Path)
+			if err != nil {
+				conn.Close()
+				acceptConn <- nil
+				return
+			}
+			acceptConn <- ws
+		}))
+		t.Cleanup(server.Close)
+		u, _ := url.Parse(strings.Replace(server.URL, "http://", "ws://", 1) + "/gn")
+		var err error
+		if dialConn, err = carrier.DialWebSocketAt(ctx, u, 4, netip.Addr{}, StreamIndex(dialerPub, acceptorPub)); err != nil {
+			t.Fatal(err)
+		}
+		recorded = func() []byte { return nil }
 	}
 	accepted := make(chan *NoiseChannel, 1)
 	go func() {
@@ -179,7 +206,7 @@ func roundTrip(t *testing.T, from, to *NoiseChannel, messages [][]byte) {
 }
 
 func TestChannelsEveryCarrierSuiteAndKEX(t *testing.T) {
-	for _, kind := range []noise.Carrier{noise.UDP, noise.TCP} {
+	for _, kind := range []noise.Carrier{noise.UDP, noise.TCP, noise.WS} {
 		for _, suite := range []noise.Suite{noise.ChaChaPoly, noise.AESGCM, noise.AES128GCM} {
 			for kex := noise.X25519; kex <= noise.MLKEM1024; kex++ {
 				p := channels(t, kind, suite, kex)
@@ -485,7 +512,7 @@ func TestUDPRoaming(t *testing.T) {
 // A Link message is at most wire.MaxPlaintext bytes: on TCP the largest frame
 // states 9099 body bytes.
 func TestMessageSizeLimit(t *testing.T) {
-	for _, kind := range []noise.Carrier{noise.UDP, noise.TCP} {
+	for _, kind := range []noise.Carrier{noise.UDP, noise.TCP, noise.WS} {
 		p := channels(t, kind, noise.AES128GCM, noise.X25519)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		largest := bytes.Repeat([]byte{wire.MsgIP}, wire.MaxPlaintext)
@@ -828,5 +855,62 @@ func TestSharedConnectionProperties(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Messages whose sealed sizes add up to the credit exactly are all sent at
+// once, without an overrun at the receiver; the next waits until the
+// receiver read enough to grant more.
+func TestCreditEndsOnAFrameBoundary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dialers, acceptors, _ := sharedLinks(t, ctx, 1)
+	d, a := dialers[0], acceptors[0]
+	go func() {
+		for {
+			buffers, err := d.ReceiveOwnedBatch(ctx)
+			packetbuf.ReleaseAll(buffers)
+			if err != nil {
+				return
+			}
+		}
+	}()
+	const sealed = 8192
+	count := creditWindow / sealed
+	message := func(i int) []byte {
+		m := bytes.Repeat([]byte{byte(i)}, sealed-noise.TagSize)
+		m[0] = wire.MsgData
+		return m
+	}
+	for i := range count {
+		sendCtx, sendCancel := context.WithTimeout(ctx, time.Second)
+		err := d.Send(sendCtx, message(i))
+		sendCancel()
+		if err != nil {
+			t.Fatalf("message %d of the %d the credit covers: %v", i, count, err)
+		}
+	}
+	sendCtx, sendCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	if err := d.Send(sendCtx, message(count)); err == nil {
+		t.Fatal("a message past the credit was sent before the receiver read")
+	}
+	sendCancel()
+	next := make(chan error, 1)
+	go func() { next <- d.Send(ctx, message(count)) }()
+	for got := 0; got <= count; {
+		buffers, err := a.ReceiveOwnedBatch(ctx)
+		if err != nil {
+			t.Fatalf("after %d messages: %v", got, err)
+		}
+		for _, b := range buffers {
+			if !bytes.Equal(b.Data, message(got)) {
+				t.Fatalf("message %d changed", got)
+			}
+			got++
+		}
+		packetbuf.ReleaseAll(buffers)
+	}
+	if err := <-next; err != nil {
+		t.Fatal(err)
 	}
 }
