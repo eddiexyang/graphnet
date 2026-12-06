@@ -1476,3 +1476,58 @@ func TestMuxOpenerAnnouncesWindowAfterItsFirstFrame(t *testing.T) {
 		t.Fatalf("the peer may send %d bytes, only the initial window", limit)
 	}
 }
+
+// Bytes a stream received stay in the Link's buffers until read; a stream
+// aborted unread, and a mux that closes, release every one of them.
+func TestMuxReleasesReceivedBuffers(t *testing.T) {
+	p := newMuxPair(t)
+	p.connect(t, true)
+	waitFor(t, "streams", p.a.Available)
+	deliver := func(id uint64, frames int) []*packetbuf.Buffer {
+		var given []*packetbuf.Buffer
+		for i := range frames {
+			payload := bytes.Repeat([]byte{byte(i)}, 100)
+			raw := append(wire.AppendMuxData(nil, id, uint64(i*len(payload)), 0), payload...)
+			owner := &packetbuf.Buffer{Data: raw}
+			if !p.b.receiveData(id, uint64(i*len(payload)), 0, raw[wire.MuxDataHeader:], owner) {
+				t.Fatal("frame refused")
+			}
+			owner.Release() // the Link's own reference
+			given = append(given, owner)
+		}
+		return given
+	}
+	held := func(given []*packetbuf.Buffer) int {
+		n := 0
+		for _, b := range given {
+			if b.Owners() > 0 {
+				n++
+			}
+		}
+		return n
+	}
+	open := func() uint64 {
+		s, err := p.a.Open(p.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.id
+	}
+
+	aborted := deliver(open(), 20)
+	r := p.accept(t)
+	if held(aborted) != len(aborted) {
+		t.Fatal("received bytes were not kept in the Link's buffers")
+	}
+	r.Abort()
+	if n := held(aborted); n != 0 {
+		t.Fatalf("an aborted stream kept %d buffers", n)
+	}
+
+	unread := deliver(open(), 20)
+	p.accept(t)
+	p.b.close()
+	if n := held(unread); n != 0 {
+		t.Fatalf("a closed mux kept %d buffers", n)
+	}
+}

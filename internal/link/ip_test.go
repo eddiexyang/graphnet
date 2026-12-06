@@ -249,3 +249,48 @@ func TestEveryLinkCarriesTCPPackets(t *testing.T) {
 func (c *pipeChannel) LocalAddr() net.Addr                 { return nil }
 func (c *pipeChannel) ReceiveWindow() (int, bool)          { return 0, false }
 func (c *pipeChannel) RenewalDue(after time.Duration) bool { return time.Since(c.Created()) >= after }
+
+// A Link that closes with frames queued behind a peer that stopped reading
+// releases every buffer it took, sent or not.
+func TestClosedLinkReleasesEveryBuffer(t *testing.T) {
+	local, _ := pipePair()
+	l := newTestLink(t, local, Options{})
+	frame := testFrame(t, []byte{1, 2, 3, 4})
+	var given []*packetbuf.Buffer
+	ctx := context.Background()
+	for range 8 {
+		batch := make([]*packetbuf.Buffer, 125)
+		for i := range batch {
+			batch[i] = &packetbuf.Buffer{Data: bytes.Clone(frame)}
+		}
+		given = append(given, batch...)
+		l.SendOwnedBatch(ctx, batch)
+	}
+	held := 0
+	for _, b := range given {
+		if b.Owners() > 0 {
+			held++
+		}
+	}
+	if held == 0 {
+		t.Fatal("no frame stayed queued; the test would prove nothing")
+	}
+	l.Close()
+	<-l.Done()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		left := 0
+		for _, b := range given {
+			if b.Owners() > 0 {
+				left++
+			}
+		}
+		if left == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d buffers never released (%d were queued at close)", left, len(given), held)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
