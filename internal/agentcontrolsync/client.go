@@ -488,7 +488,7 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 	}
 	defer func() { c.failedTargets[target.key] = true }()
 	dialCtx, stop := context.WithTimeout(ctx, 4*time.Second)
-	conn, resp, err := websocket.Dial(dialCtx, c.server+"/api/v1/agent/control", &websocket.DialOptions{HTTPClient: c.http, Subprotocols: []string{model.DeltaSubprotocol, model.RoutingSubprotocol}, CompressionMode: websocket.CompressionNoContextTakeover})
+	conn, resp, err := websocket.Dial(dialCtx, c.server+"/api/v1/agent/control", &websocket.DialOptions{HTTPClient: c.http, Subprotocols: []string{model.ControlSubprotocol}, CompressionMode: websocket.CompressionNoContextTakeover})
 	stop()
 	if err != nil {
 		if resp != nil {
@@ -576,12 +576,10 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 		report := c.Report()
 		routes := withoutRoutes(&report)
 		comparison := previous
-		if conn.Subprotocol() == model.DeltaSubprotocol {
-			comparison.AppliedRevision = report.AppliedRevision
-		}
+		comparison.AppliedRevision = report.AppliedRevision
 		events := c.reconcile.Events(sentEvents)
 		changed := reportChanged(comparison, report) || len(events) > 0
-		if conn.Subprotocol() == model.DeltaSubprotocol && previous.Version != "" && !changed && !settling && time.Since(lastReport) < idleReportInterval {
+		if previous.Version != "" && !changed && !settling && time.Since(lastReport) < idleReportInterval {
 			if report.ConfigError == "" && (force || previous.AppliedRevision != report.AppliedRevision) {
 				writeCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 				err := wsjson.Write(writeCtx, conn, model.ControlMessage{Type: "ack_revision", Ack: &model.RevisionAck{AppliedRevision: report.AppliedRevision}})
@@ -655,16 +653,16 @@ func (c *Client) readControl(ctx context.Context, conn *websocket.Conn, id model
 				c.mu.Unlock()
 			}
 		case "routes":
-			if !model.SupportsRoutes(conn.Subprotocol()) || message.Routes == nil {
-				return errors.New("unnegotiated or missing live routes")
+			if message.Routes == nil {
+				return errors.New("missing live routes")
 			}
 			if err := c.reconcile.AcceptRoutes(*message.Routes); err != nil {
 				return err
 			}
 		case "config", "config_delta":
 			if message.Type == "config_delta" {
-				if conn.Subprotocol() != model.DeltaSubprotocol || message.Delta == nil || received == nil {
-					return errors.New("unnegotiated or baseless configuration delta")
+				if message.Delta == nil || received == nil {
+					return errors.New("baseless configuration delta")
 				}
 				next, err := message.Delta.Apply(*received)
 				if err != nil {

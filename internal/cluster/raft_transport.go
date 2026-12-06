@@ -34,7 +34,7 @@ type streamLayer struct {
 func newStreamLayer(r *Runtime) *streamLayer {
 	l := &streamLayer{runtime: r, incoming: make(chan net.Conn), done: make(chan struct{})}
 	l.channels = newChannels(r.ctx, r.Identity.ID, func(ctx context.Context, id model.ID) (net.Conn, error) {
-		ws, err := r.dial(ctx, id, true)
+		ws, err := r.dial(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -63,16 +63,7 @@ func (l *streamLayer) Accept() (net.Conn, error) {
 func (l *streamLayer) Dial(id raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(l.runtime.ctx, timeout)
 	defer cancel()
-	conn, err := l.open(ctx, model.ID(id), raftStream)
-	if !errors.Is(err, errLegacyPeer) {
-		return conn, err
-	}
-	ws, err := l.runtime.dial(ctx, model.ID(id), false)
-	if err != nil {
-		return nil, err
-	}
-	conn, _ = controlcarrier.WebSocketStream(ws, l.Addr(), address(id))
-	return conn, nil
+	return l.open(ctx, model.ID(id), raftStream)
 }
 func (r *Runtime) Authenticate(req *http.Request) bool {
 	if req.TLS == nil || len(req.TLS.VerifiedChains) == 0 || len(req.TLS.PeerCertificates) == 0 {
@@ -87,7 +78,6 @@ func (r *Runtime) Authenticate(req *http.Request) bool {
 	return ok && key.Equal(ed25519.PublicKey(p.PublicKey))
 }
 func (r *Runtime) Register(mux *http.ServeMux) {
-	r.registerStatus(mux)
 	mux.HandleFunc("GET /api/v1/cluster/raft", func(w http.ResponseWriter, req *http.Request) {
 		if !r.Authenticate(req) {
 			http.Error(w, "server identity required", http.StatusForbidden)
@@ -102,48 +92,25 @@ func (r *Runtime) Register(mux *http.ServeMux) {
 		if err != nil {
 			return
 		}
-		conn, done := controlcarrier.WebSocketStream(ws, r.layer.Addr(), address(req.TLS.PeerCertificates[0].Subject.CommonName))
+		peer := model.ID(req.TLS.PeerCertificates[0].Subject.CommonName)
+		if ws.Subprotocol() != channelProtocol {
+			ws.Close(websocket.StatusProtocolError, "cluster channel subprotocol required")
+			return
+		}
+		conn, done := controlcarrier.WebSocketStream(ws, r.layer.Addr(), address(peer))
 		defer conn.Close()
-		if ws.Subprotocol() == channelProtocol {
-			if _, err := r.peer(model.ID(req.TLS.PeerCertificates[0].Subject.CommonName)); err != nil {
-				return
-			}
-			ch, err := r.layer.channels.attach(model.ID(req.TLS.PeerCertificates[0].Subject.CommonName), conn, false)
-			if err != nil {
-				return
-			}
-			select {
-			case <-ch.session.CloseChan():
-			case <-done:
-			case <-r.ctx.Done():
-			}
+		if _, err := r.peer(peer); err != nil {
+			return
+		}
+		ch, err := r.layer.channels.attach(peer, conn, false)
+		if err != nil {
 			return
 		}
 		select {
-		case r.layer.incoming <- conn:
-		case <-r.ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-			return
-		}
-		select {
+		case <-ch.session.CloseChan():
 		case <-done:
 		case <-r.ctx.Done():
 		}
-	})
-	mux.HandleFunc("POST /api/v1/cluster/commit", func(w http.ResponseWriter, req *http.Request) {
-		if !r.Authenticate(req) {
-			http.Error(w, "server identity required", http.StatusForbidden)
-			return
-		}
-		var command store.Command
-		if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxStateBytes)).Decode(&command); err != nil {
-			http.Error(w, "invalid command", 400)
-			return
-		}
-		result := r.applyResult(command)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(result)
 	})
 }
 

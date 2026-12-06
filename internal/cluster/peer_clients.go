@@ -1,13 +1,11 @@
 package cluster
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -106,56 +104,7 @@ func (r *Runtime) peer(id model.ID) (model.Server, error) {
 	}
 	return model.Server{}, errors.New("unknown server")
 }
-func (r *Runtime) requestDirect(ctx context.Context, id model.ID, path string, input, output any) error {
-	p, err := r.peer(id)
-	if err != nil {
-		return err
-	}
-	raw, err := json.Marshal(input)
-	if err != nil {
-		return err
-	}
-	for _, ep := range r.clients.endpoints(p) {
-		if ep.Source == model.Observed && time.Now().After(ep.ExpiresAt) {
-			continue
-		}
-		attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
-		req, e := http.NewRequestWithContext(attempt, http.MethodPost, ep.Origin()+path, bytes.NewReader(raw))
-		if e != nil {
-			cancel()
-			return e
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, e := r.clients.client(p, ep).Do(req)
-		if e == nil {
-			r.clients.remember(p, ep, true)
-			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxStateBytes+1))
-			resp.Body.Close()
-			cancel()
-			if readErr != nil {
-				return readErr
-			}
-			if resp.StatusCode != 200 {
-				return fmt.Errorf("server returned %d", resp.StatusCode)
-			}
-			if len(body) > maxStateBytes {
-				return errors.New("cluster response too large")
-			}
-			return json.Unmarshal(body, output)
-		}
-		cancel()
-		r.clients.remember(p, ep, false)
-		err = e
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-	}
-	if err == nil {
-		err = errors.New("no reachable server endpoints")
-	}
-	return err
-}
-func (r *Runtime) dial(ctx context.Context, id model.ID, multiplex bool) (*websocket.Conn, error) {
+func (r *Runtime) dial(ctx context.Context, id model.ID) (*websocket.Conn, error) {
 	p, err := r.peer(id)
 	if err != nil {
 		return nil, err
@@ -165,17 +114,14 @@ func (r *Runtime) dial(ctx context.Context, id model.ID, multiplex bool) (*webso
 			continue
 		}
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
-		options := &websocket.DialOptions{HTTPClient: r.clients.client(p, ep), CompressionMode: websocket.CompressionDisabled}
-		if multiplex {
-			options.Subprotocols = []string{channelProtocol}
-		}
+		options := &websocket.DialOptions{HTTPClient: r.clients.client(p, ep), CompressionMode: websocket.CompressionDisabled, Subprotocols: []string{channelProtocol}}
 		ws, resp, e := websocket.Dial(attempt, ep.Origin()+"/api/v1/cluster/raft", options)
 		cancel()
 		if e == nil {
 			r.clients.remember(p, ep, true)
-			if multiplex && ws.Subprotocol() != channelProtocol {
+			if ws.Subprotocol() != channelProtocol {
 				ws.CloseNow()
-				return nil, errLegacyPeer
+				return nil, errors.New("server does not speak the cluster channel")
 			}
 			return ws, nil
 		}
@@ -226,7 +172,7 @@ func (c *clients) remember(p model.Server, e model.ServerEndpoint, success bool)
 }
 
 // Control RPCs share the same channel as Raft, including reverse requests to
-// peers whose listeners are unreachable. Only old peers use the HTTP fallback.
+// peers whose listeners are unreachable.
 func (r *Runtime) request(ctx context.Context, id model.ID, path string, input, output any) error {
 	request := channelRequest{Path: path}
 	if command, ok := input.(store.Command); ok {
@@ -240,9 +186,6 @@ func (r *Runtime) request(ctx context.Context, id model.ID, path string, input, 
 		return errors.New("cluster request too large")
 	}
 	conn, err := r.layer.open(ctx, id, requestStream)
-	if errors.Is(err, errLegacyPeer) {
-		return r.requestDirect(ctx, id, path, input, output)
-	}
 	if err != nil {
 		return err
 	}

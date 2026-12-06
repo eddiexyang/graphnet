@@ -89,8 +89,12 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, err)
 		return
 	}
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{model.DeltaSubprotocol, model.RoutingSubprotocol}, CompressionMode: websocket.CompressionNoContextTakeover})
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{model.ControlSubprotocol}, CompressionMode: websocket.CompressionNoContextTakeover})
 	if err != nil {
+		return
+	}
+	if conn.Subprotocol() != model.ControlSubprotocol {
+		conn.Close(websocket.StatusProtocolError, "control subprotocol required")
 		return
 	}
 	conn.SetReadLimit(maxBody)
@@ -154,7 +158,7 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 			}
 			message.Type = "config"
 			message.Snapshot = &snapshot
-			if !first && conn.Subprotocol() == model.DeltaSubprotocol {
+			if !first {
 				if delta := model.EndpointDeltaFrom(previous, snapshot); delta != nil {
 					message.Type, message.Delta, message.Snapshot = "config_delta", delta, nil
 				}
@@ -162,7 +166,7 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 			last = snapshot.Revision
 			first = false
 			routeHash = ""
-		} else if model.SupportsRoutes(conn.Subprotocol()) {
+		} else {
 			s.mu.Lock()
 			ack := s.statuses[id].AppliedRevision
 			s.mu.Unlock()
@@ -227,8 +231,8 @@ func (s *Server) readAgent(ctx context.Context, conn *websocket.Conn, id model.I
 		}
 		fullReport := message.Type == "ack"
 		if message.Type == "ack_revision" {
-			if conn.Subprotocol() != model.DeltaSubprotocol || message.Ack == nil {
-				return errors.New("unnegotiated or missing revision acknowledgement")
+			if message.Ack == nil {
+				return errors.New("missing revision acknowledgement")
 			}
 			s.mu.Lock()
 			status := s.statuses[id]
@@ -321,7 +325,7 @@ func validateReport(snapshot model.Snapshot, report model.AgentReport) error {
 		}
 	}
 
-	if report.AppliedRevision > snapshot.Revision || len(report.RoutingHash) > 64 || len(report.Version) > 128 || len(report.ConfigError) > 4096 || len(report.RuntimeError) > 4096 || len(report.Links) > 4096 || len(report.Capabilities) > 16 {
+	if report.AppliedRevision > snapshot.Revision || len(report.RoutingHash) > 64 || len(report.Version) > 128 || len(report.ConfigError) > 4096 || len(report.RuntimeError) > 4096 || len(report.Links) > 4096 {
 		return errors.New("invalid agent report")
 	}
 	if report.Resources != nil {

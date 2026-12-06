@@ -7,8 +7,6 @@ import (
 	"fmt"
 )
 
-const RoutingSubprotocol = "graphnet.control.routes.v1"
-
 // RouteUpdate replaces only forwarding tables for one immutable configuration.
 // Peer admission and dialing remain enabled even when all routes are withdrawn.
 type RouteUpdate struct {

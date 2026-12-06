@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"sync"
@@ -14,7 +13,6 @@ import (
 
 const channelProtocol = "graphnet.cluster.v1"
 
-var errLegacyPeer = errors.New("server does not support bidirectional cluster channels")
 
 type channel struct {
 	session  *yamux.Session

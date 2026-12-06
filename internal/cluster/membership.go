@@ -2,8 +2,6 @@ package cluster
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
 	"sync"
 	"time"
 
@@ -168,17 +166,6 @@ func (r *Runtime) StartMembership(local func() []model.AgentStatus) {
 		}
 	}()
 }
-func (r *Runtime) registerStatus(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/v1/cluster/status", func(w http.ResponseWriter, req *http.Request) {
-		if !r.Authenticate(req) {
-			http.Error(w, "server identity required", http.StatusForbidden)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(r.Status())
-	})
-}
-
 // Software status travels over the existing bidirectional cluster channel.
 func (r *Runtime) SetSoftwareStatus(fn func() (string, *model.UpdateStatus)) {
 	r.status.mu.Lock()

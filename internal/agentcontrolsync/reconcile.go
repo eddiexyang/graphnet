@@ -67,7 +67,7 @@ func NewReconciler(cache *Cache, runtime Runtime) *Reconciler {
 }
 func (r *Reconciler) Report(version string) model.AgentReport {
 	r.mu.Lock()
-	report := model.AgentReport{Version: version, AppliedRevision: r.applied, ConfigError: r.configError, RoutingHash: r.routingHash, Capabilities: []string{model.CapabilityMultiExit}}
+	report := model.AgentReport{Version: version, AppliedRevision: r.applied, ConfigError: r.configError, RoutingHash: r.routingHash}
 	if r.restored != nil {
 		// A rebuilt controller may be behind the cached revision and rejects
 		// reports ahead of it; report nothing applied until it confirms one.

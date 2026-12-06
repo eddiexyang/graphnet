@@ -7,11 +7,9 @@ import (
 	"time"
 )
 
-const DeltaSubprotocol = "graphnet.control.delta.v1"
-
-func SupportsRoutes(protocol string) bool {
-	return protocol == RoutingSubprotocol || protocol == DeltaSubprotocol
-}
+// ControlSubprotocol is the Agent control channel's: configuration as full
+// snapshots and deltas, live routes, and revision acknowledgements.
+const ControlSubprotocol = "graphnet.control.delta.v1"
 
 // SnapshotDelta is relative to the last snapshot received on this connection,
 // not the last snapshot applied by the runtime. Reconnects always start full.

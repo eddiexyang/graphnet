@@ -163,7 +163,7 @@ func TestAgentRegisteredByPublicKey(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	wsClient := &http.Client{Transport: &testChallengeRoundTripper{base: agent.Transport, id: id, key: key, challengeValue: challenge()}}
-	conn, resp, err := websocket.Dial(ctx, strings.Replace(server.URL, "https://", "wss://", 1)+"/api/v1/agent/control", &websocket.DialOptions{HTTPClient: wsClient, Subprotocols: []string{model.DeltaSubprotocol}})
+	conn, resp, err := websocket.Dial(ctx, strings.Replace(server.URL, "https://", "wss://", 1)+"/api/v1/agent/control", &websocket.DialOptions{HTTPClient: wsClient, Subprotocols: []string{model.ControlSubprotocol}})
 	if err != nil {
 		t.Fatalf("control stream by ID over direct TLS: %v %v", err, resp)
 	}

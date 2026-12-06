@@ -138,7 +138,7 @@ func TestSignedChallengeRequiresTLSAndBindsRequest(t *testing.T) {
 	dial := func(rt http.RoundTripper) (*websocket.Conn, int) {
 		t.Helper()
 		hc := &http.Client{Transport: rt}
-		conn, resp, err := websocket.Dial(ctx, strings.Replace(server.URL, "https://", "wss://", 1)+"/api/v1/agent/control", &websocket.DialOptions{HTTPClient: hc, Subprotocols: []string{model.DeltaSubprotocol}})
+		conn, resp, err := websocket.Dial(ctx, strings.Replace(server.URL, "https://", "wss://", 1)+"/api/v1/agent/control", &websocket.DialOptions{HTTPClient: hc, Subprotocols: []string{model.ControlSubprotocol}})
 		if err != nil {
 			if resp == nil {
 				t.Fatal(err)
@@ -158,6 +158,16 @@ func TestSignedChallengeRequiresTLSAndBindsRequest(t *testing.T) {
 		t.Fatalf("first message %q: %v", first.Type, err)
 	}
 	conn.CloseNow()
+
+	// A signed Agent that offers no control subprotocol gets no configuration.
+	bare, _, err := websocket.Dial(ctx, strings.Replace(server.URL, "https://", "wss://", 1)+"/api/v1/agent/control", &websocket.DialOptions{HTTPClient: &http.Client{Transport: &testChallengeRoundTripper{base: baseTransport, id: id, key: key, challengeValue: challenge()}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Read(ctx, bare, &first); websocket.CloseStatus(err) != websocket.StatusProtocolError {
+		t.Fatalf("a connection without the control subprotocol read %q, %v", first.Type, err)
+	}
+	bare.CloseNow()
 
 	other := ed25519.NewKeyFromSeed(make([]byte, 32))
 	expired := challenge()

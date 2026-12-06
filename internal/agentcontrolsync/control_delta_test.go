@@ -32,7 +32,7 @@ func TestReceivedDeltasSurviveApplyCoalescing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{model.DeltaSubprotocol}})
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{model.ControlSubprotocol}})
 		if err != nil {
 			return
 		}
@@ -50,7 +50,7 @@ func TestReceivedDeltasSurviveApplyCoalescing(t *testing.T) {
 		<-ctx.Done()
 	}))
 	defer server.Close()
-	conn, _, err := websocket.Dial(ctx, strings.Replace(server.URL, "http://", "ws://", 1), &websocket.DialOptions{Subprotocols: []string{model.DeltaSubprotocol}})
+	conn, _, err := websocket.Dial(ctx, strings.Replace(server.URL, "http://", "ws://", 1), &websocket.DialOptions{Subprotocols: []string{model.ControlSubprotocol}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestRenewalSendsSmallAcknowledgement(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{model.DeltaSubprotocol}})
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{model.ControlSubprotocol}})
 		if err != nil {
 			result <- err
 			return
@@ -188,7 +188,7 @@ func TestPersistentConfigErrorNeverSendsAckRevision(t *testing.T) {
 	ackRevSeen := make(chan model.ControlMessage, 1)
 	fullErrAckSeen := make(chan struct{}, 4)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{model.DeltaSubprotocol}})
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{model.ControlSubprotocol}})
 		if err != nil {
 			return
 		}
