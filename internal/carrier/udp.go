@@ -371,6 +371,13 @@ func (d *Datagram) remoteAddr() netip.AddrPort {
 	return d.remote
 }
 
+// A session whose handshake has not completed lasts udpPendingLifetime; an
+// authenticated one, udpIdleLifetime after its last authenticated packet.
+const (
+	udpPendingLifetime = 10 * time.Second
+	udpIdleLifetime    = 2 * time.Minute
+)
+
 func (h *UDP) expireLoop() {
 	defer h.wg.Done()
 	ticker := time.NewTicker(time.Second)
@@ -380,22 +387,27 @@ func (h *UDP) expireLoop() {
 		case <-h.done:
 			return
 		case now := <-ticker.C:
-			h.mu.Lock()
-			expired := []*Datagram{}
-			for _, peer := range h.peers {
-				limit := 10 * time.Second
-				if peer.authenticated.Load() {
-					limit = 2 * time.Minute
-				}
-				if now.Sub(time.Unix(0, peer.lastSeen.Load())) > limit {
-					expired = append(expired, peer)
-				}
-			}
-			h.mu.Unlock()
-			for _, peer := range expired {
-				peer.Close()
-			}
+			h.expire(now)
 		}
+	}
+}
+
+// expire closes the sessions past their lifetime at now.
+func (h *UDP) expire(now time.Time) {
+	h.mu.Lock()
+	expired := []*Datagram{}
+	for _, peer := range h.peers {
+		limit := udpPendingLifetime
+		if peer.authenticated.Load() {
+			limit = udpIdleLifetime
+		}
+		if now.Sub(time.Unix(0, peer.lastSeen.Load())) > limit {
+			expired = append(expired, peer)
+		}
+	}
+	h.mu.Unlock()
+	for _, peer := range expired {
+		peer.Close()
 	}
 }
 func (d *Datagram) LocalAddr() net.Addr  { return d.hub.socketFor(d.remoteAddr().Addr()).LocalAddr() }
