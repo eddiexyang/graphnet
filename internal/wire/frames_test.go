@@ -74,7 +74,39 @@ func FuzzLinkMessages(f *testing.F) {
 	f.Add(AppendClose(nil, CloseCredit))
 	f.Add([]byte{UDPData, 0, 0, 0, 1, 0, 0, 0, 2})
 	f.Add([]byte{0x80, 0, 0, 1, 0x23, 0x8b})
+	f.Add(AppendPing(nil, 7, 6))
+	f.Add(AppendPong(nil, 7))
+	f.Add(AppendSelection(nil, Selection{Kind: MsgCommit, Term: [16]byte{1}, Sequence: 2}))
+	f.Add(AppendPath(nil, true, "192.0.2.1:9"))
+	f.Add(AppendRetire(nil, [32]byte{1}, false))
+	f.Add(AppendHopDelivered(nil, HopDelivered{Stream: 1, Consumed: 2, Delivered: 3, FinConsumed: true}))
 	f.Fuzz(func(t *testing.T, raw []byte) {
+		if nonce, last, err := ParsePing(raw); err == nil && !bytes.Equal(AppendPing(nil, nonce, last), raw) {
+			t.Fatal("PING does not encode back")
+		}
+		if nonce, err := ParsePong(raw); err == nil && !bytes.Equal(AppendPong(nil, nonce), raw) {
+			t.Fatal("PONG does not encode back")
+		}
+		if s, err := ParseSelection(raw); err == nil && !bytes.Equal(AppendSelection(nil, s), raw) {
+			t.Fatal("selection does not encode back")
+		}
+		if ack, observed, err := ParsePath(raw); err == nil && !bytes.Equal(AppendPath(nil, ack, observed), raw) {
+			t.Fatal("PATH does not encode back")
+		}
+		if id, ack, err := ParseRetire(raw); err == nil && !bytes.Equal(AppendRetire(nil, id, ack), raw) {
+			t.Fatal("RETIRE does not encode back")
+		}
+		if nonce, reply, err := ParseSizeProbe(raw); err == nil && !bytes.Equal(AppendSizeProbe(nil, nonce, reply)[:9], raw[:9]) {
+			t.Fatal("SIZEPROBE does not encode back")
+		}
+		if h, err := ParseHopDelivered(raw); err == nil {
+			// Flag bits other than FIN and explicit carry nothing.
+			want := bytes.Clone(raw)
+			want[1] &= HopFlagFin | HopFlagExplicit
+			if !bytes.Equal(AppendHopDelivered(nil, h), want) {
+				t.Fatal("HOP_DELIVERED does not encode back")
+			}
+		}
 		if h, err := ParseHello(raw); err == nil && !bytes.Equal(AppendHello(nil, h), raw) {
 			t.Fatal("HELLO does not encode back")
 		}
