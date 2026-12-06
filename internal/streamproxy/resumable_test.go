@@ -125,3 +125,63 @@ func (h *chunkHop) SetWriteDeadline(time.Time) error    { return nil }
 func (h *chunkHop) ReadWindow() (int, error)            { return 64 << 10, nil }
 func (h *chunkHop) WriteKept(hop.Kept) (bool, error)    { return false, nil }
 func (h *chunkHop) RelayTo(dst hop.Hop) (int64, error)  { return relayCopy(dst, h) }
+
+// gatedHop is a chain whose next read waits for release, then returns n
+// bytes, as a read under way on a chain being replaced does.
+type gatedHop struct {
+	chunkHop
+	entered, release chan struct{}
+	n                int
+}
+
+func (h *gatedHop) Read(p []byte) (int, error) {
+	close(h.entered)
+	<-h.release
+	return h.n, nil
+}
+
+// When a newer chain arrives while this end is reading from the old one,
+// the answer counts the bytes that read still delivers: otherwise the far
+// end, which learns of their delivery on the old chain, releases bytes the
+// new chain is asked to resend.
+func TestAcceptAnswersAfterAReadOnTheReplacedChain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	old := &gatedHop{chunkHop: chunkHop{done: make(chan struct{})}, entered: make(chan struct{}), release: make(chan struct{}), n: 100}
+	e := NewEgress(ctx, old, func(uint32) {}, &Counters{})
+	defer e.Abort()
+	read := make(chan int, 1)
+	go func() {
+		n, _ := e.Read(make([]byte, 256))
+		read <- n
+	}()
+	<-old.entered
+	answered := make(chan uint64, 1)
+	accepted := make(chan error, 1)
+	go func() {
+		accepted <- e.Accept(&chunkHop{done: make(chan struct{})}, 1, 0, 0, true, func(from uint64) error {
+			answered <- from
+			return nil
+		})
+	}()
+	select {
+	case from := <-answered:
+		t.Fatalf("answered %d while a read on the replaced chain was under way", from)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(old.release)
+	if n := <-read; n != 100 {
+		t.Fatalf("the read delivered %d bytes", n)
+	}
+	select {
+	case from := <-answered:
+		if from != 100 {
+			t.Fatalf("answered %d, not the 100 bytes delivered", from)
+		}
+	case <-ctx.Done():
+		t.Fatal("no answer")
+	}
+	if err := <-accepted; err != nil {
+		t.Fatal(err)
+	}
+}

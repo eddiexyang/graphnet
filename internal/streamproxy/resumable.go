@@ -184,6 +184,9 @@ type End struct {
 	in          uint64 // session offset where the hop's received bytes start
 	inRead      uint64 // received bytes read from the hop
 	read        uint64 // received bytes delivered to the local connection
+	// reading counts reads from inHop under way outside the lock: bytes
+	// they take from a chain being replaced still reach the connection.
+	reading int
 	eof         bool   // the local connection ended its writes
 	ended       bool   // the received direction ended
 	leftover    []byte
@@ -371,6 +374,12 @@ func (e *End) Accept(hop hop.Hop, gen uint32, down, up uint64, at bool, answer f
 	e.hop, e.inHop, e.gen = nil, nil, gen
 	e.replacement = hop
 	e.markOrphanLocked()
+	// A read under way on the replaced chain, now aborted, may still
+	// deliver bytes; the answer states where this end stands after it, or
+	// the far end would release bytes the new chain is asked to resend.
+	for e.reading > 0 && !e.done {
+		e.cond.Wait()
+	}
 	if at {
 		down = max(down, e.read)
 	}
@@ -930,7 +939,16 @@ func (e *End) input() (hop.Hop, uint64, error) {
 	if position := e.in + e.inRead; e.read > position {
 		skip = e.read - position
 	}
+	e.reading++
 	return e.inHop, skip, nil
+}
+
+// doneReading ends a read input began.
+func (e *End) doneReading() {
+	e.mu.Lock()
+	e.reading--
+	e.cond.Broadcast()
+	e.mu.Unlock()
 }
 
 // ReadWindow reports bytes Read can return without waiting.
@@ -941,13 +959,17 @@ func (e *End) ReadWindow() (int, error) {
 			return 0, err
 		}
 		if skip > 0 && e.discard(hop, skip) != nil {
+			e.doneReading()
 			continue
 		}
 		n, err := hop.ReadWindow()
 		if err == nil {
+			e.doneReading()
 			return n, nil
 		}
-		if err := e.received(hop, 0, err); err != nil {
+		err = e.received(hop, 0, err)
+		e.doneReading()
+		if err != nil {
 			return 0, err
 		}
 	}
@@ -963,6 +985,7 @@ func (e *End) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		if skip > 0 && e.discard(hop, skip) != nil {
+			e.doneReading()
 			continue
 		}
 		n, err := hop.Read(p)
@@ -970,9 +993,12 @@ func (e *End) Read(p []byte) (int, error) {
 			if n > 0 {
 				_ = e.received(hop, n, nil)
 			}
+			e.doneReading()
 			return n, os.ErrDeadlineExceeded
 		}
-		if err := e.received(hop, n, err); err != nil || n > 0 {
+		err = e.received(hop, n, err)
+		e.doneReading()
+		if err != nil || n > 0 {
 			return n, err
 		}
 	}
