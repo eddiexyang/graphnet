@@ -623,3 +623,113 @@ func TestUDPDropsForgedDatagrams(t *testing.T) {
 		t.Fatalf("received %x, want only %x", got, message)
 	}
 }
+
+// authorizeOnly lets in the peer whose Ed25519 key is pub alone.
+func authorizeOnly(pub ed25519.PublicKey) Authorize {
+	return func(in noise.Initiation) (ed25519.PublicKey, error) {
+		x, _ := noise.Ed25519PublicToX25519(pub)
+		if in.Peer != x {
+			return nil, errors.New("not allowed")
+		}
+		return pub, nil
+	}
+}
+
+// Two nodes that dial each other at once, on one UDP socket pair or on one
+// hole-punched TCP connection, complete two independent handshakes: two
+// Links with their own IDs, each carrying messages both ways.
+func TestCrossHandshake(t *testing.T) {
+	type side struct {
+		key  ed25519.PrivateKey
+		peer ed25519.PublicKey
+	}
+	x, y := side{dialerKey, acceptorPub}, side{acceptorKey, dialerPub}
+	run := func(t *testing.T, kind noise.Carrier, dial func(s side) (carrier.Conn, error), accept func(s side) (carrier.Conn, error)) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		type result struct {
+			ch  *NoiseChannel
+			err error
+		}
+		results := make([]chan result, 4)
+		for i := range results {
+			results[i] = make(chan result, 1)
+		}
+		for i, s := range []side{x, y} {
+			go func() {
+				conn, err := dial(s)
+				if err == nil {
+					var ch *NoiseChannel
+					ch, err = DialChannel(ctx, conn, DialConfig{Identity: s.key, Peer: s.peer, Suite: noise.ChaChaPoly, KEX: noise.X25519, Carrier: kind})
+					results[2*i] <- result{ch, err}
+					return
+				}
+				results[2*i] <- result{nil, err}
+			}()
+			go func() {
+				conn, err := accept(s)
+				if err == nil {
+					var ch *NoiseChannel
+					ch, err = AcceptChannel(ctx, conn, kind, s.key, nil, authorizeOnly(s.peer))
+					results[2*i+1] <- result{ch, err}
+					return
+				}
+				results[2*i+1] <- result{nil, err}
+			}()
+		}
+		var ch [4]*NoiseChannel // x dialed, x accepted, y dialed, y accepted
+		for i := range ch {
+			r := <-results[i]
+			if r.err != nil {
+				t.Fatalf("handshake %d: %v", i, r.err)
+			}
+			ch[i] = r.ch
+			t.Cleanup(func() { r.ch.Close() })
+		}
+		// x's dial is y's accept, and the other way round.
+		if ch[0].keys.LinkID != ch[3].keys.LinkID || ch[2].keys.LinkID != ch[1].keys.LinkID {
+			t.Fatal("a dial and its accept disagree on the Link")
+		}
+		if ch[0].keys.LinkID == ch[2].keys.LinkID {
+			t.Fatal("the two handshakes made one Link")
+		}
+		for _, p := range [][2]int{{0, 3}, {3, 0}, {2, 1}, {1, 2}} {
+			roundTrip(t, ch[p[0]], ch[p[1]], [][]byte{{wire.MsgPing, byte(p[0]), byte(p[1])}})
+		}
+	}
+	t.Run("udp", func(t *testing.T) {
+		ctx := context.Background()
+		listen := func() *carrier.UDP {
+			hub, err := carrier.ListenUDP(ctx, "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { hub.Close() })
+			return hub
+		}
+		hubX, hubY := listen(), listen()
+		hubs := func(s side) (own, peer *carrier.UDP) {
+			if bytes.Equal(s.key, x.key) {
+				return hubX, hubY
+			}
+			return hubY, hubX
+		}
+		run(t, noise.UDP, func(s side) (carrier.Conn, error) {
+			own, peer := hubs(s)
+			return own.Dial(netip.MustParseAddrPort(peer.LocalAddr().String()))
+		}, func(s side) (carrier.Conn, error) {
+			own, _ := hubs(s)
+			return own.Accept(ctx)
+		})
+	})
+	t.Run("punched tcp", func(t *testing.T) {
+		a, b := tcpConns(t)
+		streams := map[bool]*carrier.Stream{true: carrier.NewStream(a, true), false: carrier.NewStream(b, true)}
+		isX := func(s side) bool { return bytes.Equal(s.key, x.key) }
+		run(t, noise.TCP, func(s side) (carrier.Conn, error) {
+			return streams[isX(s)].Open(StreamIndex(s.key.Public().(ed25519.PublicKey), s.peer))
+		}, func(s side) (carrier.Conn, error) {
+			return streams[isX(s)].Accept(context.Background())
+		})
+	})
+}
