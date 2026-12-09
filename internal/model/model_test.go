@@ -80,18 +80,12 @@ func TestValidateTopology(t *testing.T) {
 // Several Nodes may advertise one prefix, each with its own metric.
 func TestSharedAdvertisedSubnet(t *testing.T) {
 	s := testutil.Topology()
-	if model.SharedPrefixes(s.Networks[0].Nodes) {
-		t.Fatal("topology without subnets reported shared prefixes")
-	}
 	for i := 0; i < 2; i++ {
 		s.Networks[0].Nodes[i].AdvertisedSubnets = []model.AdvertisedSubnet{{Prefix: netip.MustParsePrefix("192.168.0.0/24"), GatewayMode: model.GatewayOff, Metric: uint32(10 * (i + 1))}}
 	}
 	s.Networks[0].EqualCostPaths = model.EqualCostECMP
 	if err := s.Validate(); err != nil {
 		t.Fatal(err)
-	}
-	if !model.SharedPrefixes(s.Networks[0].Nodes) {
-		t.Fatal("shared prefix not reported")
 	}
 }
 

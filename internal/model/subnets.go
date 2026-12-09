@@ -49,20 +49,3 @@ func countPrefix(entries []AdvertisedSubnet, p netip.Prefix) int {
 	}
 	return count
 }
-
-// SharedPrefixes reports whether several Nodes advertise one prefix. Agents
-// that predate multiple exits reject such a configuration.
-func SharedPrefixes(nodes []Node) bool {
-	owners := map[netip.Prefix]bool{}
-	for _, node := range nodes {
-		for _, entry := range node.AdvertisedSubnets {
-			if owners[entry.Prefix] {
-				return true
-			}
-		}
-		for _, entry := range node.AdvertisedSubnets {
-			owners[entry.Prefix] = true
-		}
-	}
-	return false
-}

@@ -133,8 +133,7 @@ func ipFrame(frame []byte, owners []*packetbuf.Buffer, i int) *packetbuf.Buffer 
 		return buffer
 	}
 	buffer := packetbuf.Get(len(frame) - wire.OverlayHeaderSize + 2)
-	buffer.Data[0], buffer.Data[1] = wire.MsgIP, wire.OverlayHopLimit(frame)
-	copy(buffer.Data[2:], frame[wire.OverlayHeaderSize:])
+	buffer.Data = wire.AppendIP(buffer.Data[:0], wire.OverlayHopLimit(frame), frame[wire.OverlayHeaderSize:])
 	return buffer
 }
 
