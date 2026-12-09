@@ -17,6 +17,7 @@ cleanup() {
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
   sleep 1
   for p in "${PIDS[@]}"; do kill -9 "$p" 2>/dev/null; done
+  ip netns pids gn-a 2>/dev/null | xargs -r kill -9; ip netns pids gn-b 2>/dev/null | xargs -r kill -9
   ip link del v-a 2>/dev/null; ip link del v-b 2>/dev/null
   ip netns del gn-a 2>/dev/null; ip netns del gn-b 2>/dev/null; ip link del br-gn 2>/dev/null
 }
@@ -80,6 +81,8 @@ EOF
 }
 out=$(call POST /api/v1/networks "$(network udp)"); echo "$out" | jq -e .revision >/dev/null || { log "create network: $out"; exit 1; }
 
+# iperf3 binds the overlay address, which b has once it applied the network.
+for i in $(seq 60); do ip -n gn-b addr show | grep -q " $OB/" && break; sleep 0.5; done
 ip netns exec gn-b iperf3 -s -B $OB -D --logfile "$D/iperf-b.log" 2>/dev/null
 RESULT=0
 for run in "udp false" "tcp false" "tcp true" "ws false" "ws true" "quic false" "quic true"; do
