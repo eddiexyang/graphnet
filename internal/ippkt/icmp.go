@@ -105,15 +105,6 @@ func TimeExceeded(raw []byte, source netip.Addr) []byte {
 	return out
 }
 
-// TCPSeq returns the sequence number of a validated TCP packet.
-func TCPSeq(raw []byte) (uint32, bool) {
-	offset := tcpOffset(raw)
-	if offset < 0 || offset+8 > len(raw) {
-		return 0, false
-	}
-	return binary.BigEndian.Uint32(raw[offset+4 : offset+8]), true
-}
-
 // SYNHeader rebuilds the IP and TCP headers of a SYN from from to to, as an
 // ICMP error quotes them, for a hop that has the connection but not the
 // packet.

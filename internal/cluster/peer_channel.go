@@ -13,7 +13,6 @@ import (
 
 const channelProtocol = "graphnet.cluster.v1"
 
-
 type channel struct {
 	session  *yamux.Session
 	outbound bool

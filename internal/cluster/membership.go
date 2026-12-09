@@ -166,6 +166,7 @@ func (r *Runtime) StartMembership(local func() []model.AgentStatus) {
 		}
 	}()
 }
+
 // Software status travels over the existing bidirectional cluster channel.
 func (r *Runtime) SetSoftwareStatus(fn func() (string, *model.UpdateStatus)) {
 	r.status.mu.Lock()

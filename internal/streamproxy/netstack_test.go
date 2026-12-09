@@ -358,7 +358,9 @@ func TestEngineDialsATupleStillInTimeWait(t *testing.T) {
 		link.InjectInbound(ipv4.ProtocolNumber, p)
 		p.DecRef()
 		return nil
-	}, func(context.Context, netip.AddrPort, netip.AddrPort) (Conn, error) { return nil, errors.New("no access connections here") })
+	}, func(context.Context, netip.AddrPort, netip.AddrPort) (Conn, error) {
+		return nil, errors.New("no access connections here")
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

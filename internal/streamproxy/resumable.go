@@ -186,11 +186,11 @@ type End struct {
 	read        uint64 // received bytes delivered to the local connection
 	// reading counts reads from inHop under way outside the lock: bytes
 	// they take from a chain being replaced still reach the connection.
-	reading int
-	eof         bool   // the local connection ended its writes
-	ended       bool   // the received direction ended
-	leftover    []byte
-	busy        bool
+	reading  int
+	eof      bool // the local connection ended its writes
+	ended    bool // the received direction ended
+	leftover []byte
+	busy     bool
 	// attempt cancels the chain being opened, so a route change does not
 	// wait for an attempt along the old route; rerouted asks the next
 	// attempt to start at once.

@@ -136,7 +136,7 @@ type Conn struct {
 	version     protocol.Version
 	config      *Config
 
-	conn      sendConn
+	conn sendConn
 	// addressed is conn as LocalAddr and RemoteAddr read it from any
 	// goroutine; the connection's own goroutine replaces conn when a
 	// client moves to another path.
