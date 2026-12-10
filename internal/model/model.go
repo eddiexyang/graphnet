@@ -237,6 +237,15 @@ type Network struct {
 // which TCPProxy requires of every Edge.
 func ReliableTransport(t Transport) bool { return t != UDP }
 
+// DefaultTransports are a new Edge's: UDP and TCP, or TCP alone where
+// TCPProxy allows no UDP.
+func (n Network) DefaultTransports() []Transport {
+	if n.TCPProxy {
+		return []Transport{TCP}
+	}
+	return []Transport{UDP, TCP}
+}
+
 type State struct {
 	Schema    int       `json:"schema"`
 	Revision  uint64    `json:"revision"`

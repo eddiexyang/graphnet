@@ -58,7 +58,7 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		fs.StringVar(&a, "a", "", "first Node ID (required)")
 		fs.StringVar(&b, "b", "", "second Node ID (required)")
 		fs.Uint64Var(&weight, "weight", 1, "positive edge weight, at most 4294967295")
-		fs.StringVar(&transports, "transports", "udp,tcp", "comma-separated udp,tcp,quic,ws,wss,grpc")
+		fs.StringVar(&transports, "transports", "", "comma-separated udp,tcp,quic,ws,wss; by default udp,tcp, or tcp alone where the network has tcp_proxy")
 		fs.BoolVar(&enabled, "enabled", true, "enable this edge")
 		fs.BoolVar(&v4, "ipv4-direct", true, "allow IPv4 direct connections")
 		fs.BoolVar(&v6, "ipv6-direct", true, "allow IPv6 direct connections")
@@ -103,14 +103,17 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New("edge requires distinct Nodes, a positive uint32 weight, a connection method and a preference of at most 256 bytes")
 		}
 		edge = model.Edge{ID: model.NewID(), A: model.ID(a), B: model.ID(b), Weight: uint32(weight), Enabled: enabled, Methods: model.ConnectionMethods{IPv4Direct: v4, IPv6Direct: v6, HolePunch: punch}, PreferredCandidate: preferred}
-		seen := map[model.Transport]bool{}
-		for _, raw := range strings.Split(transports, ",") {
-			kind := model.Transport(strings.TrimSpace(raw))
-			if !kind.Valid() || seen[kind] {
-				return fmt.Errorf("invalid or duplicate transport %q", kind)
+		// Without --transports the network's defaults apply, once it is known.
+		if transports != "" {
+			seen := map[model.Transport]bool{}
+			for raw := range strings.SplitSeq(transports, ",") {
+				kind := model.Transport(strings.TrimSpace(raw))
+				if !kind.Valid() || seen[kind] {
+					return fmt.Errorf("invalid or duplicate transport %q", kind)
+				}
+				seen[kind] = true
+				edge.Transports = append(edge.Transports, kind)
 			}
-			seen[kind] = true
-			edge.Transports = append(edge.Transports, kind)
 		}
 	}
 	client, err := newAdminClient(*server, *ca, *plain)
@@ -181,6 +184,9 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		}
 		if index < 0 {
 			return fmt.Errorf("network %s not found", network)
+		}
+		if len(edge.Transports) == 0 {
+			edge.Transports = state.Networks[index].DefaultTransports()
 		}
 		state.Networks[index].Edges = append(state.Networks[index].Edges, edge)
 		if err := state.Validate(); err != nil {
