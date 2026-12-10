@@ -256,3 +256,38 @@ func TestPartialLeftoverWriteDoesNotDuplicateBytesAndCanceledRebuildMonotonicGen
 		t.Fatalf("stale gen error = %v, want ErrStaleGen", err)
 	}
 }
+
+// A route change while a rebuild waits between failed attempts starts the
+// next attempt at once instead of after the wait.
+func TestRerouteWakesWaitingRebuild(t *testing.T) {
+	first := newReplacementResetHop()
+	attempts := make(chan time.Time, 8)
+	end, err := StartIngress(t.Context(), func(ctx context.Context, gen uint32, _, _ uint64) (hop.Hop, uint64, error) {
+		if gen == 0 {
+			return first, 0, nil
+		}
+		attempts <- time.Now()
+		return nil, 0, ErrNoRoute
+	}, &Counters{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end.Abort()
+	end.Reroute()
+	select {
+	case <-attempts:
+	case <-time.After(time.Second):
+		t.Fatal("no rebuild attempt")
+	}
+	time.Sleep(rebuildMin / 10) // the rebuild now waits rebuildMin
+	rerouted := time.Now()
+	end.Reroute()
+	select {
+	case at := <-attempts:
+		if waited := at.Sub(rerouted); waited > rebuildMin/2 {
+			t.Fatalf("next attempt %v after the route changed", waited)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no attempt after the route changed")
+	}
+}

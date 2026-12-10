@@ -193,9 +193,11 @@ type End struct {
 	busy     bool
 	// attempt cancels the chain being opened, so a route change does not
 	// wait for an attempt along the old route; rerouted asks the next
-	// attempt to start at once.
+	// attempt to start at once, and retry wakes a rebuild waiting between
+	// attempts for it.
 	attempt     context.CancelFunc
 	rerouted    bool
+	retry       chan struct{}
 	orphan      time.Time
 	orphanTimer *time.Timer
 	readDL      time.Time
@@ -241,7 +243,7 @@ func newEnd(parent context.Context, counters *Counters) *End {
 	if counters != nil {
 		budget = &counters.retained
 	}
-	e := &End{ctx: ctx, cancel: cancel, keep: hop.NewKeep(budget), counters: counters}
+	e := &End{ctx: ctx, cancel: cancel, keep: hop.NewKeep(budget), counters: counters, retry: make(chan struct{}, 1)}
 	e.cond = sync.NewCond(&e.mu)
 	return e
 }
@@ -445,9 +447,13 @@ func (e *End) Reroute() {
 		return
 	}
 	if e.busy {
+		e.rerouted = true
 		if e.attempt != nil {
-			e.rerouted = true
 			e.attempt()
+		}
+		select {
+		case e.retry <- struct{}{}:
+		default:
 		}
 		return
 	}
@@ -568,6 +574,10 @@ func (e *End) rebuild() {
 		e.attempt = nil
 		rerouted := e.rerouted
 		e.rerouted = false
+		select {
+		case <-e.retry: // this attempt already saw the change
+		default:
+		}
 		if e.done {
 			e.busy = false
 			e.replacement = nil
@@ -668,6 +678,10 @@ func (e *End) rebuild() {
 		select {
 		case <-e.ctx.Done():
 		case <-time.After(delay):
+		case <-e.retry:
+			// The route changed while waiting: try the new one now.
+			delay = rebuildMin
+			continue
 		}
 		delay = min(2*delay, rebuildMax)
 	}
