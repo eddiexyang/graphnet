@@ -85,8 +85,10 @@ type DataPlane struct {
 	sessions      sessions
 	// events are this Agent's recent events, for its reports.
 	events *eventlog.Log
-	// mtuDropped counts packets over their network's MTU.
+	// mtuDropped counts packets over their network's MTU; drops, packets
+	// from peers the router refused. Each new Router counts in them.
 	mtuDropped atomic.Uint64
+	drops      forwarding.DropCounts
 }
 
 func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options DataPlaneOptions) (*DataPlane, error) {
@@ -238,6 +240,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	}
 	router.SetTCPIntercept(r.interceptTCP)
 	router.SetMTUDropped(&r.mtuDropped)
+	router.SetDropCounts(&r.drops)
 	router.SetSessionReplay(r.handleReplayRequest)
 	next.router = router
 	for _, network := range snapshot.Networks {

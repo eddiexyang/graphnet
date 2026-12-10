@@ -108,18 +108,24 @@ type Router struct {
 	tcpIntercept   atomic.Pointer[TCPIntercept]
 	mtuDropped     atomic.Pointer[atomic.Uint64]
 	sessionReplay  atomic.Pointer[SessionReplayHandler]
-	// dropped counts packets from peers by dropReasons, and those malformed
-	// or otherwise refused.
-	dropped      [len(dropReasons)]atomic.Uint64
-	droppedOther atomic.Uint64
+	drops          atomic.Pointer[DropCounts]
+}
+
+// DropCounts counts the packets from peers that were neither delivered nor
+// forwarded, by dropReasons, and those malformed or otherwise refused. Whoever
+// replaces Routers as its configuration changes gives each the same one.
+type DropCounts struct {
+	byReason [len(dropReasons)]atomic.Uint64
+	other    atomic.Uint64
 }
 
 // Dropped reports the packets from peers that were neither delivered nor
 // forwarded, by reason, as peer_packets_dropped_<reason>.
 func (r *Router) Dropped() map[string]uint64 {
-	counts := map[string]uint64{"peer_packets_dropped_other": r.droppedOther.Load()}
+	drops := r.drops.Load()
+	counts := map[string]uint64{"peer_packets_dropped_other": drops.other.Load()}
 	for i, reason := range dropReasons {
-		counts["peer_packets_dropped_"+reason.name] = r.dropped[i].Load()
+		counts["peer_packets_dropped_"+reason.name] = drops.byReason[i].Load()
 	}
 	return counts
 }
@@ -128,13 +134,14 @@ func (r *Router) countDrop(err error) {
 	if errors.Is(err, ErrMTU) {
 		return
 	}
+	drops := r.drops.Load()
 	for i, reason := range dropReasons {
 		if errors.Is(err, reason.err) {
-			r.dropped[i].Add(1)
+			drops.byReason[i].Add(1)
 			return
 		}
 	}
-	r.droppedOther.Add(1)
+	drops.other.Add(1)
 }
 
 // SetSessionReplay installs or removes (nil) the handler for KindSessionReplay control frames.
@@ -180,6 +187,9 @@ func (r *Router) SendSessionReplay(ctx context.Context, networkID, destinationID
 // network's MTU, which outlives the Router.
 func (r *Router) SetMTUDropped(counter *atomic.Uint64) { r.mtuDropped.Store(counter) }
 
+// SetDropCounts makes the Router count its drops in counts.
+func (r *Router) SetDropCounts(counts *DropCounts) { r.drops.Store(counts) }
+
 // oversize counts a packet over its network's MTU and returns ErrMTU.
 func (r *Router) oversize() error {
 	if c := r.mtuDropped.Load(); c != nil {
@@ -202,6 +212,7 @@ func New(snapshot model.Snapshot, send Send, deliver Deliver, batches ...BatchOp
 		return nil, errors.New("forwarding callbacks are required")
 	}
 	router := &Router{send: send, deliver: deliver}
+	router.drops.Store(&DropCounts{})
 	if len(batches) > 0 {
 		router.deliverBatch = batches[0].Deliver
 		router.sendOwnedBatch = batches[0].SendOwned

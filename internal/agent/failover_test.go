@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/routing"
 )
 
@@ -291,5 +292,31 @@ func TestFailoverTimeChangeKeepsLinks(t *testing.T) {
 			apply(i, detection)
 			hold(fmt.Sprintf("%d ms on agent %d", detection, i), 3*time.Second)
 		}
+	}
+}
+
+// Drop counts are totals since the Agent started: a new configuration, which
+// replaces the router, keeps them.
+func TestDropCountsSurviveConfiguration(t *testing.T) {
+	agents, _, state := graphAgents(t, model.UDP, streamOptions{}, 2, 1)
+	a := agents[0]
+	peer := state.Networks[0].Nodes[1].ID
+	malformed := packetbuf.Get(3)
+	a.receiveBatch(context.Background(), peer, []*packetbuf.Buffer{malformed})
+	before := a.Counters()["peer_packets_dropped_other"]
+	if before == 0 {
+		t.Fatal("malformed frame not counted")
+	}
+	state.Revision++
+	state.Networks[0].Nodes[0].Name = "renamed"
+	snapshot, err := routing.Compile(state, state.Agents[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(context.Background(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Counters()["peer_packets_dropped_other"]; got != before {
+		t.Fatalf("drops after a new configuration = %d, want %d", got, before)
 	}
 }
