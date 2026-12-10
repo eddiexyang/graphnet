@@ -337,7 +337,7 @@ func (r *DataPlane) acceptChain(parent, ctx context.Context, network, remote mod
 		return
 	}
 	if local {
-		r.acceptEgress(parent, ctx, network, remote, s, request)
+		r.acceptEgress(ctx, network, remote, s, request)
 		return
 	}
 	down, next, from, err := r.openChain(ctx, request, remote, s)
@@ -372,7 +372,7 @@ func (r *DataPlane) acceptChain(parent, ctx context.Context, network, remote mod
 	r.sessions.mu.Unlock()
 }
 
-func (r *DataPlane) acceptEgress(parent, ctx context.Context, network, remote model.ID, hop hop.Hop, request streamproxy.Request) {
+func (r *DataPlane) acceptEgress(ctx context.Context, network, remote model.ID, hop hop.Hop, request streamproxy.Request) {
 	key := sessionKey{network, request.Source, request.Conn}
 	r.sessions.mu.Lock()
 	now := time.Now()
@@ -448,7 +448,10 @@ func (r *DataPlane) acceptEgress(parent, ctx context.Context, network, remote mo
 	entry.end = end
 	r.sessions.mu.Unlock()
 	close(entry.ready)
-	streamproxy.Relay(parent, end, conn)
+	// The session outlives the chain it came on, and the Edge that chain
+	// crossed: a later chain may come on another. Only the Agent ending, or
+	// the session ending, stops it.
+	streamproxy.Relay(r.ctx, end, conn)
 	<-end.Done()
 }
 

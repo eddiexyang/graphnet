@@ -216,6 +216,20 @@ func TestTCPSessionSurvivesLinkFlap(t *testing.T) {
 	})
 }
 
+// The configuration drops the Edge the session's chain crossed into its
+// egress; the egress keeps the session and the ingress replays it on the
+// path left.
+func TestTCPSessionSurvivesEgressEdgeRemoval(t *testing.T) {
+	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 4, 4)
+	sessionExchange(t, devices, state, 2, 24<<20, 2<<20, func() {
+		waitFor(t, 5*time.Second, "a chain through B", func() bool { return relaying(agents[1]) > 0 })
+		state.Revision++
+		state.Networks[0].Edges[1].Enabled = false // B-C, the egress's Edge
+		applyAll(t, agents, state)
+		waitFor(t, 30*time.Second, "the chain to move to D", func() bool { return relaying(agents[3]) > 0 })
+	})
+}
+
 // A FIN or reset that arrives while the session moves to a new path still
 // reaches the other end exactly as sent.
 func TestTCPSessionEndsDuringReroute(t *testing.T) {
