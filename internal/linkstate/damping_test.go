@@ -7,6 +7,9 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
+// configured lists the edges the damping tests configure.
+var configured = map[model.ID]map[model.ID]bool{"n": {"e": true, "f": true, "g": true}}
+
 func TestEdgeDamping(t *testing.T) {
 	const network, edge = model.ID("n"), model.ID("e")
 	up := map[model.ID]map[model.ID]bool{network: {edge: true}}
@@ -14,7 +17,7 @@ func TestEdgeDamping(t *testing.T) {
 	d := NewEdgeDamper(nil)
 	now := time.Unix(1000, 0)
 	reported := func(raw map[model.ID]map[model.ID]bool) bool {
-		return d.Filter(raw, nil, now)[network][edge]
+		return d.Filter(raw, configured, nil, now)[network][edge]
 	}
 	step := func(by time.Duration) { now = now.Add(by) }
 
@@ -71,10 +74,10 @@ func TestEdgeDamping(t *testing.T) {
 
 	// Edges are independent, and an edge that never came up keeps no state.
 	other := map[model.ID]map[model.ID]bool{network: {edge: true, "f": true}}
-	if !d.Filter(other, nil, now)[network]["f"] {
+	if !d.Filter(other, configured, nil, now)[network]["f"] {
 		t.Fatal("another edge's first up was held")
 	}
-	d.Filter(map[model.ID]map[model.ID]bool{network: {"g": false}}, nil, now)
+	d.Filter(map[model.ID]map[model.ID]bool{network: {"g": false}}, configured, nil, now)
 	if d.edges[dampKey{network, "g"}] != nil {
 		t.Fatal("state kept for an edge that never came up")
 	}
@@ -89,7 +92,7 @@ func TestEdgeDampingGrace(t *testing.T) {
 	d := NewEdgeDamper(nil)
 	now := time.Unix(1000, 0)
 	reported := func(raw map[model.ID]map[model.ID]bool) bool {
-		return d.Filter(raw, nil, now)[network][edge]
+		return d.Filter(raw, configured, nil, now)[network][edge]
 	}
 	step := func(by time.Duration) { now = now.Add(by) }
 
@@ -142,6 +145,37 @@ func TestEdgeDampingGrace(t *testing.T) {
 	reported(down)
 	if d.edges[dampKey{network, edge}] == nil {
 		t.Fatal("state dropped during the grace period")
+	}
+}
+
+// An edge the configuration drops and takes back is not held: being
+// disabled is no failure, however long it lasts.
+func TestEdgeDampingForgetsDisabledEdges(t *testing.T) {
+	const network, edge = model.ID("n"), model.ID("e")
+	up := map[model.ID]map[model.ID]bool{network: {edge: true}}
+	d := NewEdgeDamper(nil)
+	now := time.Unix(1000, 0)
+	if !d.Filter(up, configured, nil, now)[network][edge] {
+		t.Fatal("first up after start was held")
+	}
+	// Disabled: no healthy Link and not configured, for longer than the grace.
+	without := map[model.ID]map[model.ID]bool{network: {"f": true}}
+	for range 3 {
+		now = now.Add(dampGrace)
+		d.Filter(nil, without, nil, now)
+	}
+	if !d.Filter(up, configured, nil, now.Add(time.Second))[network][edge] {
+		t.Fatalf("re-enabled edge held: %+v", d.Held(now))
+	}
+	// A failure before the edge was disabled is forgotten as well.
+	d.Filter(nil, configured, nil, now)
+	now = now.Add(dampGrace)
+	if d.Filter(up, configured, nil, now)[network][edge] {
+		t.Fatal("edge reported up right after a failure")
+	}
+	d.Filter(nil, without, nil, now)
+	if !d.Filter(up, configured, nil, now)[network][edge] {
+		t.Fatal("re-enabled edge kept the hold of a failure before it was disabled")
 	}
 }
 

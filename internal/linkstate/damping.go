@@ -17,7 +17,8 @@ import (
 // before it is reported up again. The hold doubles with every further
 // failure, including one during the hold, and resets once the edge has been
 // reported up for dampStable. The first up after the Agent starts is not
-// held, so a restart does not cost a hold.
+// held, so a restart does not cost a hold; nor is the first up after the
+// configuration took the edge back, since dropping it was no failure.
 const (
 	dampGrace  = model.DefaultFailoverTime
 	dampHold   = 30 * time.Second
@@ -61,11 +62,17 @@ func holdFor(failures int) time.Duration {
 	return min(hold, dampMax)
 }
 
-// filter returns the edges to report up, given the edges with a healthy Link
-// and each Network's grace period, dampGrace when it has none.
-func (d *EdgeDamper) Filter(raw map[model.ID]map[model.ID]bool, grace map[model.ID]time.Duration, now time.Time) map[model.ID]map[model.ID]bool {
+// Filter returns the edges to report up, given the edges with a healthy
+// Link, the edges this Node's configuration has, and each Network's grace
+// period, dampGrace when it has none. It forgets the edges not configured.
+func (d *EdgeDamper) Filter(raw, configured map[model.ID]map[model.ID]bool, grace map[model.ID]time.Duration, now time.Time) map[model.ID]map[model.ID]bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	for key := range d.edges {
+		if !configured[key.network][key.edge] {
+			delete(d.edges, key)
+		}
+	}
 	for network, edges := range raw {
 		for edge, up := range edges {
 			if up && d.edges[dampKey{network, edge}] == nil {
@@ -125,7 +132,7 @@ func (d *EdgeDamper) Filter(raw map[model.ID]map[model.ID]bool, grace map[model.
 		}
 		e.reported, e.upSince = false, time.Time{}
 		if e.downSince.IsZero() && (!e.seen || e.failures == 0 || now.Sub(e.downAt) >= dampStable+e.hold) {
-			delete(d.edges, key) // forget edges that are gone or long quiet
+			delete(d.edges, key) // forget edges long quiet
 		}
 	}
 	return out

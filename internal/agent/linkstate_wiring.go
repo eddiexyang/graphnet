@@ -33,6 +33,7 @@ func (r *DataPlane) newLinkState() *linkstate.Engine {
 				m[network][edge] = true
 			}
 			grace := map[model.ID]time.Duration{}
+			configured := map[model.ID]map[model.ID]bool{}
 			if state := r.state.Load(); state != nil {
 				for _, s := range state.edges.Report() {
 					switch {
@@ -44,9 +45,12 @@ func (r *DataPlane) newLinkState() *linkstate.Engine {
 				}
 				for _, n := range state.snapshot.Networks {
 					grace[n.ID] = model.FailoverDuration(n.FailoverTime)
+					for _, p := range n.Peers {
+						mark(configured, n.ID, p.Edge.ID)
+					}
 				}
 			}
-			reported := r.damper.Filter(up, grace, time.Now())
+			reported := r.damper.Filter(up, configured, grace, time.Now())
 			for network, edges := range up {
 				for edge := range edges {
 					if !reported[network][edge] {
