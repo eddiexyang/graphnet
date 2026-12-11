@@ -24,7 +24,6 @@ import {
   useNodesState,
   Background,
   Controls,
-  MiniMap,
   Handle,
   Position,
   ConnectionMode,
@@ -965,7 +964,6 @@ export default function Topology({
                 onZoomOut={() => (followFit.current = false)}
                 onFitView={() => (followFit.current = true)}
               />
-              <MiniMap style={{ width: 115, height: 75 }} pannable zoomable />
             </ReactFlow>
           )}
           {network.nodes.length === 0 && (
