@@ -294,6 +294,9 @@ type streamOptions struct {
 	withoutLinkState bool
 	// snatDial overrides the host TCP dialer for SNAT gateway egress.
 	snatDial func(ctx context.Context, network, address string) (net.Conn, error)
+	// unready returns as soon as every Agent applied its configuration,
+	// before any Link is up.
+	unready bool
 }
 
 func streamAgentsWith(t *testing.T, carrier model.Transport, options streamOptions, configure ...func(*model.State)) ([3]*DataPlane, [3]*kernelTUN, model.State) {
@@ -363,8 +366,11 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 			devices[i].attachEmbeddedClient(ctx, agent)
 		}
 	}
-	// Each Edge chooses streams or packets when a connection starts. Start
-	// after every Edge has a healthy Link and, with the TCP proxy, streams.
+	if options.unready {
+		return agents, devices, state
+	}
+	// Tests start once every Edge has a healthy Link and, with the TCP
+	// proxy, one that carries streams.
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		ready := true

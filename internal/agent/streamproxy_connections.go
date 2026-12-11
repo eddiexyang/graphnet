@@ -156,16 +156,19 @@ func (r *DataPlane) rerouteSessions() {
 	}
 }
 
-// startSession opens an access connection as a session when its first hop
-// carries sessions. It returns nil for a plain stream or packets.
+// startSession opens an access connection as a resumable connection to its
+// egress, or delivers it here when this node is the egress.
 func (r *DataPlane) startSession(ctx context.Context, request streamproxy.Request) (streamproxy.Conn, error) {
 	state := r.state.Load()
 	if state == nil {
 		return nil, net.ErrClosed
 	}
-	next, local, err := state.router.TCPRoute(tcpConn(request), "")
-	if err != nil || local || !state.edges.StreamsUp(request.Network, next) {
-		return nil, nil
+	_, local, err := state.router.TCPRoute(tcpConn(request), "")
+	if err != nil {
+		return nil, r.hopLimit(ctx, state, request, err)
+	}
+	if local {
+		return r.connectLocal(ctx, state, request)
 	}
 	entry, key, end, err := r.startIngress(ctx, request)
 	if err != nil {
@@ -337,7 +340,7 @@ func (r *DataPlane) acceptChain(parent, ctx context.Context, network, remote mod
 		return
 	}
 	if local {
-		r.acceptEgress(ctx, network, remote, s, request)
+		r.acceptEgress(ctx, state, network, remote, s, request)
 		return
 	}
 	down, next, from, err := r.openChain(ctx, request, remote, s)
@@ -372,7 +375,7 @@ func (r *DataPlane) acceptChain(parent, ctx context.Context, network, remote mod
 	r.sessions.mu.Unlock()
 }
 
-func (r *DataPlane) acceptEgress(ctx context.Context, network, remote model.ID, hop hop.Hop, request streamproxy.Request) {
+func (r *DataPlane) acceptEgress(ctx context.Context, state *runtimeState, network, remote model.ID, hop hop.Hop, request streamproxy.Request) {
 	key := sessionKey{network, request.Source, request.Conn}
 	r.sessions.mu.Lock()
 	now := time.Now()
@@ -428,9 +431,7 @@ func (r *DataPlane) acceptEgress(ctx context.Context, network, remote model.ID, 
 		return
 	}
 	defer r.endEgress(key, entry)
-	plain := request
-	plain.Conn, plain.Gen, plain.Down, plain.Up = streamproxy.SessionID{}, 0, 0, 0
-	conn, err := r.openTCP(ctx, plain, remote)
+	conn, err := r.connectLocal(ctx, state, request)
 	if err != nil {
 		close(entry.ready)
 		refuse(ctx, hop, wire.ProxyRefused)

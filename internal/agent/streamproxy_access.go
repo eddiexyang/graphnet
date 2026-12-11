@@ -302,8 +302,8 @@ func (r *DataPlane) accessPacket(state *runtimeState, ctx context.Context, netwo
 	return state.router.FromTunnel(ctx, network, raw)
 }
 
-// OpenEmbeddedTCP opens a routed byte stream when the first Edge carries
-// streams. A nil stream and nil error leave the connection on the packet path.
+// OpenEmbeddedTCP opens a resumable connection in a network with the TCP
+// proxy. A nil connection and nil error leave it on the packet path.
 func (r *DataPlane) OpenEmbeddedTCP(ctx context.Context, network model.ID, from, to netip.AddrPort) (streamproxy.Conn, error) {
 	state := r.state.Load()
 	if state == nil {
@@ -363,12 +363,10 @@ const (
 	embeddedRetryMax = time.Second
 )
 
+// openAccessTCP opens a connection entering the network here: as a resumable
+// connection to its egress, or delivered on this node.
 func (r *DataPlane) openAccessTCP(ctx context.Context, request streamproxy.Request) (streamproxy.Conn, error) {
-	// A session survives route changes and failed relays when all hops support it.
 	conn, err := r.startSession(ctx, request)
-	if conn == nil && err == nil {
-		conn, err = r.openTCP(ctx, request, "")
-	}
 	if err != nil && noRoute(err) {
 		err = fmt.Errorf("%w: %w", streamproxy.ErrNoRoute, err)
 	}
@@ -395,59 +393,24 @@ func tcpConn(r streamproxy.Request) forwarding.TCPConn {
 	return forwarding.TCPConn{Network: r.Network, Source: r.Source, Destination: r.Destination, From: r.From, To: r.To, Hops: r.Hops}
 }
 
-func (r *DataPlane) openTCP(ctx context.Context, request streamproxy.Request, ingress model.ID) (streamproxy.Conn, error) {
-	state := r.state.Load()
-	if state == nil {
-		return nil, net.ErrClosed
-	}
-	next, local, err := state.router.TCPRoute(tcpConn(request), ingress)
-	if err != nil {
-		return nil, r.hopLimit(ctx, state, request, err)
-	}
-	if local && snatDestination(state, request.Network, request.To.Addr()) {
+// connectLocal delivers a connection that leaves the network on this node:
+// to an SNAT destination through the host, or into the local stack, which
+// keeps the tuple.
+func (r *DataPlane) connectLocal(ctx context.Context, state *runtimeState, request streamproxy.Request) (streamproxy.Conn, error) {
+	if snatDestination(state, request.Network, request.To.Addr()) {
 		return r.dialSNAT(ctx, state, request.Network, request.To)
 	}
-	if local {
-		// The connection leaves the stream here, delivered on this node. The
-		// local stack keeps the tuple.
-		tcp := state.tcp[request.Network]
-		if tcp == nil {
-			return nil, net.ErrClosed
-		}
-		tcp.flows.add(request.From, request.To, true)
-		conn, err := tcp.engine.Dial(ctx, request.From, request.To)
-		if err != nil {
-			tcp.flows.remove(request.From, request.To)
-			return nil, err
-		}
-		return &flowConn{Conn: conn, done: sync.OnceFunc(func() { tcp.flows.remove(request.From, request.To) })}, nil
+	tcp := state.tcp[request.Network]
+	if tcp == nil {
+		return nil, net.ErrClosed
 	}
-	if err := state.edges.AwaitStreams(ctx, request.Network, next); err != nil {
-		return nil, err
-	}
-	s, err := state.edges.OpenStream(ctx, request.Network, next)
+	tcp.flows.add(request.From, request.To, true)
+	conn, err := tcp.engine.Dial(ctx, request.From, request.To)
 	if err != nil {
+		tcp.flows.remove(request.From, request.To)
 		return nil, err
 	}
-	request.Hops--
-	err = streamproxy.During(ctx, s, func() error {
-		if err := streamproxy.WriteRequest(s, request); err != nil {
-			return err
-		}
-		var response [1]byte
-		if _, err := io.ReadFull(s, response[:]); err != nil {
-			return err
-		}
-		if response[0] != 0 {
-			return streamproxy.ResponseError(response[0])
-		}
-		return nil
-	})
-	if err != nil {
-		s.Close()
-		return nil, err
-	}
-	return s, nil
+	return &flowConn{Conn: conn, done: sync.OnceFunc(func() { tcp.flows.remove(request.From, request.To) })}, nil
 }
 
 // dialSNAT connects to an external SNAT destination with the host kernel's TCP
@@ -565,43 +528,24 @@ func (c *flowConn) ReadInto(dst io.Writer) (int, error) {
 func (r *DataPlane) acceptTCP(parent context.Context, network, remote model.ID, s hop.Hop) {
 	ctx, cancel := context.WithTimeout(parent, streamproxy.ConnectTimeout)
 	defer cancel()
-	var target streamproxy.Conn
 	var request streamproxy.Request
 	err := streamproxy.During(ctx, s, func() error {
 		var err error
-		request, err = streamproxy.ReadRequest(s)
-		if err != nil {
+		if request, err = streamproxy.ReadRequest(s); err != nil {
 			return err
 		}
 		if request.Network != network {
 			return errors.New("stream network disagrees with authenticated channel")
 		}
-		if request.Resumable() {
-			return nil
+		if !request.Resumable() {
+			return errors.New("TCP stream request without a session")
 		}
-		target, err = r.openTCP(ctx, request, remote)
-		if err != nil {
-			status := byte(wire.ProxyRefused)
-			if errors.Is(err, streamproxy.ErrHopLimit) {
-				status = wire.ProxyHopLimit
-			}
-			s.Write([]byte{status})
-			return err
-		}
-		_, err = s.Write([]byte{0})
-		return err
+		return nil
 	})
-	if err == nil && request.Resumable() {
-		r.acceptChain(parent, ctx, network, remote, s, request)
-		return
-	}
-	if target != nil {
-		defer target.Close()
-	}
 	if err != nil {
 		return
 	}
-	streamproxy.Relay(parent, s, target)
+	r.acceptChain(parent, ctx, network, remote, s, request)
 }
 
 // hopLimit answers the source of a stream whose hop limit ended at this relay

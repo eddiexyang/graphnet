@@ -9,12 +9,14 @@ import (
 	"log/slog"
 	mrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/routing"
+	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -447,4 +449,52 @@ func debugSessions(t *testing.T, agents []*DataPlane) {
 			agent.sessions.mu.Unlock()
 		}
 	})
+}
+
+// A connection that enters before its first hop carries streams waits for
+// one and is resumable: no connection crosses the network as a plain stream.
+// Whether a dial meets a Link not yet carrying streams depends on timing, so
+// each round starts from Agents that just applied their configuration.
+func TestAccessBeforeStreamsIsResumable(t *testing.T) {
+	for round := range 6 {
+		agents, devices, state := graphAgents(t, model.TCP, streamOptions{unready: true}, 2, 1)
+		network := state.Networks[0].ID
+		a, b := state.Networks[0].Nodes[0], state.Networks[0].Nodes[1]
+		listener, err := gonet.ListenTCP(devices[1].stack, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(b.Address.As4()), Port: 8093}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+			}
+		}()
+		request, err := tcpRequest(agents[0].state.Load().router, network, netip.AddrPortFrom(a.Address, 40004), netip.AddrPortFrom(b.Address, 8093), 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var conn streamproxy.Conn
+		for conn == nil {
+			if conn, err = agents[0].openAccessTCP(ctx, request); err != nil && (!errors.Is(err, streamproxy.ErrNoRoute) || ctx.Err() != nil) {
+				t.Fatal(err)
+			}
+		}
+		agents[0].sessions.mu.Lock()
+		sessions := len(agents[0].sessions.ingress)
+		agents[0].sessions.mu.Unlock()
+		conn.Close()
+		cancel()
+		listener.Close()
+		for _, agent := range agents {
+			agent.Close()
+		}
+		if sessions != 1 {
+			t.Fatalf("round %d: the connection is not resumable: %d sessions at its ingress", round, sessions)
+		}
+	}
 }
