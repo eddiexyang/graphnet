@@ -28,6 +28,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: .go-version
+      # The tests run as root and would leave the module cache root-owned,
+      # without the modules only other platforms use: fetch them all first.
+      - name: Download modules
+        run: go mod download
       - name: Run SNAT netns tests
         run: sudo -E env "PATH=$PATH" go test -v -count=1 ./internal/agent -run 'TestDialSNAT|TestDeliver'
       - name: Run Go tests
