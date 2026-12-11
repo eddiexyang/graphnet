@@ -241,6 +241,9 @@ func main() {
 		}
 	}
 
+	// Every Edge allows only reliable carriers: TCP crosses as streams.
+	n.TCPProxy = true
+
 	tuns := make([]*benchTun, 3)
 	for i := range 3 {
 		idx := i
