@@ -118,7 +118,7 @@ func startClientNetwork(t *testing.T, ctx context.Context, clientKey ed25519.Pri
 		t.Fatal(err)
 	}
 	cn.accepted = new(atomic.Int64)
-	tunnel := controlcarrier.NewServer(countingListener{rawListener, cn.accepted}, server, tlsConfig)
+	tunnel := controlcarrier.NewServer(countingListener{rawListener, cn.accepted}, server, server.TunnelHandler(), tlsConfig)
 	go tunnel.Serve()
 	var stopped sync.Once
 	cn.stopController = func() {
