@@ -33,19 +33,22 @@ func TestObservedLeasePublication(t *testing.T) {
 	}
 }
 
-func TestInterfaceEndpointsSkipsUnsafeIPv6ZoneNames(t *testing.T) {
+func TestInterfaceEndpointsSkipsLinkLocal(t *testing.T) {
 	ifaces := []net.Interface{
 		{Index: 1, Name: "eth0", Flags: net.FlagUp},
-		{Index: 2, Name: "bad/if#1", Flags: net.FlagUp},
+		{Index: 2, Name: "eth1", Flags: net.FlagUp},
 	}
 	physical := map[int]bool{1: true, 2: true}
-	_, ipnet6, _ := net.ParseCIDR("fe80::1/64")
-	_, ipnet4, _ := net.ParseCIDR("192.0.2.5/24")
+	_, ll6, _ := net.ParseCIDR("fe80::1/64")
+	_, ll4, _ := net.ParseCIDR("169.254.1.2/16")
+	_, lan4, _ := net.ParseCIDR("10.0.0.5/24")
+	_, pub4, _ := net.ParseCIDR("192.0.2.5/24")
+	_, pub6, _ := net.ParseCIDR("2001:db8::5/64")
 	eps, err := interfaceEndpoints([]byte("agent"), 24752, ifaces, physical, func(iface net.Interface) ([]net.Addr, error) {
 		if iface.Index == 2 {
-			return []net.Addr{ipnet6, ipnet4}, nil
+			return []net.Addr{ll6, ll4, pub4, pub6}, nil
 		}
-		return []net.Addr{ipnet6}, nil
+		return []net.Addr{ll6, lan4}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -55,8 +58,8 @@ func TestInterfaceEndpointsSkipsUnsafeIPv6ZoneNames(t *testing.T) {
 			t.Fatalf("generated invalid endpoint %+v: %v", ep, err)
 		}
 	}
-	// eth0 gets IPv6 link-local (2 endpoints: udp+tcp) and bad/if#1 gets IPv4 only (2 endpoints), skipping unsafe IPv6 zone.
-	if len(eps) != 4 {
-		t.Fatalf("expected 4 valid endpoints, got %d: %+v", len(eps), eps)
+	// lan4, pub4, pub6 each yield udp+tcp (6 endpoints); ll6 and ll4 are skipped.
+	if len(eps) != 6 {
+		t.Fatalf("expected 6 valid non-link-local endpoints, got %d: %+v", len(eps), eps)
 	}
 }

@@ -303,7 +303,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	srv := controlcarrier.NewServer(rawLn, ctrlSrv, tlsCfg)
+	srv := controlcarrier.NewServer(rawLn, ctrlSrv, ctrlSrv.TunnelHandler(), tlsCfg)
 	go srv.Serve()
 	defer func() {
 		srv.Close()

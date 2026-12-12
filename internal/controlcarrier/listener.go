@@ -38,7 +38,10 @@ type Server struct {
 	wg                               sync.WaitGroup
 }
 
-func NewServer(listener net.Listener, handler http.Handler, config *tls.Config) *Server {
+func NewServer(listener net.Listener, handler, tunnelHandler http.Handler, config *tls.Config) *Server {
+	if tunnelHandler == nil {
+		tunnelHandler = http.NotFoundHandler()
+	}
 	s := &Server{listener: listener, tlsConfig: config.Clone(), pending: make(chan struct{}, 128), connections: make(map[net.Conn]struct{})}
 	s.plain, s.secure, s.inner = newListener(listener.Addr()), newListener(listener.Addr()), newListener(listener.Addr())
 	s.grpc = grpc.NewServer(grpc.UnknownServiceHandler(s.acceptGRPC), grpc.MaxRecvMsgSize(maxChunk+4), grpc.MaxSendMsgSize(maxChunk+4), grpc.MaxConcurrentStreams(16), grpc.MaxHeaderListSize(8192))
@@ -64,7 +67,7 @@ func NewServer(listener net.Listener, handler http.Handler, config *tls.Config) 
 	newHTTP := func(h http.Handler) *http.Server {
 		return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10, HTTP2: &http.HTTP2Config{MaxConcurrentStreams: 16}}
 	}
-	s.plainHTTP, s.secureHTTP, s.innerHTTP = newHTTP(outer), newHTTP(outer), newHTTP(handler)
+	s.plainHTTP, s.secureHTTP, s.innerHTTP = newHTTP(outer), newHTTP(outer), newHTTP(tunnelHandler)
 	s.secureHTTP.TLSConfig = config.Clone()
 	s.plainHTTP.Protocols = new(http.Protocols)
 	s.plainHTTP.Protocols.SetHTTP1(true)

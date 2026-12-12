@@ -146,7 +146,7 @@ func TestHTTPSGatewayLearnsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrlServer := controlcarrier.NewServer(ctrlListener, ctrl, tlsConfig)
+	ctrlServer := controlcarrier.NewServer(ctrlListener, ctrl, ctrl.TunnelHandler(), tlsConfig)
 	go ctrlServer.Serve()
 	defer func() {
 		ctrlServer.Close()

@@ -2,8 +2,11 @@ package control
 
 import (
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"net/http"
 	"strings"
@@ -13,47 +16,69 @@ import (
 )
 
 const (
-	agentChallengeTTL = time.Minute
-	// Challenges are issued without authentication, so the table is bounded.
-	maxAgentChallenges = 4096
+	agentChallengeTTL   = time.Minute
+	maxUsedChallenges   = 65536
+	challengePayloadLen = 8 + 16
+	challengeRawLen     = challengePayloadLen + sha256.Size
 )
+
+func (s *Server) issueChallenge(expires time.Time) string {
+	var raw [challengeRawLen]byte
+	binary.BigEndian.PutUint64(raw[:8], uint64(expires.UnixNano()))
+	rand.Read(raw[8:challengePayloadLen])
+	mac := hmac.New(sha256.New, s.challengeKey[:])
+	mac.Write(raw[:challengePayloadLen])
+	copy(raw[challengePayloadLen:], mac.Sum(nil))
+	return base64.RawURLEncoding.EncodeToString(raw[:])
+}
+
+func (s *Server) verifyChallenge(challenge string) ([16]byte, time.Time, bool) {
+	var nonce [16]byte
+	raw, err := base64.RawURLEncoding.DecodeString(challenge)
+	if err != nil || len(raw) != challengeRawLen {
+		return nonce, time.Time{}, false
+	}
+	mac := hmac.New(sha256.New, s.challengeKey[:])
+	mac.Write(raw[:challengePayloadLen])
+	if !hmac.Equal(mac.Sum(nil), raw[challengePayloadLen:]) {
+		return nonce, time.Time{}, false
+	}
+	expires := time.Unix(0, int64(binary.BigEndian.Uint64(raw[:8])))
+	if !time.Now().Before(expires) {
+		return nonce, time.Time{}, false
+	}
+	copy(nonce[:], raw[8:challengePayloadLen])
+	return nonce, expires, true
+}
 
 func (s *Server) agentChallenge(w http.ResponseWriter, r *http.Request) {
 	if r.TLS == nil {
 		fail(w, http.StatusUpgradeRequired, "HTTPS required")
 		return
 	}
-	raw := make([]byte, 32)
-	rand.Read(raw)
-	challenge := base64.RawURLEncoding.EncodeToString(raw)
-	now := time.Now()
-	s.challengeMu.Lock()
-	var oldestKey string
-	var oldestExp time.Time
-	for c, expires := range s.challenges {
-		if !now.Before(expires) {
-			delete(s.challenges, c)
-			continue
-		}
-		if oldestKey == "" || expires.Before(oldestExp) {
-			oldestKey, oldestExp = c, expires
-		}
-	}
-	if len(s.challenges) >= maxAgentChallenges && oldestKey != "" {
-		delete(s.challenges, oldestKey)
-	}
-	s.challenges[challenge] = now.Add(agentChallengeTTL)
-	s.challengeMu.Unlock()
-	respond(w, 200, map[string]any{"challenge": challenge, "expires_at": now.Add(agentChallengeTTL)})
+	expires := time.Now().Add(agentChallengeTTL)
+	challenge := s.issueChallenge(expires)
+	respond(w, 200, map[string]any{"challenge": challenge, "expires_at": expires})
 }
 
-// consumeChallenge succeeds at most once per issued challenge.
-func (s *Server) consumeChallenge(challenge string) bool {
+// recordUsedChallenge records a verified Agent challenge nonce so it succeeds at most once.
+func (s *Server) recordUsedChallenge(nonce [16]byte, expires time.Time) bool {
+	now := time.Now()
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	expires, ok := s.challenges[challenge]
-	delete(s.challenges, challenge)
-	return ok && time.Now().Before(expires)
+	for n, exp := range s.usedChallenges {
+		if !now.Before(exp) {
+			delete(s.usedChallenges, n)
+		}
+	}
+	if _, used := s.usedChallenges[nonce]; used {
+		return false
+	}
+	if len(s.usedChallenges) >= maxUsedChallenges {
+		return false
+	}
+	s.usedChallenges[nonce] = expires
+	return true
 }
 
 // signedAgent identifies the Agent by ID, or by public key for an Agent that
@@ -84,7 +109,8 @@ func (s *Server) signedAgent(r *http.Request) (model.ID, ed25519.PublicKey, erro
 	} else if err := id.Validate(); err != nil {
 		return "", nil, err
 	}
-	if !s.consumeChallenge(challenge) {
+	nonce, expires, ok := s.verifyChallenge(challenge)
+	if !ok {
 		return "", nil, errors.New("unknown or expired agent challenge")
 	}
 	state, err := s.db.Read()
@@ -92,7 +118,7 @@ func (s *Server) signedAgent(r *http.Request) (model.ID, ed25519.PublicKey, erro
 		return "", nil, err
 	}
 	for _, a := range state.Agents {
-		if len(a.PublicKey) != ed25519.PublicKeySize {
+		if a.Revoked || len(a.PublicKey) != ed25519.PublicKeySize {
 			continue
 		}
 		pub := ed25519.PublicKey(a.PublicKey)
@@ -106,6 +132,9 @@ func (s *Server) signedAgent(r *http.Request) (model.ID, ed25519.PublicKey, erro
 			continue
 		}
 		if ed25519.Verify(pub, message, signature) {
+			if !s.recordUsedChallenge(nonce, expires) {
+				return "", nil, errors.New("unknown or expired agent challenge")
+			}
 			return a.ID, pub, nil
 		}
 		break

@@ -8,6 +8,8 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"reflect"
 	"slices"
 	"time"
@@ -372,10 +374,20 @@ func validateReport(snapshot model.Snapshot, report model.AgentReport) error {
 	return nil
 }
 
+func isLinkLocalEndpoint(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	return err == nil && ip.Unmap().IsLinkLocalUnicast()
+}
+
 func (s *Server) updateEndpoints(id model.ID, endpoints []model.Endpoint) error {
 	if len(endpoints) > model.MaxEndpoints {
 		return errors.New("too many endpoints")
 	}
+	filtered := make([]model.Endpoint, 0, len(endpoints))
 	for _, e := range endpoints {
 		if e.Source != model.Interface && e.Source != model.Observed {
 			return errors.New("agent cannot change manual endpoints")
@@ -383,7 +395,12 @@ func (s *Server) updateEndpoints(id model.ID, endpoints []model.Endpoint) error 
 		if err := e.Validate(); err != nil {
 			return err
 		}
+		if e.Source == model.Interface && isLinkLocalEndpoint(e.URL) {
+			continue
+		}
+		filtered = append(filtered, e)
 	}
+	endpoints = filtered
 	for range 8 {
 		state, err := s.db.Read()
 		if err != nil {

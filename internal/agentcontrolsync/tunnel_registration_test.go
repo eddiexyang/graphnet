@@ -2,10 +2,12 @@ package agentcontrolsync
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"path/filepath"
 	"testing"
 	"time"
@@ -58,7 +60,7 @@ func TestAgentRegistersByKeyThroughAControllerTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tunnel := controlcarrier.NewServer(listener, server, tlsConfig)
+	tunnel := controlcarrier.NewServer(listener, server, server.TunnelHandler(), tlsConfig)
 	go tunnel.Serve()
 	defer tunnel.Close()
 
@@ -89,5 +91,33 @@ func TestAgentRegistersByKeyThroughAControllerTunnel(t *testing.T) {
 	reg, err := cache.Registration()
 	if err != nil || reg == nil || !reg.KeyOnly() || reg.AgentID != fixture.Agents[0].ID {
 		t.Fatalf("registration %+v, %v", reg, err)
+	}
+
+	// Admin, UI and health routes must not be reachable through /api/v1/agent/tunnel.
+	tunnelHTTP := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "controller.test", MinVersion: tls.VersionTLS13},
+			DialContext:     controlcarrier.DialContext("websocket", roots, "controller.test"),
+		},
+	}
+	defer tunnelHTTP.CloseIdleConnections()
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/"},
+		{http.MethodGet, "/api/v1/health"},
+		{http.MethodPost, "/api/v1/login"},
+		{http.MethodGet, "/api/v1/state"},
+		{http.MethodPost, "/api/v1/networks"},
+		{http.MethodPost, "/api/v1/servers/invitation"},
+	} {
+		req, _ := http.NewRequest(tc.method, "https://"+listener.Addr().String()+tc.path, nil)
+		resp, err := tunnelHTTP.Do(req)
+		if err != nil {
+			t.Fatalf("tunnel %s %s: %v", tc.method, tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("tunnel %s %s status=%d, want 404", tc.method, tc.path, resp.StatusCode)
+		}
 	}
 }

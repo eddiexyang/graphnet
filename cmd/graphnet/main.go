@@ -189,7 +189,7 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 		if err != nil {
 			return false, err
 		}
-		carriers = controlcarrier.NewServer(listener, app, server.TLSConfig)
+		carriers = controlcarrier.NewServer(listener, app, app.TunnelHandler(), server.TLSConfig)
 		defer carriers.Close()
 		go func() {
 			for {

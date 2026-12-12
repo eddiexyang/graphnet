@@ -1,6 +1,7 @@
 package control
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -49,10 +50,12 @@ type Server struct {
 	db           *store.Store
 	auth         *auth
 	ca           *pki.Authority
-	log          *slog.Logger
-	mux          *http.ServeMux
-	challengeMu  sync.Mutex
-	challenges   map[string]time.Time
+	log            *slog.Logger
+	mux            *http.ServeMux
+	tunnelMux      *http.ServeMux
+	challengeKey   [32]byte
+	challengeMu    sync.Mutex
+	usedChallenges map[[16]byte]time.Time
 }
 type Options struct {
 	Updater         SoftwareUpdater
@@ -83,10 +86,18 @@ func New(db *store.Store, options Options) (*Server, error) {
 		updater: options.Updater, version: options.Version,
 		releases: update.New(options.UpdateDirectory),
 		geoip:    geoip.New(options.GeoIPDirectory, options.Logger),
-		reload:   make(chan struct{}), db: db, auth: auth, ca: ca, log: options.Logger, mux: http.NewServeMux(),
+		reload:   make(chan struct{}), db: db, auth: auth, ca: ca, log: options.Logger,
+		mux: http.NewServeMux(), tunnelMux: http.NewServeMux(),
 		done: make(chan struct{}), eventClients: map[[32]byte]int{},
 		streams: map[model.ID]*websocket.Conn{}, watchers: map[chan struct{}]bool{},
-		statuses: map[model.ID]model.AgentStatus{}, challenges: map[string]time.Time{},
+		statuses: map[model.ID]model.AgentStatus{}, usedChallenges: map[[16]byte]time.Time{},
+	}
+	if _, err := rand.Read(s.challengeKey[:]); err != nil {
+		return nil, err
+	}
+	handleTunnel := func(pattern string, fn http.HandlerFunc) {
+		s.mux.HandleFunc(pattern, fn)
+		s.tunnelMux.HandleFunc(pattern, fn)
 	}
 	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		if s.cluster != nil && !s.cluster.Ready() {
@@ -103,8 +114,8 @@ func New(db *store.Store, options Options) (*Server, error) {
 	}))
 	s.mux.HandleFunc("GET /api/v1/updates/latest", auth.require(s.latestRelease))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/update", auth.require(s.updateAgent))
-	s.mux.HandleFunc("GET /api/v1/agent/update/latest", s.agentLatestRelease)
-	s.mux.HandleFunc("GET /api/v1/agent/update/download/{id}", s.downloadUpdate)
+	handleTunnel("GET /api/v1/agent/update/latest", s.agentLatestRelease)
+	handleTunnel("GET /api/v1/agent/update/download/{id}", s.downloadUpdate)
 	s.mux.HandleFunc("GET /api/v1/state", auth.require(s.getState))
 	s.mux.HandleFunc("GET /api/v1/agents/locations", auth.require(func(w http.ResponseWriter, r *http.Request) {
 		state, err := s.db.Read()
@@ -121,23 +132,32 @@ func New(db *store.Store, options Options) (*Server, error) {
 	s.mux.HandleFunc("PATCH /api/v1/agents/{id}", auth.require(s.patchAgent))
 	s.mux.HandleFunc("DELETE /api/v1/agents/{id}", auth.require(s.deleteAgent))
 	s.mux.HandleFunc("POST /api/v1/enrollment-tokens", auth.require(s.createEnrollmentToken))
-	s.mux.HandleFunc("POST /api/v1/enroll", s.enroll)
-	s.mux.HandleFunc("GET /api/v1/agent/control", s.agentControl)
-	s.mux.HandleFunc("GET "+model.AgentChallengePath, s.agentChallenge)
-	s.mux.HandleFunc("GET "+model.AgentRegistrationPath, s.agentRegistration)
-	s.mux.HandleFunc("POST "+model.AgentRenewPath, s.renewAgentCertificate)
+	handleTunnel("POST /api/v1/enroll", s.enroll)
+	handleTunnel("GET /api/v1/agent/control", s.agentControl)
+	handleTunnel("GET "+model.AgentChallengePath, s.agentChallenge)
+	handleTunnel("GET "+model.AgentRegistrationPath, s.agentRegistration)
+	handleTunnel("POST "+model.AgentRenewPath, s.renewAgentCertificate)
 	s.mux.HandleFunc("GET /api/v1/telemetry", auth.require(s.getTelemetry))
 	s.mux.HandleFunc("GET /api/v1/events", auth.require(s.events))
 	s.mux.Handle("GET /", webui.Handler(options.AgentAssetDirectory))
 	return s, nil
 }
 func (s *Server) Authority() *pki.Authority { return s.ca }
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func writeSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "same-origin")
+}
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	writeSecurityHeaders(w)
 	s.mux.ServeHTTP(w, r)
+}
+func (s *Server) TunnelHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSecurityHeaders(w)
+		s.tunnelMux.ServeHTTP(w, r)
+	})
 }
 func respond(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")

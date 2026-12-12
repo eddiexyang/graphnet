@@ -69,10 +69,6 @@ func (s *Server) createEnrollmentToken(w http.ResponseWriter, r *http.Request) {
 	respond(w, 201, map[string]any{"token": token, "invitation": invitation, "expires_at": record.Expires})
 }
 func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
-	if !s.auth.allowEnrollAttempt(r) {
-		fail(w, 429, "too many enrollment attempts")
-		return
-	}
 	token := bearer(r)
 	if token == "" {
 		fail(w, 401, "enrollment token required")

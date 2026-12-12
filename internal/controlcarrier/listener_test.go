@@ -1,6 +1,7 @@
 package controlcarrier_test
 
 import (
+	"crypto/tls"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +26,7 @@ func TestPlainHTTPReachesNoApplicationHandler(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusTeapot)
 	})
-	server := controlcarrier.NewServer(listener, handler, certificateServer.TLS)
+	server := controlcarrier.NewServer(listener, handler, nil, certificateServer.TLS)
 	done := make(chan error, 1)
 	go func() { done <- server.Serve() }()
 	t.Cleanup(func() {
@@ -71,5 +72,24 @@ func TestPlainHTTPReachesNoApplicationHandler(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != http.StatusTeapot {
 		t.Fatal("existing TLS handler stopped working")
+	}
+
+	// Nil tunnelHandler fails closed to 404 instead of exposing the direct handler.
+	roots := certificateServer.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	tunnelClient := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13},
+			DialContext:     controlcarrier.DialContext("websocket", roots, "127.0.0.1"),
+		},
+	}
+	defer tunnelClient.CloseIdleConnections()
+	tunnelResp, err := tunnelClient.Get("https://" + listener.Addr().String() + "/api/private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnelResp.Body.Close()
+	if tunnelResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("nil tunnel handler status=%d, want 404", tunnelResp.StatusCode)
 	}
 }

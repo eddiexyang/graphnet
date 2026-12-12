@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -170,10 +169,7 @@ func TestSignedChallengeRequiresTLSAndBindsRequest(t *testing.T) {
 	bare.CloseNow()
 
 	other := ed25519.NewKeyFromSeed(make([]byte, 32))
-	expired := challenge()
-	s.challengeMu.Lock()
-	s.challenges[expired] = time.Now().Add(-time.Second)
-	s.challengeMu.Unlock()
+	expired := s.issueChallenge(time.Now().Add(-time.Second))
 	wrongWSKey := "dGhlIHNhbXBsZSBub25jZQ=="
 	emptyWSKey := ""
 	for name, rt := range map[string]*testChallengeRoundTripper{
@@ -255,39 +251,42 @@ func TestBoundedAuthTablesEvictOldestAndPurgeExpiredRecords(t *testing.T) {
 	roots.AppendCertsFromPEM(ca.PEM)
 	tlsClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}}
 
-	// 1. Overfilling maxAgentChallenges (4096) evicts oldest instead of returning 503.
+	// 1. Stateless challenge issuance survives flooding without evicting earlier challenges or growing state.
+	early := s.issueChallenge(time.Now().Add(30 * time.Second))
+	for range 5000 {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, model.AgentChallengePath, nil)
+		req.TLS = &tls.ConnectionState{}
+		s.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("agentChallenge under flood returned %d, want 200", rec.Code)
+		}
+	}
+	if _, _, ok := s.verifyChallenge(early); !ok {
+		t.Fatal("earlier challenge was invalidated by challenge flood")
+	}
 	s.challengeMu.Lock()
-	s.challenges["oldest-challenge"] = time.Now().Add(10 * time.Second)
-	for i := range maxAgentChallenges - 1 {
-		s.challenges[string(rune(i+1))+"-c"] = time.Now().Add(50 * time.Second)
-	}
+	usedCount := len(s.usedChallenges)
 	s.challengeMu.Unlock()
-	resp, err := tlsClient.Get(server.URL + model.AgentChallengePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("agentChallenge under flood returned %d, want 200", resp.StatusCode)
-	}
-	if s.consumeChallenge("oldest-challenge") {
-		t.Fatal("oldest challenge was not evicted at capacity")
+	if usedCount != 0 {
+		t.Fatalf("unauthenticated challenge issuance populated usedChallenges: %d", usedCount)
 	}
 
-	// 2. Enrollment attempt flood from 4100 IPs neither locks out a fresh IP nor affects loginAttempts.
-	for i := range 4100 {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/enroll", nil)
-		req.RemoteAddr = "198.51.100.1:" + string(rune(i+1000))
-		// Distinct host IPs:
-		req.RemoteAddr = net.IPv4(10, byte(i>>16), byte(i>>8), byte(i)).String() + ":12345"
-		if !s.auth.allowEnrollAttempt(req) {
-			t.Fatalf("allowEnrollAttempt rejected fresh IP %d under flood", i)
+	// 2. Enrollment is not IP-rate-limited (tokens are 256-bit random) and never affects loginAttempts.
+	for range 20 {
+		enrollResp, err := tlsClient.Post(server.URL+"/api/v1/enroll", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		enrollResp.Body.Close()
+		if enrollResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("enroll without token status=%d, want 401", enrollResp.StatusCode)
 		}
 	}
 	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/login", nil)
 	loginReq.RemoteAddr = "10.0.0.1:54321"
 	if !s.auth.allowAttempt(loginReq) {
-		t.Fatal("enrollment flood polluted loginAttempts bucket")
+		t.Fatal("enrollment requests polluted loginAttempts bucket")
 	}
 
 	// 3. Expired enrollment/* and server-join/* records are deterministically purged on write.
@@ -318,4 +317,46 @@ func TestBoundedAuthTablesEvictOldestAndPurgeExpiredRecords(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestUpdateEndpointsFiltersLinkLocalInterface(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "controller.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	fixture := testutil.Topology()
+	current, _ := db.Read()
+	if _, err := db.Update(current.Revision, func(st *model.State) error { *st = fixture; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(db, Options{Password: "test-password-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	agentID := fixture.Agents[0].ID
+	if err := s.updateEndpoints(agentID, []model.Endpoint{
+		{ID: model.NewID(), Source: model.Interface, Transport: model.UDP, URL: "udp://[fe80::216:3eff:fe79:3e49%25eth0]:24752"},
+		{ID: model.NewID(), Source: model.Interface, Transport: model.TCP, URL: "tcp://169.254.1.2:24752"},
+		{ID: model.NewID(), Source: model.Interface, Transport: model.UDP, URL: "udp://10.0.0.5:24752"},
+	}); err != nil {
+		t.Fatalf("updateEndpoints failed: %v", err)
+	}
+	state, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keptLAN bool
+	for _, ep := range state.Agents[0].Endpoints {
+		if ep.Source == model.Interface && isLinkLocalEndpoint(ep.URL) {
+			t.Fatalf("controller retained link-local interface endpoint: %+v", ep)
+		}
+		if ep.Source == model.Interface && ep.URL == "udp://10.0.0.5:24752" {
+			keptLAN = true
+		}
+	}
+	if !keptLAN {
+		t.Fatal("controller dropped non-link-local interface endpoint")
+	}
 }

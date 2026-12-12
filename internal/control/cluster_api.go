@@ -19,6 +19,8 @@ func (s *Server) StartCluster(identity cluster.Identity, directory string) (*clu
 	s.cluster = runtime
 	runtime.Register(s.mux)
 	runtime.RegisterJoin(s.mux, s.ca)
+	runtime.Register(s.tunnelMux)
+	runtime.RegisterJoin(s.tunnelMux, s.ca)
 	s.mux.HandleFunc("GET /api/v1/servers/status", s.auth.require(func(w http.ResponseWriter, r *http.Request) { respond(w, 200, runtime.Status()) }))
 	s.mux.HandleFunc("POST /api/v1/servers/invitation", s.auth.require(func(w http.ResponseWriter, r *http.Request) {
 		invitation, err := runtime.Invite()

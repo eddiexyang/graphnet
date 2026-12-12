@@ -34,14 +34,13 @@ type attempt struct {
 	Until time.Time
 }
 type auth struct {
-	password       passwordRecord
-	apiTokenSet    bool
-	apiToken       [32]byte
-	mu             sync.Mutex
-	sessions       map[[32]byte]session
-	loginAttempts  map[string]attempt
-	enrollAttempts map[string]attempt
-	slots          chan struct{}
+	password      passwordRecord
+	apiTokenSet   bool
+	apiToken      [32]byte
+	mu            sync.Mutex
+	sessions      map[[32]byte]session
+	loginAttempts map[string]attempt
+	slots         chan struct{}
 }
 
 func randomToken() string {
@@ -88,10 +87,9 @@ func ResetPassword(db *store.Store, password string) error {
 
 func newAuth(db *store.Store, password, apiToken string) (*auth, error) {
 	a := &auth{
-		sessions:       map[[32]byte]session{},
-		loginAttempts:  map[string]attempt{},
-		enrollAttempts: map[string]attempt{},
-		slots:          make(chan struct{}, 4),
+		sessions:      map[[32]byte]session{},
+		loginAttempts: map[string]attempt{},
+		slots:         make(chan struct{}, 4),
 	}
 	if tok := strings.TrimSpace(apiToken); tok != "" {
 		if len(tok) < 32 || len(tok) > 1024 {
@@ -146,10 +144,6 @@ func sameOrigin(r *http.Request) bool {
 }
 func (a *auth) allowAttempt(r *http.Request) bool {
 	return a.allowBucketAttempt(r, a.loginAttempts)
-}
-
-func (a *auth) allowEnrollAttempt(r *http.Request) bool {
-	return a.allowBucketAttempt(r, a.enrollAttempts)
 }
 
 func (a *auth) allowBucketAttempt(r *http.Request, table map[string]attempt) bool {
