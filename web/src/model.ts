@@ -194,7 +194,13 @@ export type InstalledRoute = {
   cost: number
   alternates?: string[]
 }
-export type Snapshot = { at: string; revision: number; state?: State; agents: AgentStatus[] }
+export type Snapshot = {
+  at: string
+  revision: number
+  state?: State
+  agents: AgentStatus[]
+  delta?: Record<string, { events_keep?: number; reuse_routes?: boolean }>
+}
 export type Rates = Record<string, { rx: number; tx: number }>
 export const linkKey = (agent: string, link: string) => `${agent}/${link}`
 const reportTime = (status: AgentStatus | undefined) => {

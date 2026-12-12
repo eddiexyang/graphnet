@@ -1,5 +1,5 @@
 import { connectionConflicts, individualConnection } from './groups'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   Network as NetworkIcon,
   Server,
@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { request, APIError, errorText } from './api'
 import { saveConfiguration } from './saveConfiguration'
+import { restoreSnapshot } from './snapshot'
 import { Badge, Field, Modal, ErrorBox, NumberInput, useConfirm } from './components'
 import {
   type State,
@@ -121,7 +122,6 @@ export default function App() {
   const [state, setState] = useState<State>()
   const [statuses, setStatuses] = useState<AgentStatus[]>([])
   const [rates, setRates] = useState<Rates>({})
-  const previous = useRef<AgentStatus[]>([])
   const [live, setLive] = useState(false)
   const [streamEpoch, setStreamEpoch] = useState(0)
   const [view, setView] = useState('networks')
@@ -158,7 +158,6 @@ export default function App() {
     setState(undefined)
     setDraft(undefined)
     setStatuses([])
-    previous.current = []
     setRates({})
     setModal(null)
     setLive(false)
@@ -176,7 +175,13 @@ export default function App() {
   }, [])
   useEffect(() => {
     if (!csrf) return
-    const events = new EventSource('/api/v1/events')
+    const events = new EventSource('/api/v1/events?delta=1')
+    let previous: AgentStatus[] = []
+    let retry: ReturnType<typeof setTimeout> | undefined
+    events.onopen = () => {
+      // EventSource can reconnect on its own. Each HTTP stream starts afresh.
+      previous = []
+    }
     let active = true
     let received = performance.now()
     const watchdog = setInterval(() => {
@@ -190,17 +195,23 @@ export default function App() {
     events.addEventListener('snapshot', (event) => {
       if (!active) return
       try {
-        const message: Snapshot = JSON.parse((event as MessageEvent).data)
+        const before = previous
+        const message = restoreSnapshot(
+          before,
+          JSON.parse((event as MessageEvent).data) as Snapshot,
+        )
         if (message.state) loadState(message.state)
-        const before = previous.current
         setRates((old) => ratesForSnapshot(before, message, old))
         received = performance.now()
-        previous.current = message.agents
+        previous = message.agents
         setStatuses(message.agents)
         setLive(true)
       } catch {
-        setError('Could not read the live update. Reload to reconnect.')
+        // Subsequent deltas depend on the snapshot we just lost.
+        events.close()
+        clearInterval(watchdog)
         setLive(false)
+        retry = setTimeout(() => setStreamEpoch((epoch) => epoch + 1), 1000)
       }
     })
     events.onerror = () => {
@@ -212,6 +223,7 @@ export default function App() {
     return () => {
       active = false
       clearInterval(watchdog)
+      clearTimeout(retry)
       events.close()
     }
   }, [csrf, clearSession, loadState, streamEpoch])

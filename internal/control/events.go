@@ -4,18 +4,80 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
-// browserEvent is a replaceable snapshot, not an unbounded event log. Reconnects
-// get complete desired state; subsequent events include state only when changed.
+// Each SSE stream starts with a full snapshot. Subsequent frames include
+// desired state only when changed and may reuse telemetry if requested.
 type browserEvent struct {
-	At       time.Time           `json:"at"`
-	Revision uint64              `json:"revision"`
-	State    *model.State        `json:"state,omitempty"`
-	Agents   []model.AgentStatus `json:"agents"`
+	At       time.Time               `json:"at"`
+	Revision uint64                  `json:"revision"`
+	State    *model.State            `json:"state,omitempty"`
+	Agents   []model.AgentStatus     `json:"agents"`
+	Delta    map[model.ID]agentDelta `json:"delta,omitempty"`
+}
+
+// Only explicitly marked fields depend on the preceding snapshot. In
+// particular, omitting events or routes without a marker clears that field.
+type agentDelta struct {
+	EventsKeep  int  `json:"events_keep,omitempty"`
+	ReuseRoutes bool `json:"reuse_routes,omitempty"`
+}
+
+type agentBaseline struct {
+	epoch     model.ID
+	events    []model.AgentEvent
+	routeHash string
+}
+
+// reduce is per SSE connection. Reports are immutable once published. Keep
+// just the bounded event history and hash, never a second copy of the routes.
+func (event *browserEvent) reduce(previous map[model.ID]agentBaseline) map[model.ID]agentBaseline {
+	next := make(map[model.ID]agentBaseline, len(event.Agents))
+	event.Agents = slices.Clone(event.Agents)
+	for i := range event.Agents {
+		a := &event.Agents[i]
+		if a.ReportEpoch == "" {
+			continue
+		}
+		base := agentBaseline{epoch: a.ReportEpoch, events: a.Events}
+		if ls := a.LinkState; ls != nil && len(ls.Routes) != 0 {
+			base.routeHash = ls.RouteHash
+		}
+		next[a.AgentID] = base
+		old := previous[a.AgentID]
+		if old.epoch != base.epoch {
+			continue
+		}
+		var d agentDelta
+		if len(base.events) != 0 {
+			// retainEvents evicts from the front. Seq alone can repeat
+			// after a restart, so compare the entire overlapping range.
+			if start := slices.Index(old.events, base.events[0]); start >= 0 {
+				keep := len(old.events) - start
+				if keep <= len(base.events) && slices.Equal(old.events[start:], base.events[:keep]) {
+					d.EventsKeep = keep
+					a.Events = base.events[keep:]
+				}
+			}
+		}
+		if base.routeHash != "" && base.routeHash == old.routeHash {
+			ls := *a.LinkState
+			ls.Routes = nil
+			a.LinkState = &ls
+			d.ReuseRoutes = true
+		}
+		if d != (agentDelta{}) {
+			if event.Delta == nil {
+				event.Delta = make(map[model.ID]agentDelta)
+			}
+			event.Delta[a.AgentID] = d
+		}
+	}
+	return next
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +136,8 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		defer expiry.Stop()
 		expiryC = expiry.C
 	}
+	delta := r.URL.Query().Get("delta") == "1"
+	var previous map[model.ID]agentBaseline
 	var revision uint64
 	first := true
 	for {
@@ -89,6 +153,9 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		event := browserEvent{At: time.Now(), Revision: state.Revision, Agents: s.telemetry(state)}
 		if first || state.Revision != revision {
 			event.State = &state
+		}
+		if delta {
+			previous = event.reduce(previous)
 		}
 		data, err := json.Marshal(event)
 		if err != nil {

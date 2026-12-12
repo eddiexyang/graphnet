@@ -152,6 +152,8 @@ export function aggregate(
           : connected.length
             ? 'Partial'
             : 'Down'
+  const count = `${live ? connected.length : '?'}/${edges.length}`
+  const latency = maximum === undefined ? state : `max ${maximum.toFixed(1)} ms`
   return {
     state,
     connected: connected.length,
@@ -160,7 +162,9 @@ export function aggregate(
     maximum,
     label: !edges.length
       ? '0 edges'
-      : `${showSpeeds ? `${rate(speed)} · ` : ''}${maximum === undefined ? 'RTT unknown' : `max ${maximum.toFixed(1)} ms`} · ${live ? connected.length : '?'}/${edges.length}`,
+      : state === 'Connected' || state === 'Partial'
+        ? `${showSpeeds && speed !== undefined ? `${rate(speed)} · ` : ''}${latency} · ${count}`
+        : `${state} · ${count}`,
   }
 }
 // Also drops overrides for pairs that membership changes no longer expand.

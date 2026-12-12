@@ -245,6 +245,9 @@ export default function Topology({
   const [scope, setScope] = useState<{ kind: 'group' | 'link'; id: string } | null>(null)
   const [groupEditor, setGroupEditor] = useState<GroupEditorTarget | null>(null)
   const allEdges = useMemo(() => effectiveEdges(network), [network])
+  // Empty groups have no frame to click, nor can their links be drawn.
+  const emptyGroups = (network.groups ?? []).filter((g) => !g.members.length)
+  const emptyIDs = new Set(emptyGroups.map((g) => g.id))
   const scopeGroup =
     scope?.kind === 'group' ? network.groups?.find((g) => g.id === scope.id) : undefined
   const scopeLink =
@@ -805,6 +808,37 @@ export default function Topology({
                 Add edge
               </button>
             </div>
+          )}
+          {viewStyle !== 'globe' && !scope && emptyGroups.length > 0 && (
+            <select
+              aria-label="Not on canvas"
+              value=""
+              onChange={(event) => {
+                const [kind, id] = event.target.value.split(':')
+                if (kind === 'group') enter('group', id)
+                else select({ type: 'edge', id })
+              }}
+            >
+              <option value="" disabled>
+                Not on canvas
+              </option>
+              {emptyGroups.map((g) => (
+                <option key={g.id} value={`group:${g.id}`}>
+                  {g.name} (empty)
+                </option>
+              ))}
+              {network.group_links
+                ?.filter((l) => emptyIDs.has(l.group) || emptyIDs.has(linkSource(l)))
+                .map((l) => (
+                  <option key={l.id} value={`link:${l.id}`}>
+                    {l.source_group
+                      ? network.groups?.find((g) => g.id === l.source_group)?.name
+                      : network.nodes.find((n) => n.id === l.node)?.name}
+                    {' → '}
+                    {network.groups?.find((g) => g.id === l.group)?.name}
+                  </option>
+                ))}
+            </select>
           )}
           <div className="drawing-control">
             {viewStyle !== 'globe' && (
@@ -1509,12 +1543,12 @@ export default function Topology({
               </p>
             )}
             <FailureCounters counters={agentStatus?.counters} />
-            <h4>Events</h4>
             <EventTimeline
-              events={(agentStatus?.events ?? []).filter(
-                (e) => !e.network_id || e.network_id === network.id,
-              )}
+              events={(agentStatus?.events ?? [])
+                .filter((e) => !e.network_id || e.network_id === network.id)
+                .map((e) => ({ ...e, agent: node.agent_id }))}
               network={network}
+              edges={allEdges}
             />
             <h4>Advertised endpoints</h4>
             {agent?.endpoints?.length ? (
@@ -1925,92 +1959,6 @@ export default function Topology({
               </Field>
               <TCPProxyField network={network} change={change} />
             </fieldset>
-            {!!network.groups?.length && (
-              <>
-                <h4>Full mesh groups</h4>
-                <div className="object-list">
-                  {network.groups.map((g) => (
-                    <button key={g.id} onClick={() => enter('group', g.id)}>
-                      <span>
-                        {g.name} ({g.members.length})
-                        <small>
-                          {g.id} ·{' '}
-                          {
-                            aggregate(
-                              network,
-                              internalEdges(g, false, network),
-                              statuses,
-                              rates,
-                              live,
-                            ).label
-                          }
-                        </small>
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-            {!!network.group_links?.length && (
-              <>
-                <h4>Group links</h4>
-                <div className="object-list">
-                  {network.group_links.map((l) => (
-                    <button key={l.id} onClick={() => select({ type: 'edge', id: l.id })}>
-                      <span>
-                        {l.source_group
-                          ? network.groups?.find((g) => g.id === l.source_group)?.name
-                          : network.nodes.find((n) => n.id === l.node)?.name}{' '}
-                        → {network.groups?.find((g) => g.id === l.group)?.name}
-                        <small>
-                          {aggregate(network, childEdges(network, l), statuses, rates, live).label}
-                        </small>
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-            <h4>
-              Nodes <span className="count">{network.nodes.length}</span>
-            </h4>
-            <div className="object-list">
-              {network.nodes.map((n) => (
-                <button
-                  key={n.id}
-                  onClick={(event) => selectNode(n.id, event.ctrlKey || event.metaKey)}
-                >
-                  <Server size={15} />
-                  <span>
-                    {n.name}
-                    <small>{n.address}</small>
-                  </span>
-                  <i
-                    className={`dot ${nodeState(
-                      state.agents.find((a) => a.id === n.agent_id),
-                      status.get(n.agent_id),
-                      live,
-                    ).toLowerCase()}`}
-                  />
-                </button>
-              ))}
-            </div>
-            <h4>
-              Edges <span className="count">{network.edges.length}</span>
-            </h4>
-            <div className="object-list">
-              {network.edges.map((e) => (
-                <button key={e.id} onClick={() => select({ type: 'edge', id: e.id })}>
-                  <Cable size={15} />
-                  <span>
-                    {network.nodes.find((n) => n.id === e.a)?.name} ↔{' '}
-                    {network.nodes.find((n) => n.id === e.b)?.name}
-                    <small>Weight {e.weight}</small>
-                  </span>
-                </button>
-              ))}
-            </div>
-            <h4>Events</h4>
             <EventTimeline
               events={network.nodes.flatMap((n) =>
                 (status.get(n.agent_id)?.events ?? [])
@@ -2018,7 +1966,7 @@ export default function Topology({
                   .map((e) => ({ ...e, agent: n.agent_id })),
               )}
               network={network}
-              agentName={(id) => network.nodes.find((n) => n.agent_id === id)?.name ?? shortID(id)}
+              edges={allEdges}
             />
           </>
         )}

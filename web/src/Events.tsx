@@ -1,17 +1,13 @@
-import type { AgentEvent, Link, Network } from './model'
-
-const kinds: Record<string, string> = {
-  link_up: 'Link up',
-  link_down: 'Link down',
-  link_selected: 'Link selected',
-  link_deselected: 'Link deselected',
-  link_held: 'Link held',
-  link_recovered: 'Link recovered',
-  edge_damped: 'Edge damped',
-  mtu_error: 'MTU error',
-  handshake_failed: 'Handshake failed',
-  routes: 'Routes changed',
-}
+import { useMemo, useState } from 'react'
+import type { Edge, Link, Network } from './model'
+import {
+  eventEndpoints,
+  eventTitle,
+  filters,
+  groupEvents,
+  type EventFilter,
+  type ReportedEvent,
+} from './eventTimeline'
 
 const reasons: Record<string, string> = {
   hysteresis: 'Switch pending',
@@ -61,42 +57,89 @@ export function LinkHealth({ report }: { report: Link }) {
   )
 }
 
-// EventTimeline lists events newest first, naming each event's Agent when
-// they come from several and its Edge by its nodes.
+const clock = new Intl.DateTimeFormat('en-GB', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+})
+const eventKey = (e: ReportedEvent) => `${e.agent}:${e.seq}:${e.at}`
+
 export function EventTimeline({
   events,
   network,
-  agentName,
+  edges,
 }: {
-  events: (AgentEvent & { agent?: string })[]
+  events: ReportedEvent[]
   network: Network
-  agentName?: (id: string) => string
+  edges: Edge[]
 }) {
-  const nodeName = (id: string) => network.nodes.find((n) => n.id === id)?.name ?? id.slice(0, 8)
-  const edgeName = (id?: string) => {
-    const edge = network.edges.find((e) => e.id === id)
-    return edge ? `${nodeName(edge.a)} ↔ ${nodeName(edge.b)}` : undefined
-  }
-  const shown = [...events].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 50)
-  if (!shown.length) return <p className="muted">No events reported.</p>
+  const [filter, setFilter] = useState<EventFilter>('All')
+  const endpoints = useMemo(() => eventEndpoints(network, edges), [network, edges])
+  const groups = groupEvents(events, filter)
   return (
-    <ol className="event-timeline">
-      {shown.map((e) => (
-        <li key={`${e.agent ?? ''}:${e.seq}:${e.at}`}>
-          <time dateTime={e.at}>{new Date(e.at).toLocaleTimeString()}</time>
-          <strong>{kinds[e.kind] ?? e.kind}</strong>
-          <span>
-            {[
-              e.agent && agentName?.(e.agent),
-              edgeName(e.edge_id),
-              e.transport?.toUpperCase(),
-              e.reason && (reasons[e.reason] ?? e.reason),
+    <>
+      <h4 className="event-heading">
+        Events
+        <select
+          aria-label="Filter events"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value as EventFilter)}
+        >
+          {filters.map((name) => (
+            <option key={name}>{name}</option>
+          ))}
+        </select>
+      </h4>
+      {!groups.length ? (
+        <p className="muted">{events.length ? 'No matching events.' : 'No events reported.'}</p>
+      ) : (
+        <ol className="event-timeline">
+          {groups.map((group) => {
+            const event = group[group.length - 1]
+            const detail = [
+              event.transport?.toUpperCase(),
+              event.reason &&
+                (Object.hasOwn(reasons, event.reason) ? reasons[event.reason] : event.reason),
             ]
               .filter(Boolean)
-              .join(' · ')}
-          </span>
-        </li>
-      ))}
-    </ol>
+              .join(' · ')
+            const row = (
+              <span className="event-row" title={event.link_id && `Link ${event.link_id}`}>
+                <time dateTime={event.at}>{clock.format(new Date(event.at))}</time>
+                <strong>
+                  {eventTitle(event.kind)}
+                  {group.length > 1 && ` ×${group.length}`}
+                </strong>
+                <span>{endpoints(event)}</span>
+                {detail && <small>{detail}</small>}
+              </span>
+            )
+            return (
+              <li key={eventKey(group[0])}>
+                {group.length === 1 ? (
+                  row
+                ) : (
+                  <details>
+                    <summary>{row}</summary>
+                    <ol>
+                      {group
+                        .slice()
+                        .reverse()
+                        .map((e) => (
+                          <li key={eventKey(e)}>
+                            <time dateTime={e.at}>{clock.format(new Date(e.at))}</time>
+                            {eventTitle(e.kind)} · #{e.seq}
+                          </li>
+                        ))}
+                    </ol>
+                  </details>
+                )}
+              </li>
+            )
+          })}
+        </ol>
+      )}
+    </>
   )
 }

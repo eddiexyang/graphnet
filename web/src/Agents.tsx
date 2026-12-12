@@ -484,7 +484,7 @@ export default function Agents({
           <h1>Agents</h1>
         </div>
         <div className="actions">
-          <button onClick={() => setRegistering(true)}>
+          <button className="primary" onClick={() => setRegistering(true)}>
             <Plus size={17} />
             Register key
           </button>
