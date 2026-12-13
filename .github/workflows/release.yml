@@ -1,12 +1,16 @@
 name: Release
 
+# Every push to these branches is tested and publishes controller and Agent
+# images tagged with its commit, for staged deployment. Only a version tag,
+# vX.Y.Z, publishes a GitHub release: the stable release Agents update to.
 on:
   push:
     branches:
       - master
-      # Feature and fix branches publish prereleases for staged deployment.
       - 'feat/**'
       - 'fix/**'
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
@@ -56,7 +60,9 @@ jobs:
       contents: write
       packages: write
     env:
-      RELEASE_TAG: sha-${{ github.sha }}
+      # Binaries carry the version they are released as; a branch build is
+      # named after its commit.
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('sha-{0}', github.sha) }}
       RELEASE_DIR: release
     steps:
       - uses: actions/checkout@v7.0.1
@@ -75,7 +81,9 @@ jobs:
         id: metadata
         with:
           images: ghcr.io/${{ github.repository }}
-          tags: type=raw,value=${{ github.sha }}
+          tags: |
+            type=raw,value=${{ github.sha }}
+            type=raw,value=${{ github.ref_name }},enable=${{ github.ref_type == 'tag' }}
       - name: Build binaries and publish controller and Agent images
         uses: docker/bake-action@v7
         id: build
@@ -86,6 +94,7 @@ jobs:
             ${{ steps.metadata.outputs.bake-file-tags }}
             ${{ steps.metadata.outputs.bake-file-labels }}
       - name: Publish GitHub Release
+        if: ${{ github.ref_type == 'tag' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -99,10 +108,10 @@ jobs:
               exit 0
             fi
           else
-            gh release create "$RELEASE_TAG" --target "$SOURCE_REVISION" --draft \
-              --title "$RELEASE_TAG" --generate-notes --prerelease \
+            gh release create "$RELEASE_TAG" --verify-tag --draft \
+              --title "$RELEASE_TAG" --generate-notes \
               --notes "Controller image digest: $IMAGE_DIGEST
           Agent image: $AGENT_IMAGE@$AGENT_DIGEST"
           fi
           gh release upload "$RELEASE_TAG" "$RELEASE_DIR"/graphnet-* --clobber
-          gh release edit "$RELEASE_TAG" --draft=false --prerelease
+          gh release edit "$RELEASE_TAG" --draft=false --latest
