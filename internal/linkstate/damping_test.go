@@ -44,7 +44,7 @@ func TestEdgeDamping(t *testing.T) {
 	}
 
 	// Failing during a hold doubles it, up to the cap.
-	want := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, dampMax, dampMax}
+	want := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, dampMax, dampMax}
 	reported(down)
 	for i, hold := range want {
 		step(dampGrace)
@@ -180,7 +180,7 @@ func TestEdgeDampingForgetsDisabledEdges(t *testing.T) {
 }
 
 func TestHoldFor(t *testing.T) {
-	for failures, want := range map[int]time.Duration{0: dampHold, 1: dampHold, 2: time.Minute, 5: 8 * time.Minute, 6: dampMax, 60: dampMax} {
+	for failures, want := range map[int]time.Duration{0: dampHold, 1: dampHold, 2: time.Minute, 3: 2 * time.Minute, 4: 4 * time.Minute, 5: dampMax, 60: dampMax} {
 		if got := holdFor(failures); got != want {
 			t.Fatalf("holdFor(%d) = %v, want %v", failures, got, want)
 		}

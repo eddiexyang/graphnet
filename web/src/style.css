@@ -16,6 +16,10 @@
 * {
   box-sizing: border-box;
 }
+html {
+  /* The page pans but never zooms: the topology zooms itself. */
+  touch-action: pan-x pan-y;
+}
 body {
   margin: 0;
 }
@@ -1025,16 +1029,10 @@ dd {
   max-width: 370px;
   margin-bottom: 23px;
 }
-.app-footer {
-  display: flex;
-  justify-content: space-between;
-  margin: 0 34px;
-  padding: 18px 0;
-  color: #8b9d7e;
-  font-size: 10px;
-  border-top: 1px solid #e3e9dc;
-}
 .table-card {
+  /* Contains absolutely positioned cells, such as screen-reader text, so
+     they scroll with the table instead of widening the page. */
+  position: relative;
   overflow: auto;
   border: 1px solid #dfe7d7;
   border-radius: 10px;
@@ -1478,10 +1476,6 @@ dialog .primary.wide {
   .inspector .checks {
     grid-template-columns: repeat(3, 1fr);
   }
-  .app-footer {
-    margin: 0 16px;
-    font-size: 8px;
-  }
   .table-card table {
     min-width: 620px;
   }
@@ -1556,7 +1550,6 @@ dt,
 .network-cards p,
 .network-cards footer,
 .empty-page,
-.app-footer,
 th,
 td small,
 .tag,
@@ -1630,15 +1623,14 @@ td small,
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
-.network-page .app-footer {
-  flex-shrink: 0;
-  padding-block: 8px;
-}
 @media (max-width: 980px) {
   .network-main .workspace {
     grid-template-rows: repeat(2, minmax(0, 1fr));
   }
 }
+/* A phone is too short to split between the canvas and the inspector: the
+   page scrolls, the canvas takes most of the screen and the inspector follows
+   at its natural height. */
 @media (max-width: 700px) {
   .app.network-page {
     display: flex;
@@ -1646,6 +1638,21 @@ td small,
   }
   .network-page .sidebar {
     flex-shrink: 0;
+  }
+  .app.network-page,
+  .network-page .app-content,
+  .main.network-main {
+    height: auto;
+    overflow: visible;
+  }
+  .network-main .workspace {
+    grid-template-rows: auto;
+  }
+  .network-main .canvas-card {
+    height: 72dvh;
+  }
+  .network-main .inspector {
+    overflow: visible;
   }
 }
 
@@ -1801,10 +1808,29 @@ td small,
 }
 @media (max-width: 700px) {
   .canvas-toolbar {
-    gap: 10px;
+    gap: 8px 10px;
+    flex-wrap: wrap;
+    height: auto;
+    padding-block: 8px;
+    overflow-x: visible;
+  }
+  .drawing-control {
+    flex-wrap: wrap;
+    flex-shrink: 1;
+    min-width: 0;
+    margin-left: 0;
   }
   .drawing-control > span {
     display: none;
+  }
+  .canvas-footer {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  /* The only way to learn of selecting two nodes on a phone. */
+  .canvas-footer .muted {
+    display: inline;
+    flex-basis: 100%;
   }
 }
 

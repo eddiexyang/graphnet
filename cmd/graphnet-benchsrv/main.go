@@ -257,9 +257,6 @@ func main() {
 				return bt, err
 			},
 		}
-		if mode == "quic" || mode == "tcp" {
-			opts.PreferredTransport = model.Transport(mode)
-		}
 		rt, err := agent.NewDataPlane(ctx, ed25519.NewKeyFromSeed(seed[:]), opts)
 		if err != nil {
 			panic(err)

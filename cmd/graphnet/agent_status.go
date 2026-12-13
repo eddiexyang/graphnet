@@ -101,6 +101,12 @@ func runAgentStatus(args []string) error {
 			fmt.Fprintf(w, "%s\t%s\t%d\t%s\n", h.Edge, h.Network, h.Failures, (time.Duration(h.RemainingMS) * time.Millisecond).Round(time.Second))
 		}
 	}
+	if len(s.ClientEdges) > 0 {
+		fmt.Fprintln(w, "\nCLIENT EDGE\tNETWORK\tSTATE\tEVENTS\tEXCLUSIVE SILENCE\tREMAINING")
+		for _, e := range s.ClientEdges {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", e.Edge, e.Network, e.State, e.Events, time.Duration(e.ExclusiveMS)*time.Millisecond, (time.Duration(e.RemainingMS) * time.Millisecond).Round(time.Second))
+		}
+	}
 	if all || *events {
 		fmt.Fprintln(w, "\nTIME\tEVENT\tNETWORK\tORIGIN\tEDGE\tVALUE")
 		for _, e := range s.Events {

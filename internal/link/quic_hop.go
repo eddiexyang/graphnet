@@ -70,6 +70,7 @@ func (l *Link) AddRX(n uint64) { l.rx.Add(n) }
 func (l *Link) AddTX(n uint64) { l.tx.Add(n) }
 func (l *Link) SawStream(now time.Time) {
 	l.sawStream(now)
+	l.received.Store(now.UnixNano())
 }
 
 // SendHopDelivered coalesces a native QUIC hop stream's session delivery state

@@ -1,17 +1,23 @@
 package client
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -29,6 +35,9 @@ import (
 	"github.com/eddiexyang/graphnet/internal/tunnel"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
+
+// testAPIToken authenticates the tests' live views of the controller.
+const testAPIToken = "test-api-token-of-at-least-32-bytes"
 
 // clientNetwork runs Agents A, B and C with user-space stacks in place of TUN
 // interfaces, and a controller that knows client node D by initialKey.
@@ -101,7 +110,7 @@ func startClientNetwork(t *testing.T, ctx context.Context, clientKey ed25519.Pri
 	if _, err := db.Update(current.Revision, func(s *model.State) error { *s = initial; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	server, err := control.New(db, control.Options{Password: "test-password-123"})
+	server, err := control.New(db, control.Options{Password: "test-password-123", APIToken: testAPIToken})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -665,5 +674,110 @@ func TestClientReachesControllerThroughTheNetwork(t *testing.T) {
 	cn.update(t, ctx, func(s *model.State) { s.Networks[0].Edges[2].Weight = 100 })
 	if !waitRoute(second, nodes[2].ID, nodes[2].ID, 15*time.Second) {
 		t.Fatal("the controller's change did not reach the client through the network")
+	}
+}
+
+// While someone watches live telemetry, the client reports its link metrics
+// on every tick instead of every idle report interval.
+func TestLiveViewSpeedsUpReports(t *testing.T) {
+	_, clientKey, _ := ed25519.GenerateKey(rand.Reader)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cn := startClientNetwork(t, ctx, clientKey, clientKey.Public().(ed25519.PublicKey), model.TCP)
+	c, err := Start(ctx, Config{
+		Server:     "https://controller.graphnet.test:" + cn.port,
+		CA:         cn.ca.PEM,
+		PrivateKey: clientKey,
+		Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(cn.ca.PEM)
+	httpClient := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "controller.graphnet.test"},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, "127.0.0.1:"+cn.port)
+		},
+	}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://controller.graphnet.test:"+cn.port+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testAPIToken)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("live view: %s", resp.Status)
+	}
+	client := cn.state.Agents[3].ID
+	type snapshot struct {
+		Agents []struct {
+			AgentID    model.ID           `json:"agent_id"`
+			Connected  bool               `json:"connected"`
+			ReportedAt time.Time          `json:"reported_at"`
+			Links      []model.LinkStatus `json:"links"`
+		} `json:"agents"`
+	}
+	lines := bufio.NewScanner(resp.Body)
+	lines.Buffer(make([]byte, 1<<20), 16<<20)
+	// next returns when the controller last had a full report of the
+	// client's, once its Links are up.
+	next := func() (time.Time, bool) {
+		for lines.Scan() {
+			data, ok := strings.CutPrefix(lines.Text(), "data: ")
+			if !ok {
+				continue
+			}
+			var s snapshot
+			if err := json.Unmarshal([]byte(data), &s); err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range s.Agents {
+				if a.AgentID != client || !a.Connected {
+					continue
+				}
+				healthy := false
+				for _, l := range a.Links {
+					healthy = healthy || l.Healthy && l.RTTMillis > 0
+				}
+				return a.ReportedAt, healthy
+			}
+			return time.Time{}, false
+		}
+		t.Fatalf("live view ended: %v", lines.Err())
+		return time.Time{}, false
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, up := next(); up {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("client links never came up")
+		}
+	}
+	// Let reports of the client's Links coming up settle.
+	for settle := time.Now().Add(5 * time.Second); time.Now().Before(settle); {
+		next()
+	}
+	reports := map[time.Time]bool{}
+	for window := time.Now().Add(10 * time.Second); time.Now().Before(window); {
+		if at, _ := next(); !at.IsZero() {
+			reports[at] = true
+		}
+	}
+	// Idle, the client would report once in 30 s; watched, every 2 s tick
+	// whose metrics moved.
+	if len(reports) < 3 {
+		t.Fatalf("%d reports in 10 s of live view", len(reports))
 	}
 }

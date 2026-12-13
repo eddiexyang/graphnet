@@ -40,7 +40,7 @@ func Handler(agentDirectory string) http.Handler {
 		}
 		// Static assets do not bypass API authentication, and missing asset/API
 		// paths never receive an HTML fallback masquerading as a successful API.
-		if r.URL.Path != "/" && r.URL.Path != "/THIRD_PARTY_LICENSES.txt" && !strings.HasPrefix(r.URL.Path, "/assets/") {
+		if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/assets/") {
 			http.NotFound(w, r)
 			return
 		}

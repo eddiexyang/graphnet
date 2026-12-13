@@ -42,7 +42,7 @@ func newQUICStreamFixture(t *testing.T, seedOffset byte, quicOpts carrier.QUICOp
 		return nil
 	}
 
-	opts := edge.Options{QUIC: quicOpts, PreferredTransport: model.QUIC}
+	opts := edge.Options{QUIC: quicOpts}
 	meshA, err := edge.New(ctx, keyA, "127.0.0.1", 0, recvFn, noHeaders{}, opts)
 	if err != nil {
 		t.Fatal(err)

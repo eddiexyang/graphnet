@@ -654,14 +654,6 @@ export default function App() {
             </>
           )}
         </main>
-        <footer className="app-footer">
-          <span>
-            GraphNet ·{' '}
-            <a href="/THIRD_PARTY_LICENSES.txt" target="_blank" rel="noreferrer">
-              Licenses
-            </a>
-          </span>
-        </footer>
       </div>
       {modal === 'enroll' && <Enrollment csrf={csrf} close={() => setModal(null)} />}
       {modal === 'network' && state && (

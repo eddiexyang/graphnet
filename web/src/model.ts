@@ -113,6 +113,10 @@ export type Link = {
   since?: string
   flaps?: number
   mtu_errors?: { message_size?: number; datagram_too_large?: number; last?: string }
+  received?: string
+  // accepted marks the end that accepted the Link, which samples RTT only
+  // rarely; the dialing end's RTT is current.
+  accepted?: boolean
 }
 export type LinkState =
   | 'dialing'
@@ -135,7 +139,8 @@ export type AgentEvent = {
   reason?: string
 }
 export function linkRTT(link: Link | undefined): number | undefined {
-  if (!link || !Number.isFinite(link.rtt_ms) || link.rtt_ms < 0) return undefined
+  // Zero is a Link whose RTT is not measured yet.
+  if (!link || !Number.isFinite(link.rtt_ms) || link.rtt_ms <= 0) return undefined
   return link.rtt_ms
 }
 export function latencyLabel(link: Link | undefined) {
@@ -319,7 +324,11 @@ export function edgeView(
   )
   const active = links.filter((l) => l.active && l.healthy)
   const same = active.length === 2 && active[0].link_id === active[1].link_id
-  const chosen = active[0]
+  // Show the dialing end's report: it samples RTT on every heartbeat.
+  const chosen =
+    active.find((l) => !l.accepted && linkRTT(l) !== undefined) ??
+    active.find((l) => linkRTT(l) !== undefined) ??
+    active[0]
   const speed = chosen ? rates[linkKey(chosen.agent, chosen.link_id)] : undefined
   return {
     state: !edge.enabled

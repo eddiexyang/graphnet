@@ -139,4 +139,27 @@ func TestControlDeltaAndReconnect(t *testing.T) {
 	if first.Type != "config" || first.Snapshot == nil || first.Snapshot.Revision != state.Revision {
 		t.Fatal("reconnect did not restore full baseline")
 	}
+	if first.Live {
+		t.Fatal("live telemetry requested without a viewer")
+	}
+	// A live view opening and closing reaches the Agent at once, not with
+	// the next idle heartbeat.
+	for _, viewers := range []int{1, 0} {
+		s.mu.Lock()
+		s.eventCount = viewers
+		s.mu.Unlock()
+		opened := time.Now()
+		for {
+			var message model.ControlMessage
+			if err := wsjson.Read(ctx, reconnected, &message); err != nil {
+				t.Fatalf("waiting for live=%v: %v", viewers > 0, err)
+			}
+			if message.Live == (viewers > 0) {
+				break
+			}
+		}
+		if waited := time.Since(opened); waited > 3*time.Second {
+			t.Fatalf("live=%v took %v", viewers > 0, waited)
+		}
+	}
 }

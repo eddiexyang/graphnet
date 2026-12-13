@@ -39,7 +39,7 @@ func TestStaticFiles(t *testing.T) {
 		status                    int
 	}{
 		{"GET", "/", "", 200},
-		{"GET", "/THIRD_PARTY_LICENSES.txt", "", 200},
+		{"GET", "/THIRD_PARTY_LICENSES.txt", "", 404},
 		{"GET", assetPath, "", 200},
 		{"HEAD", assetPath, "", 200},
 		{"GET", assetPath, "bytes=0-3", 206},

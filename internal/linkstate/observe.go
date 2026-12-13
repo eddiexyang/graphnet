@@ -47,6 +47,20 @@ type View struct {
 	Events   []Event           `json:"events"`
 	// Held lists edges with a healthy Link that damping keeps down.
 	Held []HeldEdge `json:"held,omitempty"`
+	// ClientEdges is the state of each edge a client damps.
+	ClientEdges []ClientEdgeView `json:"client_edges,omitempty"`
+}
+
+// ClientEdgeView is a client edge's state: Events in the damping window,
+// ExclusiveMS of its current silence while another edge received, and
+// RemainingMS of a damped edge's hold.
+type ClientEdgeView struct {
+	Network     model.ID        `json:"network"`
+	Edge        model.ID        `json:"edge"`
+	State       ClientEdgeState `json:"state"`
+	Events      int             `json:"events"`
+	ExclusiveMS int64           `json:"exclusive_ms,omitempty"`
+	RemainingMS int64           `json:"remaining_ms,omitempty"`
 }
 
 // HeldEdge is an edge waiting out its damping hold before it is reported up.

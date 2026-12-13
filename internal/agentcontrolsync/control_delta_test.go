@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,7 +59,7 @@ func TestReceivedDeltasSurviveApplyCoalescing(t *testing.T) {
 	c := &Client{cache: cache}
 	updates, acks := make(chan model.Snapshot, 1), make(chan struct{}, 1)
 	done := make(chan error, 1)
-	go func() { done <- c.readControl(ctx, conn, base.AgentID, updates, acks) }()
+	go func() { done <- c.readControl(ctx, conn, base.AgentID, updates, acks, new(atomic.Bool)) }()
 	select {
 	case <-acks:
 	case err := <-done:

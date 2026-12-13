@@ -45,7 +45,6 @@ type DataPlaneOptions struct {
 	QUICConnectionReceiveWindow uint64
 	// StreamReceiveWindow caps a mux stream fallback receive window (0 = 32 MiB).
 	StreamReceiveWindow uint64
-	PreferredTransport  model.Transport
 	// QUICResetKey keys QUIC stateless resets; LoadQUICResetKey keeps one
 	// across restarts. A zero key is replaced by a random one.
 	QUICResetKey [32]byte
@@ -82,6 +81,7 @@ type DataPlane struct {
 	repairWake    chan struct{}
 	linkState     *linkstate.Engine
 	damper        *linkstate.EdgeDamper
+	clientDamper  *linkstate.ClientDamper
 	sessions      sessions
 	// events are this Agent's recent events, for its reports.
 	events *eventlog.Log
@@ -221,10 +221,9 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 				MaxStreamReceiveWindow:     r.options.QUICStreamReceiveWindow,
 				MaxConnectionReceiveWindow: r.options.QUICConnectionReceiveWindow,
 			},
-			QUICResetKey:       r.options.QUICResetKey,
-			Record:             r.events.Add,
-			StreamWindow:       r.options.StreamReceiveWindow,
-			PreferredTransport: r.options.PreferredTransport,
+			QUICResetKey: r.options.QUICResetKey,
+			Record:       r.events.Add,
+			StreamWindow: r.options.StreamReceiveWindow,
 		})
 		if err != nil {
 			return fmt.Errorf("listen for peers: %w", err)
@@ -384,7 +383,7 @@ func (r *DataPlane) Report() []model.LinkStatus {
 	links := state.edges.Report()
 	// A Link of an edge damping holds down carries nothing routed.
 	held := map[[2]model.ID]linkstate.HeldEdge{}
-	for _, h := range r.damper.Held(time.Now()) {
+	for _, h := range r.heldEdges(time.Now()) {
 		held[[2]model.ID{h.Network, h.Edge}] = h
 	}
 	for i := range links {

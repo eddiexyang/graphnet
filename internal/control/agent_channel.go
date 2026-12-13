@@ -141,6 +141,8 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 	var routeHash string
 	var lastUp map[routing.EdgeKey]bool
 	var lastWrite time.Time
+	// sentLive is what the Agent was last told of live telemetry viewers.
+	sentLive := false
 	first := true
 	for {
 		state, err := s.db.Read()
@@ -198,7 +200,10 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if message.Type != "heartbeat" || time.Since(lastWrite) >= 15*time.Second {
+		s.mu.Lock()
+		message.Live = s.eventCount > 0
+		s.mu.Unlock()
+		if message.Type != "heartbeat" || time.Since(lastWrite) >= 15*time.Second || message.Live != sentLive {
 			writeCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 			err = wsjson.Write(writeCtx, conn, message)
 			stop()
@@ -207,7 +212,7 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 				<-done
 				return
 			}
-			lastWrite = time.Now()
+			lastWrite, sentLive = time.Now(), message.Live
 		}
 		select {
 		case <-done:

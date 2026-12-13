@@ -151,5 +151,7 @@ test('connected and partial labels respect RTT availability and speed visibility
   assert.equal(label(2, undefined, false), 'Connected · 2/2')
   assert.equal(label(2, undefined), '6.0 Kbps · Connected · 2/2')
   assert.equal(label(1, 3.25), '3.0 Kbps · max 3.3 ms · 1/2')
-  assert.equal(label(2, 0, false), 'max 0.0 ms · 2/2')
+  assert.equal(label(2, 0.04, false), 'max 0.0 ms · 2/2')
+  // Zero is an RTT not measured yet.
+  assert.equal(label(2, 0, false), 'Connected · 2/2')
 })

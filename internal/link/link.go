@@ -178,7 +178,10 @@ type Link struct {
 	peerHeard time.Time
 	// streamSeen is when stream bytes last arrived, in Unix nanoseconds; see
 	// movedLocked.
-	streamSeen      atomic.Int64
+	streamSeen atomic.Int64
+	// received is when anything last arrived from the peer, in Unix
+	// nanoseconds: what a client compares across its edges.
+	received        atomic.Int64
 	lastPongNonce   uint64
 	rtt             time.Duration
 	sent, lost      uint64
@@ -382,6 +385,10 @@ func (l *Link) Stats() model.LinkStatus {
 	}
 	status := model.LinkStatus{NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, LinkID: l.ID(), CandidateID: l.info.CandidateID, Transport: l.info.Transport, Local: local, ObservedLocal: l.observedLocal, Remote: l.channel.RemoteAddr().String(), Healthy: healthy, Unhealthy: !healthy && l.unhealthyLocked(), RTTMillis: float64(l.rtt) / float64(time.Millisecond), Loss: loss, RXBytes: l.rx.Load(), TXBytes: l.tx.Load(), Dropped: l.dropped.Load(), MTUErrors: l.mtuErrors()}
 	status.State, status.Reason = l.stateLocked(healthy)
+	if at := l.received.Load(); at != 0 {
+		status.Received = time.Unix(0, at)
+	}
+	status.Accepted = l.options.Accepted
 	return status
 }
 

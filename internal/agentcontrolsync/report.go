@@ -2,6 +2,7 @@ package agentcontrolsync
 
 import (
 	"reflect"
+	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
 )
@@ -60,4 +61,21 @@ func routedReport(report model.AgentReport, routes map[model.ID][]model.Route, s
 func idleLinkMetrics(link *model.LinkStatus) {
 	link.RTTMillis, link.Loss = 0, 0
 	link.RXBytes, link.TXBytes = 0, 0
+	link.Received = time.Time{}
+}
+
+// metricsChanged reports a link whose RTT, loss or traffic counters differ
+// from the report last sent, which someone watching live telemetry sees.
+func metricsChanged(sent, next model.AgentReport) bool {
+	old := make(map[string]model.LinkStatus, len(sent.Links))
+	for _, link := range sent.Links {
+		old[link.LinkID] = link
+	}
+	for _, link := range next.Links {
+		prior, ok := old[link.LinkID]
+		if !ok || prior.RTTMillis != link.RTTMillis || prior.Loss != link.Loss || prior.RXBytes != link.RXBytes || prior.TXBytes != link.TXBytes {
+			return true
+		}
+	}
+	return false
 }

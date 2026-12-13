@@ -47,45 +47,44 @@ type Manager struct {
 	stallResets    atomic.Uint64
 	// earlyPackets counts packets sent on a dialed QUIC connection before
 	// its Edge had an active Link: in 0-RTT, then as 1-RTT datagrams.
-	earlyPackets       atomic.Uint64
-	streamHandler      atomic.Pointer[StreamHandler]
-	linkState          atomic.Pointer[LinkStateHandler]
-	headers            link.Headers
-	extensionMu        sync.Mutex
-	extensionNext      time.Time
-	extensionSlots     chan struct{}
-	dns                *endpointDNS
-	identity           ed25519.PrivateKey
-	replay             noise.ReplayFilter
-	ctx                context.Context
-	cancel             context.CancelFunc
-	listener           net.Listener
-	tcp                *carrier.TCP
-	punches            map[punchKey]*punched
-	punchDials         map[punchKey]*punchDial
-	punchNotify        chan struct{}
-	webListener        *connIngress
-	webServer          *http.Server
-	sniffSlots         chan struct{}
-	pending            map[net.Conn]bool
-	udp                *carrier.UDP
-	quic               *carrier.QUICHub
-	receive            Receive
-	mu                 sync.Mutex
-	edges              map[key]*Edge
-	slots              chan struct{}
-	punchSlots         chan struct{}
-	acceptSlots        chan struct{}
-	wg                 sync.WaitGroup
-	closed             bool
-	linkOptions        link.Options
-	streamWindow       uint64
-	quicBudget         *quic.StreamReceiveBudget
-	preferredTransport model.Transport
-	record             func(model.AgentEvent)
-	handshakeFailures  handshakeFailures
-	consumingStreams   atomic.Int64
-	stalledBytes       atomic.Int64
+	earlyPackets      atomic.Uint64
+	streamHandler     atomic.Pointer[StreamHandler]
+	linkState         atomic.Pointer[LinkStateHandler]
+	headers           link.Headers
+	extensionMu       sync.Mutex
+	extensionNext     time.Time
+	extensionSlots    chan struct{}
+	dns               *endpointDNS
+	identity          ed25519.PrivateKey
+	replay            noise.ReplayFilter
+	ctx               context.Context
+	cancel            context.CancelFunc
+	listener          net.Listener
+	tcp               *carrier.TCP
+	punches           map[punchKey]*punched
+	punchDials        map[punchKey]*punchDial
+	punchNotify       chan struct{}
+	webListener       *connIngress
+	webServer         *http.Server
+	sniffSlots        chan struct{}
+	pending           map[net.Conn]bool
+	udp               *carrier.UDP
+	quic              *carrier.QUICHub
+	receive           Receive
+	mu                sync.Mutex
+	edges             map[key]*Edge
+	slots             chan struct{}
+	punchSlots        chan struct{}
+	acceptSlots       chan struct{}
+	wg                sync.WaitGroup
+	closed            bool
+	linkOptions       link.Options
+	streamWindow      uint64
+	quicBudget        *quic.StreamReceiveBudget
+	record            func(model.AgentEvent)
+	handshakeFailures handshakeFailures
+	consumingStreams  atomic.Int64
+	stalledBytes      atomic.Int64
 }
 
 // Options configures transport and mux receive windows for a Manager.
@@ -94,10 +93,6 @@ type Options struct {
 	// QUICResetKey keys QUIC stateless resets; see carrier.QUICConfig.
 	QUICResetKey [32]byte
 	StreamWindow uint64
-	// PreferredTransport, when set and allowed by an Edge, causes the dialer to
-	// use only this transport while healthy, falling back to other allowed
-	// transports when all preferred candidates fail and switching back on recovery.
-	PreferredTransport model.Transport
 	// Record takes the Agent's events: Link transitions, MTU errors and
 	// handshake failures. It must not block.
 	Record func(model.AgentEvent)
@@ -112,7 +107,7 @@ func New(parent context.Context, identity ed25519.PrivateKey, host string, port 
 		quicBudget = quic.NewStreamReceiveBudget(opts.StreamWindow)
 		opts.QUIC.StreamReceiveBudget = quicBudget
 	}
-	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, quicBudget: quicBudget, preferredTransport: opts.PreferredTransport, record: opts.Record}
+	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, quicBudget: quicBudget, record: opts.Record}
 	listener, udp, quicHub, err := listenTransports(parent, host, port, carrier.ListenTCP, carrier.QUICConfig{Identity: m.identity, ResetKey: opts.QUICResetKey, Authorize: m.authorize, Replay: &m.replay, Options: opts.QUIC, Refused: func(err error) { m.handshakeFailed(failureReason(err), "", "", model.QUIC) }})
 	if err != nil {
 		return nil, err

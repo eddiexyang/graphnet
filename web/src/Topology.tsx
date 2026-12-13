@@ -39,6 +39,7 @@ import {
   Globe2,
   Maximize2,
   Minimize2,
+  Scan,
 } from 'lucide-react'
 import { useAgentLocations } from './globe/useAgentLocations'
 import { FloatingEdge, FloatingConnection, LineConnection } from './FloatingEdge'
@@ -170,6 +171,22 @@ function MeshGroupNode({ data, isConnectable }: NodeProps<GraphNode>) {
 const nodeTypes = { agent: AgentNode, meshGroup: MeshGroupNode }
 const edgeTypes = { floating: FloatingEdge }
 const NetworkGlobe = lazy(() => import('./globe/NetworkGlobe'))
+// useTouch reports a touch screen as the primary pointer, which has no
+// modifier keys and pinches to zoom.
+function useTouch() {
+  const query = '(pointer: coarse)'
+  const [touch, setTouch] = useState(
+    () => typeof window !== 'undefined' && (window.matchMedia?.(query).matches ?? false),
+  )
+  useEffect(() => {
+    const media = window.matchMedia?.(query)
+    if (!media) return
+    const update = () => setTouch(media.matches)
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+  return touch
+}
 export default function Topology({
   state,
   network,
@@ -198,6 +215,7 @@ export default function Topology({
   onInvalidChange?: (invalid: boolean) => void
 }) {
   const confirm = useConfirm()
+  const touch = useTouch()
   // Numeric fields report their validity here so Save stays disabled while a
   // box holds an empty or malformed value.
   const [invalidFields, setInvalidFields] = useState<Record<string, boolean>>({})
@@ -497,6 +515,9 @@ export default function Topology({
   )
   const [nodes, setNodes, applyNodeChanges] = useNodesState<GraphNode>([])
   const followFit = useRef(true)
+  // flow is the canvas, for the fit-view button a touch screen shows in the
+  // toolbar in place of the canvas controls.
+  const flow = useRef<{ fitView: (options: typeof fitOptions) => unknown } | null>(null)
   useEffect(() => {
     setNodes((previous) => {
       const byID = new Map(previous.map((node) => [node.id, node]))
@@ -861,6 +882,19 @@ export default function Topology({
             >
               {fullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
             </button>
+            {touch && viewStyle !== 'globe' && (
+              <button
+                className="icon"
+                aria-label="Fit view"
+                title="Fit view"
+                onClick={() => {
+                  followFit.current = true
+                  void flow.current?.fitView(fitOptions)
+                }}
+              >
+                <Scan size={16} />
+              </button>
+            )}
             <span>Drawing</span>
             <div className="drawing-switch" role="group" aria-label="Line drawing">
               <button aria-pressed={viewStyle === 'line'} onClick={() => chooseLineStyle('line')}>
@@ -935,7 +969,9 @@ export default function Topology({
               onNodeClick={(event, n) =>
                 n.type === 'meshGroup'
                   ? enter('group', n.id)
-                  : selectNode(n.id, event.ctrlKey || event.metaKey)
+                  : // On a touch screen selection is sticky: a second node
+                    // shows the path, a third replaces the second.
+                    selectNode(n.id, touch || event.ctrlKey || event.metaKey)
               }
               onNodeContextMenu={(event, n) => {
                 if (event.ctrlKey && n.type !== 'meshGroup') {
@@ -988,16 +1024,21 @@ export default function Topology({
               minZoom={0.15}
               maxZoom={2}
               connectionRadius={48}
+              onInit={(instance) => (flow.current = instance)}
             >
               <FitLayout key={scope?.id ?? 'network'} count={flowNodes.length} follow={followFit} />
               <Background color="#c9d9d4" gap={22} size={1} />
-              <Controls
-                showInteractive={false}
-                fitViewOptions={fitOptions}
-                onZoomIn={() => (followFit.current = false)}
-                onZoomOut={() => (followFit.current = false)}
-                onFitView={() => (followFit.current = true)}
-              />
+              {/* A touch screen pinches to zoom and fits from the toolbar:
+                  controls on the canvas would cover its nodes. */}
+              {!touch && (
+                <Controls
+                  showInteractive={false}
+                  fitViewOptions={fitOptions}
+                  onZoomIn={() => (followFit.current = false)}
+                  onZoomOut={() => (followFit.current = false)}
+                  onFitView={() => (followFit.current = true)}
+                />
+              )}
             </ReactFlow>
           )}
           {network.nodes.length === 0 && (
@@ -1029,7 +1070,9 @@ export default function Topology({
                   : 'Unavailable'}
             </span>
           ) : (
-            <span className="muted">Ctrl-click two nodes to show their active path</span>
+            <span className="muted">
+              {touch ? 'Tap' : 'Ctrl-click'} two nodes to show their active path
+            </span>
           )}
 
           <span>

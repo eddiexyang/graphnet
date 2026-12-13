@@ -33,6 +33,7 @@ func (l *Link) readLoop() {
 			if err != nil || len(ownedPending) == 0 {
 				return
 			}
+			l.received.Store(time.Now().UnixNano())
 		}
 		current, ownedPending[0] = ownedPending[0], nil
 		ownedPending = ownedPending[1:]

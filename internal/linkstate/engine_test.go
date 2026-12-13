@@ -42,6 +42,9 @@ type lab struct {
 	refuse func(to model.ID) bool
 	// lose, when set, drops a message in transit, as a UDP Link may.
 	lose func(m message) bool
+	// damped, when set, makes a node report a working edge as a fallback,
+	// as a client does with an edge it damps.
+	damped func(node, edge model.ID) bool
 }
 
 func agentKeyFor(state model.State, agentID model.ID) ed25519.PrivateKey {
@@ -110,9 +113,12 @@ func (l *lab) start(node model.Node) {
 			for _, p := range snapshot.Networks[0].Peers {
 				// A link is healthy only if both Agents run and the edge works.
 				if _, running := l.engines[p.Node.ID]; running || l.withoutEngine(p.Node.ID) {
-					if !l.down[p.Edge.ID] {
+					switch {
+					case !l.down[p.Edge.ID] && l.damped != nil && l.damped(self, p.Edge.ID):
+						fallback[p.Edge.ID] = true
+					case !l.down[p.Edge.ID]:
 						up[p.Edge.ID] = true
-					} else if l.fallback[p.Edge.ID] {
+					case l.fallback[p.Edge.ID]:
 						fallback[p.Edge.ID] = true
 					}
 				}
@@ -625,5 +631,47 @@ func TestLostFloodIsRepairedSoonAfterTheChange(t *testing.T) {
 	l.run(2 * time.Second)
 	if got := l.engines[nodeA].networks[netID].db[nodeC].lsa.Sequence; got != latest {
 		t.Fatalf("A holds C's advertisement %d, not the latest %d, two seconds after the change", got, latest)
+	}
+}
+
+// A client's damped edge is a fallback for everyone: traffic to the client
+// takes its other edge, and returns once the client reports the edge up.
+func TestClientDampedEdgeMovesTrafficToTheClient(t *testing.T) {
+	l := newLab(t)
+	l.state.Networks[0].Nodes[3].Client = true
+	l.engines = map[model.ID]*Engine{}
+	l.routes = map[model.ID]model.RouteUpdate{}
+	for _, node := range l.state.Networks[0].Nodes {
+		l.start(node)
+	}
+	l.run(time.Second)
+	edgeAD := l.edge(nodeA, nodeD)
+	if r := l.route(nodeB, nodeD); r.NextHop != nodeA || r.Cost != 11 {
+		t.Fatalf("B->D before damping: %+v", r)
+	}
+	damped := true
+	l.damped = func(node, edge model.ID) bool { return damped && node == nodeD && edge == edgeAD }
+	l.run(time.Second)
+	if r := l.route(nodeB, nodeD); r.NextHop != nodeC || r.Cost != 40 {
+		t.Fatalf("B->D with A-D damped by the client: %+v", r)
+	}
+	if r := l.route(nodeD, nodeB); r.NextHop != nodeC || r.Cost != 40 {
+		t.Fatalf("D->B with A-D damped: %+v", r)
+	}
+	// Agent A still reports A-D up: the client's report decides.
+	if r := l.route(nodeA, nodeD); r.NextHop != nodeB {
+		t.Fatalf("A->D with A-D damped by the client: %+v", r)
+	}
+	// The damped edge still carries what nothing else reaches.
+	l.down[l.edge(nodeD, nodeC)] = true
+	l.run(time.Second)
+	if r := l.route(nodeB, nodeD); r.NextHop != nodeA || r.Cost != 11 {
+		t.Fatalf("B->D with only the damped edge: %+v", r)
+	}
+	delete(l.down, l.edge(nodeD, nodeC))
+	damped = false
+	l.run(time.Second)
+	if r := l.route(nodeB, nodeD); r.NextHop != nodeA || r.Cost != 11 {
+		t.Fatalf("B->D after release: %+v", r)
 	}
 }

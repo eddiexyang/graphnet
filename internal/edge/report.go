@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"slices"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
@@ -61,15 +60,10 @@ func (g *Edge) report(now time.Time) []model.LinkStatus {
 		links = append(links, model.LinkStatus{NetworkID: cfg.network, EdgeID: cfg.peer.Edge.ID, LinkID: model.AttemptLinkID(a.candidate.ID), CandidateID: a.candidate.ID, Transport: a.candidate.Endpoint.Transport, State: state})
 	}
 	g.mu.Unlock()
-	preferred := g.manager.preferredTransport
-	fallback := preferred != "" && slices.Contains(cfg.peer.Edge.Transports, preferred)
 	for i := range links {
 		l := &links[i]
 		switch {
 		case l.Active:
-			if fallback && l.Transport != preferred {
-				l.Reason = model.LinkReason{Code: model.ReasonPreferredTransportFallback, Detail: "no healthy " + string(preferred) + " Link"}
-			}
 		case draining[l.LinkID]:
 			l.State, l.Reason = model.LinkDraining, model.LinkReason{Code: model.ReasonPolicyRevoked, Detail: "the Edge no longer allows its candidate"}
 		case retiring[l.LinkID]:

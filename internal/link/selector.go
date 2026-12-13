@@ -254,11 +254,11 @@ func (e *Selector) bestLocked(now time.Time) *Link {
 		if id == e.active {
 			current = link
 		}
-		if best == nil || stats.RTTMillis < bestRTT || stats.RTTMillis == bestRTT && id < best.ID() {
+		if best == nil || fasterRTT(stats.RTTMillis, bestRTT) || stats.RTTMillis == bestRTT && id < best.ID() {
 			best = link
 			bestRTT = stats.RTTMillis
 		}
-		if (stats.CandidateID == e.preferred || e.aliases[e.preferred] == id) && (preferred == nil || (stats.RTTMillis < preferred.Stats().RTTMillis || stats.RTTMillis == preferred.Stats().RTTMillis && id < preferred.ID())) {
+		if (stats.CandidateID == e.preferred || e.aliases[e.preferred] == id) && (preferred == nil || (fasterRTT(stats.RTTMillis, preferred.Stats().RTTMillis) || stats.RTTMillis == preferred.Stats().RTTMillis && id < preferred.ID())) {
 			preferred = link
 		}
 	}
@@ -285,4 +285,16 @@ func (e *Selector) newestLocked() map[string]time.Time {
 		}
 	}
 	return newest
+}
+
+// fasterRTT orders RTTs, an unmeasured one, zero, after every measured one:
+// an accepted Link is healthy before its own first probe is answered.
+func fasterRTT(a, b float64) bool {
+	switch {
+	case a == 0:
+		return false
+	case b == 0:
+		return true
+	}
+	return a < b
 }

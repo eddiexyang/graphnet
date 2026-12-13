@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -517,11 +518,14 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 	defer conn.CloseNow()
 	conn.SetReadLimit(maxSnapshotBytes)
 	readerDone := make(chan error, 1)
-	go func() { readerDone <- c.readControl(ctx, conn, id, updates, acks) }()
+	// live is whether the controller says someone watches live telemetry,
+	// as of its last message on this connection.
+	var live atomic.Bool
+	go func() { readerDone <- c.readControl(ctx, conn, id, updates, acks, &live) }()
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	var previous model.AgentReport
+	var previous, lastSent model.AgentReport
 	var lastReport time.Time
 	settling := false
 	// The installed routes go to the controller once per route change, and
@@ -578,7 +582,7 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 		comparison := previous
 		comparison.AppliedRevision = report.AppliedRevision
 		events := c.reconcile.Events(sentEvents)
-		changed := reportChanged(comparison, report) || len(events) > 0
+		changed := reportChanged(comparison, report) || len(events) > 0 || live.Load() && metricsChanged(lastSent, report)
 		if previous.Version != "" && !changed && !settling && time.Since(lastReport) < idleReportInterval {
 			if report.ConfigError == "" && (force || previous.AppliedRevision != report.AppliedRevision) {
 				writeCtx, stop := context.WithTimeout(ctx, 10*time.Second)
@@ -612,7 +616,7 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 		if len(events) > 0 {
 			sentEvents = events[len(events)-1].Seq
 		}
-		previous, lastReport = report, time.Now()
+		previous, lastSent, lastReport = report, report, time.Now()
 		settling = changed
 	}
 }
@@ -632,7 +636,7 @@ func (c *Client) sendEndpoints(ctx context.Context, conn *websocket.Conn) error 
 	defer cancel()
 	return wsjson.Write(ctx, conn, model.ControlMessage{Type: "endpoints", Endpoints: endpoints})
 }
-func (c *Client) readControl(ctx context.Context, conn *websocket.Conn, id model.ID, updates chan model.Snapshot, acks chan struct{}) error {
+func (c *Client) readControl(ctx context.Context, conn *websocket.Conn, id model.ID, updates chan model.Snapshot, acks chan struct{}, live *atomic.Bool) error {
 	var received *model.Snapshot
 	for {
 		var message model.ControlMessage
@@ -642,6 +646,7 @@ func (c *Client) readControl(ctx context.Context, conn *websocket.Conn, id model
 		if err != nil {
 			return err
 		}
+		live.Store(message.Live)
 		switch message.Type {
 		case "update":
 			if message.Update == nil || message.Update.Validate() != nil {

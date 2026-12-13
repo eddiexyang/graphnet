@@ -80,3 +80,27 @@ func TestBusyPathSelection(t *testing.T) {
 		})
 	}
 }
+
+// A Link whose RTT is not measured yet, an accepted Link before its own first
+// probe is answered, is chosen only when no measured Link is healthy.
+func TestFirstSelectionSkipsUnmeasuredRTT(t *testing.T) {
+	now := time.Now()
+	makeLink := func(id string, rtt time.Duration) *Link {
+		return &Link{channel: selectionTestChannel{id: id, created: now}, ctx: context.Background(), options: (Options{}).defaults(), info: Info{CandidateID: id}, lastPong: now, rtt: rtt, control: make(chan []byte, 8)}
+	}
+	e := newSelector("")
+	e.Add(makeLink("a-unmeasured", 0))
+	e.Add(makeLink("b-measured", 100*time.Millisecond))
+	if best := e.bestLocked(now); best == nil || best.ID() != "b-measured" {
+		t.Fatalf("selected %v, want the measured Link", best)
+	}
+	e = newSelector("")
+	e.Add(makeLink("a-unmeasured", 0))
+	e.Add(makeLink("b-unmeasured", 0))
+	if best := e.bestLocked(now); best == nil || best.ID() != "a-unmeasured" {
+		t.Fatalf("selected %v with nothing measured", best)
+	}
+	if fasterRTT(0, 5) || !fasterRTT(5, 0) || !fasterRTT(4, 5) || fasterRTT(5, 4) {
+		t.Fatal("fasterRTT order")
+	}
+}

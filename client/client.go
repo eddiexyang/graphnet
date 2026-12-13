@@ -53,10 +53,6 @@ type Config struct {
 	// StreamReceiveWindow caps the mux stream receive window when a Link does not
 	// expose a kernel socket receive buffer (such as QUIC). Zero defaults to 32 MiB.
 	StreamReceiveWindow uint64
-	// PreferredTransport selects a preferred peer data-plane transport (for
-	// example "quic" or "tcp") when allowed by the Edge, falling back to other
-	// allowed transports automatically if unreachable.
-	PreferredTransport string
 	// StateFile, when set, keeps the last controller configuration in this
 	// file. It is applied only if no controller can be reached when the node
 	// starts; registration still comes from the controller. Empty keeps no
@@ -123,13 +119,6 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	var prefTransport model.Transport
-	if pref := strings.TrimSpace(cfg.PreferredTransport); pref != "" {
-		prefTransport = model.Transport(strings.ToLower(pref))
-		if !prefTransport.Valid() {
-			return nil, fmt.Errorf("graphnet: unsupported preferred transport %q", cfg.PreferredTransport)
-		}
-	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -190,7 +179,6 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 		QUICStreamReceiveWindow:     cfg.QUICStreamReceiveWindow,
 		QUICConnectionReceiveWindow: cfg.QUICConnectionReceiveWindow,
 		StreamReceiveWindow:         cfg.StreamReceiveWindow,
-		PreferredTransport:          prefTransport,
 		Logger:                      cfg.Logger,
 		Endpoints: func(endpoints []model.Endpoint) error {
 			if control == nil {

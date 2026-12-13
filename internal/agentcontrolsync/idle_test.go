@@ -63,3 +63,36 @@ func TestIdlePublication(t *testing.T) {
 	publish([]model.Endpoint{endpoint}, true)
 	publish(nil, true)
 }
+
+// Someone watching live telemetry sees RTT, loss and traffic as they move.
+func TestMetricsChanged(t *testing.T) {
+	sent := model.AgentReport{Links: []model.LinkStatus{{LinkID: "a", RTTMillis: 10, RXBytes: 5}, {LinkID: "b", RTTMillis: 20}}}
+	same := sent
+	same.Links = slices.Clone(sent.Links)
+	slices.Reverse(same.Links)
+	same.Links[0].Received = time.Now() // arrivals alone are not shown
+	if metricsChanged(sent, same) {
+		t.Fatal("unchanged metrics")
+	}
+	for name, change := range map[string]func(*model.LinkStatus){
+		"rtt":  func(l *model.LinkStatus) { l.RTTMillis = 10.5 },
+		"loss": func(l *model.LinkStatus) { l.Loss = 0.01 },
+		"rx":   func(l *model.LinkStatus) { l.RXBytes++ },
+		"tx":   func(l *model.LinkStatus) { l.TXBytes++ },
+		"new":  func(l *model.LinkStatus) { l.LinkID = "c" },
+	} {
+		next := sent
+		next.Links = slices.Clone(sent.Links)
+		change(&next.Links[0])
+		if !metricsChanged(sent, next) {
+			t.Fatalf("%s change not reported", name)
+		}
+	}
+	// Arrival times never trigger a full report: they change constantly.
+	moved := sent
+	moved.Links = slices.Clone(sent.Links)
+	moved.Links[0].Received = time.Now()
+	if reportChanged(sent, moved) {
+		t.Fatal("an arrival time triggered a full report")
+	}
+}

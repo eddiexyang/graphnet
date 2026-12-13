@@ -381,3 +381,44 @@ func TestTCPLinkToleratesOneRetransmission(t *testing.T) {
 		}
 	}
 }
+
+// Stats reports when anything last arrived: it follows the peer's answers
+// and stops when the peer falls silent.
+func TestStatsReportsLastArrival(t *testing.T) {
+	options := Options{Heartbeat: 100 * time.Millisecond, Timeout: 2 * time.Second}
+	a, b := pipePair()
+	var muted atomic.Bool
+	go func() {
+		for {
+			raw, err := b.Receive(context.Background())
+			if err != nil {
+				return
+			}
+			if raw[0] == wire.MsgPing && !muted.Load() {
+				reply := append([]byte{}, raw[:9]...)
+				reply[0] = wire.MsgPong
+				b.Send(context.Background(), reply)
+			}
+		}
+	}()
+	l := newTestLink(t, a, options)
+	deadline := time.Now().Add(3 * time.Second)
+	for !l.Healthy() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	first := l.Stats().Received
+	if first.IsZero() || time.Since(first) > time.Second {
+		t.Fatalf("received = %v after the link came up", first)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if later := l.Stats().Received; !later.After(first) {
+		t.Fatalf("received did not advance with answered heartbeats: %v then %v", first, later)
+	}
+	muted.Store(true)
+	time.Sleep(150 * time.Millisecond) // let answers in flight land
+	silent := l.Stats().Received
+	time.Sleep(400 * time.Millisecond)
+	if got := l.Stats().Received; !got.Equal(silent) {
+		t.Fatalf("received advanced while the peer was silent: %v then %v", silent, got)
+	}
+}

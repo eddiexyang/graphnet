@@ -15,15 +15,21 @@ import (
 // recovery, such as a Link replaced or redialled within a second, is reported
 // up again immediately. After a failure the edge must stay up for a hold time
 // before it is reported up again. The hold doubles with every further
-// failure, including one during the hold, and resets once the edge has been
-// reported up for dampStable. The first up after the Agent starts is not
-// held, so a restart does not cost a hold; nor is the first up after the
-// configuration took the edge back, since dropping it was no failure.
+// failure, including one during the hold, through four steps of 30 s, 1, 2
+// and 4 minutes; at 4 minutes a further failure holds it for 4 minutes
+// again. Failures are forgotten once the edge has been reported up for
+// dampStable. The first up after the Agent starts is not held, so a restart
+// does not cost a hold; nor is the first up after the configuration took the
+// edge back, since dropping it was no failure.
+//
+// An Agent damps only its edges to other Agents. It cannot tell an edge to a
+// client at fault from the client's own network failing; the client can, and
+// damps its edges itself: see ClientDamper.
 const (
 	dampGrace  = model.DefaultFailoverTime
 	dampHold   = 30 * time.Second
-	dampMax    = 10 * time.Minute
-	dampStable = 10 * time.Minute
+	dampMax    = 4 * time.Minute
+	dampStable = 4 * time.Minute
 )
 
 type dampKey struct{ network, edge model.ID }
@@ -155,11 +161,15 @@ func (d *EdgeDamper) Held(now time.Time) []HeldEdge {
 		}
 		out = append(out, HeldEdge{Network: key.network, Edge: key.edge, Failures: e.failures, RemainingMS: max(0, (e.hold - now.Sub(e.upSince)).Milliseconds())})
 	}
+	sortHeld(out)
+	return out
+}
+
+func sortHeld(out []HeldEdge) {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Network != out[j].Network {
 			return out[i].Network < out[j].Network
 		}
 		return out[i].Edge < out[j].Edge
 	})
-	return out
 }

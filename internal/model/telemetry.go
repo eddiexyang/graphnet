@@ -32,6 +32,12 @@ type LinkStatus struct {
 	// Flaps counts the Link's candidate going up or down within FlapWindow.
 	Flaps     uint32    `json:"flaps,omitempty"`
 	MTUErrors MTUErrors `json:"mtu_errors,omitzero"`
+	// Received is when anything, a heartbeat or traffic, last arrived on
+	// the Link.
+	Received time.Time `json:"received,omitzero"`
+	// Accepted marks the end that accepted the Link. It samples RTT rarely;
+	// the dialing end's RTT is current.
+	Accepted bool `json:"accepted,omitempty"`
 }
 
 // AttemptLinkID is the LinkID of a candidate being dialed, which has no
@@ -67,10 +73,12 @@ type LinkReason struct {
 
 // Reason codes of LinkReason.
 const (
-	ReasonHysteresis                 = "hysteresis"
-	ReasonLowerPriority              = "lower_priority"
-	ReasonSizeProbePending           = "size_probe_pending"
-	ReasonSizeProbeFailed            = "size_probe_failed"
+	ReasonHysteresis       = "hysteresis"
+	ReasonLowerPriority    = "lower_priority"
+	ReasonSizeProbePending = "size_probe_pending"
+	ReasonSizeProbeFailed  = "size_probe_failed"
+	// ReasonPreferredTransportFallback is reported only by older versions,
+	// which preferred one transport.
 	ReasonPreferredTransportFallback = "preferred_transport_fallback"
 	ReasonTimeout                    = "timeout"
 	ReasonDamped                     = "damped"
@@ -183,4 +191,8 @@ type ControlMessage struct {
 	Report    *AgentReport   `json:"report,omitempty"`
 	Endpoints []Endpoint     `json:"endpoints,omitempty"`
 	Error     string         `json:"error,omitempty"`
+	// Live, on any message from the controller, says someone is watching
+	// live telemetry: the Agent then reports changed link metrics on every
+	// tick rather than every idle report interval. Older Agents ignore it.
+	Live bool `json:"live,omitempty"`
 }
