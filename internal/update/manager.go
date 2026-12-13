@@ -124,8 +124,47 @@ func NewManager(ctx context.Context, r Receipt, version string, install Installe
 		_ = SaveJournal(r.Data, j)
 	}
 	ClearStaleLock(r.Executable, j.Status.Phase == "installing")
+	if j.Status.Phase == "installing" && j.Status.Version == version {
+		// This process is the update being installed: tell the helper it runs.
+		_ = WriteJSON(filepath.Join(r.Data, startedFile), Started{RequestID: j.Status.RequestID, PID: os.Getpid(), At: time.Now().UTC()})
+	}
 	return &Manager{ctx: ctx, receipt: r, version: version, install: install}
 }
+
+// Started is written by an updated process as it starts, so the update helper
+// knows the new binary runs, and which process to watch. A supervisor's own
+// status cannot tell: systemd reports a service waiting to be restarted after
+// a crash as activating, which it counts as running.
+type Started struct {
+	RequestID model.ID  `json:"request_id"`
+	PID       int       `json:"pid"`
+	At        time.Time `json:"at"`
+}
+
+const startedFile = "update-started.json"
+
+// ClearStarted forgets a previous start, before the service starts again.
+func ClearStarted(data string) { _ = os.Remove(filepath.Join(data, startedFile)) }
+
+// WaitStarted waits for the process installed for request id to report that
+// it started.
+func WaitStarted(data string, id model.ID, timeout time.Duration) (Started, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		var s Started
+		raw, err := os.ReadFile(filepath.Join(data, startedFile))
+		if err == nil && json.Unmarshal(raw, &s) == nil && s.RequestID == id && s.PID > 0 {
+			return s, nil
+		}
+		if time.Now().After(deadline) {
+			return Started{}, errors.New("updated binary did not start")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// ProcessAlive reports whether process pid still runs.
+func ProcessAlive(pid int) bool { return processAlive(pid) }
 func (m *Manager) Status() *model.UpdateStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()

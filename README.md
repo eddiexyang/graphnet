@@ -29,13 +29,28 @@ output, verified HTTPS and revision-checked updates.
 ## Run a Linux agent
 
 Create an enrollment invitation from **Agents → Enroll agent**, save it as
-`agent-invitation.txt`, then register and run:
+`agent-invitation.txt`, then generate the Agent's identity, register it and
+install it as a service:
 
 ```sh
-sudo ./bin/graphnet agent enroll --invitation-file ./agent-invitation.txt \
+# The private key is the Agent's identity: keep it.
+export GRAPHNET_PRIVATE_KEY="$(./bin/graphnet agent genkey)"
+sudo -E ./bin/graphnet agent enroll --invitation-file ./agent-invitation.txt \
   --name laptop --data-dir /var/lib/graphnet-agent
-sudo ./bin/graphnet agent run --data-dir /var/lib/graphnet-agent
+sudo -E ./bin/graphnet agent service install --data-dir /var/lib/graphnet-agent
+sudo ./bin/graphnet agent service start
 ```
+
+`agent service install` keeps the private key in the data directory, readable
+only by root, since the service starts without your shell's environment. To run
+in the foreground instead, use `agent run --data-dir ...` with
+`GRAPHNET_PRIVATE_KEY` set.
+
+An Agent installed as a service updates itself from **Agents → Update** to the
+latest GitHub release. The new binary must start and keep running, or the
+previous one is restored and the update reported as failed. An Agent run any
+other way, in the foreground, by the systemd unit in `deploy/linux` or in a
+container, is updated by replacing its binary or image.
 
 The invitation includes Server addresses, transport types, the cluster CA public
 certificate and a one-use token. No separate `--server`, `--server-transport` or

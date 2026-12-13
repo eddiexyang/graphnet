@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/kardianos/service"
 )
 
@@ -127,5 +130,53 @@ func TestLinuxServiceArguments(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// An installed Agent service keeps the key it was installed with, as its
+// supervisor starts it without the installing shell's environment.
+func TestServiceKey(t *testing.T) {
+	dir := t.TempDir()
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	encoded := model.EncodeAgentPrivateKey(key)
+
+	t.Setenv(agentPrivateKeyEnv, "")
+	if err := saveServiceKey(dir); err == nil {
+		t.Fatal("installed a service without a key")
+	}
+	if err := loadServiceKey(dir); err != nil {
+		t.Fatalf("missing key file: %v", err)
+	}
+	if _, err := agentPrivateKey(); err == nil {
+		t.Fatal("a key appeared from nowhere")
+	}
+
+	t.Setenv(agentPrivateKeyEnv, encoded)
+	if err := saveServiceKey(dir); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(dir, serviceKeyFile))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("key file: %v %v", info, err)
+	}
+
+	// Started by the supervisor: no key in the environment.
+	t.Setenv(agentPrivateKeyEnv, "")
+	if err := loadServiceKey(dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := agentPrivateKey()
+	if err != nil || !got.Equal(key) {
+		t.Fatalf("loaded key: %v", err)
+	}
+
+	// A key in the environment takes precedence.
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	t.Setenv(agentPrivateKeyEnv, model.EncodeAgentPrivateKey(other))
+	if err := loadServiceKey(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := agentPrivateKey(); !got.Equal(other) {
+		t.Fatal("the key file overrode the environment")
 	}
 }

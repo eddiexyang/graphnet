@@ -166,6 +166,9 @@ func runManagedService(role string, args []string) error {
 	}
 	p := &managedProgram{run: func(ctx context.Context) error {
 		if role == "agent" {
+			if err := loadServiceKey(absoluteData); err != nil {
+				return err
+			}
 			return runAgentContext(context.WithValue(ctx, managedServiceKey{}, *name), []string{"run", "--data-dir", absoluteData})
 		}
 		return runServerContext(context.WithValue(ctx, managedServiceKey{}, *name), []string{"--data-dir", absoluteData, "--listen", listen, "--tls-hosts", hosts})
@@ -196,6 +199,9 @@ func runManagedService(role string, args []string) error {
 		}
 		if role == "agent" {
 			if err := prepareAgentPlatform(context.Background()); err != nil {
+				return err
+			}
+			if err := saveServiceKey(absoluteData); err != nil {
 				return err
 			}
 		}
@@ -259,3 +265,50 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 `
+
+// serviceKeyFile holds, in an installed Agent service's data directory, the
+// private key GRAPHNET_PRIVATE_KEY gave at installation. A supervisor starts
+// the service without the installing shell's environment.
+const serviceKeyFile = "service-private-key"
+
+// saveServiceKey keeps the Agent's private key from the environment for its
+// service, readable only by its owner.
+func saveServiceKey(data string) error {
+	if _, err := agentPrivateKey(); err != nil {
+		return fmt.Errorf("%w: set it to the Agent's key to install the service", err)
+	}
+	f, err := os.CreateTemp(data, ".service-private-key-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0o600); err == nil {
+		_, err = f.WriteString(strings.TrimSpace(os.Getenv(agentPrivateKeyEnv)) + "\n")
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(data, serviceKeyFile))
+}
+
+// loadServiceKey gives a service started without GRAPHNET_PRIVATE_KEY the key
+// kept at installation. A key in the environment takes precedence.
+func loadServiceKey(data string) error {
+	if strings.TrimSpace(os.Getenv(agentPrivateKeyEnv)) != "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(data, serviceKeyFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // agentPrivateKey reports the missing key
+	}
+	if err != nil {
+		return err
+	}
+	return os.Setenv(agentPrivateKeyEnv, strings.TrimSpace(string(raw)))
+}

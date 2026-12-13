@@ -389,16 +389,24 @@ func applyUpdate(job updateJob) error {
 	if err = os.Rename(stage, r.Executable); err != nil {
 		return restore(err)
 	}
+	updater.ClearStarted(r.Data)
 	if err = s.Start(); err != nil {
 		return restore(err)
 	}
 	if err = waitService(s, service.StatusRunning, 30*time.Second); err != nil {
 		return restore(err)
 	}
+	// The supervisor's status counts a service waiting to be restarted after
+	// a crash as running: the new binary itself reports that it started, and
+	// that process must keep running.
+	started, err := updater.WaitStarted(r.Data, job.Request.ID, 30*time.Second)
+	if err != nil {
+		return restore(err)
+	}
 	for i := 0; i < 10; i++ {
 		time.Sleep(time.Second)
 		state, e := s.Status()
-		if e != nil || state != service.StatusRunning {
+		if e != nil || state != service.StatusRunning || !updater.ProcessAlive(started.PID) {
 			return restore(errors.New("updated service exited during startup"))
 		}
 	}
