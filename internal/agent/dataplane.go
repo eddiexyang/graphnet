@@ -134,8 +134,11 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		return err
 	}
 	previous := r.state.Load()
-	if previous != nil && (previous.snapshot.AgentID != snapshot.AgentID || previous.snapshot.Revision > snapshot.Revision) {
-		return errors.New("runtime identity change or revision rollback")
+	// A lower revision is no rollback: a rebuilt controller restarts its
+	// revisions, and the Reconciler applies configurations in the order the
+	// controller sends them.
+	if previous != nil && previous.snapshot.AgentID != snapshot.AgentID {
+		return errors.New("runtime identity change")
 	}
 	next := &runtimeState{snapshot: snapshot.Clone(), devices: map[model.ID]*runtimeTunnel{}, tcp: map[model.ID]*runtimeTCP{}, selfAddress: map[model.ID]netip.Addr{}, tcpProxy: map[model.ID]bool{}}
 	for _, network := range snapshot.Networks {
@@ -331,6 +334,16 @@ func (r *DataPlane) applyGateway(ctx context.Context, id model.ID, entries []gat
 		return nil
 	}
 	return r.gateway.Apply(ctx, id, entries)
+}
+
+// Device returns the device the applied configuration uses for network, or
+// nil. A configuration being prepared, or rolled back, never changes it.
+func (r *DataPlane) Device(network model.ID) tunnel.Device {
+	state := r.state.Load()
+	if state == nil || state.devices[network] == nil {
+		return nil
+	}
+	return state.devices[network].Device
 }
 
 // ErrNotConfigured is returned before the first configuration is applied.

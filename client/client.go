@@ -105,7 +105,6 @@ type Client struct {
 	control *agentcontrolsync.Client
 	done    chan struct{}
 	mu      sync.Mutex
-	stacks  map[netip.Addr]*netstack
 	rawIP   *rawIPRelay
 }
 
@@ -145,7 +144,7 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 			return nil, errors.New("graphnet: CA contains no certificates")
 		}
 	}
-	c := &Client{stacks: map[netip.Addr]*netstack{}, rawIP: newRawIPRelay(), done: make(chan struct{})}
+	c := &Client{rawIP: newRawIPRelay(), done: make(chan struct{})}
 	if cfg.StateFile != "" {
 		// State is keyed by the whole configuration: a file written under any
 		// other server, carrier, CA or key is a cache miss, never a fallback.
@@ -230,25 +229,7 @@ func (c *Client) newStack(config tunnel.Config) (tunnel.Device, error) {
 		return nil, err
 	}
 	n.setRawIPHandler(func(raw []byte) bool { return c.rawIP.deliver(config.Address.Addr(), raw) })
-	c.mu.Lock()
-	c.stacks[config.Address.Addr()] = n
-	c.mu.Unlock()
-	return &trackedStack{netstack: n, client: c}, nil
-}
-
-// trackedStack forgets its stack when the data plane closes it.
-type trackedStack struct {
-	*netstack
-	client *Client
-}
-
-func (t *trackedStack) Close() error {
-	t.client.mu.Lock()
-	if t.client.stacks[t.address()] == t.netstack {
-		delete(t.client.stacks, t.address())
-	}
-	t.client.mu.Unlock()
-	return t.netstack.Close()
+	return n, nil
 }
 
 // route waits for the configuration that routes destination, and returns the
@@ -259,12 +240,11 @@ func (c *Client) route(ctx context.Context, destination netip.Addr) (model.ID, *
 		// A route appears with a configuration or route change: wake on it
 		// rather than at the next poll, which only covers changes it misses.
 		changed := c.runtime.ForwardingChanged()
-		network, local, err := c.runtime.NetworkFor(destination.Unmap())
+		network, _, err := c.runtime.NetworkFor(destination.Unmap())
 		if err == nil {
-			c.mu.Lock()
-			n := c.stacks[local]
-			c.mu.Unlock()
-			if n != nil {
+			// The stack the data plane uses: a configuration it prepares or
+			// rolls back never changes it.
+			if n, ok := c.runtime.Device(network).(*netstack); ok {
 				return network, n, nil
 			}
 		} else if !errors.Is(err, agent.ErrNotConfigured) && !errors.Is(err, forwarding.ErrUnreachable) {
@@ -275,10 +255,11 @@ func (c *Client) route(ctx context.Context, destination netip.Addr) (model.ID, *
 		}
 		select {
 		case <-ctx.Done():
+			// The caller's cancellation, and why no route appeared meanwhile.
 			if err == nil {
-				err = ctx.Err()
+				return "", nil, fmt.Errorf("graphnet: waiting for a route to %s: %w", destination, ctx.Err())
 			}
-			return "", nil, fmt.Errorf("graphnet: waiting for a route to %s: %w", destination, err)
+			return "", nil, fmt.Errorf("graphnet: waiting for a route to %s: %w: %w", destination, ctx.Err(), err)
 		case <-c.ctx.Done():
 			return "", nil, net.ErrClosed
 		case <-changed:

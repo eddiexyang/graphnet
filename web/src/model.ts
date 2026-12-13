@@ -421,27 +421,11 @@ export type RoutingView = {
   missing: string[] // node names whose advertisement this Agent lacks
   stale: string[] // node names whose advertisement this Agent holds too old
 }
+// hasEnabledEdge reports whether the topology the Agents run, groups and
+// group links expanded with their per-pair overrides, enables an edge of
+// nodeID.
 function hasEnabledEdge(network: Network, nodeID: string): boolean {
-  if (network.edges.some((e) => e.enabled && (e.a === nodeID || e.b === nodeID))) return true
-  const groups = network.groups ?? []
-  const group = groups.find((g) => g.members.includes(nodeID))
-  if (group) {
-    if (group.members.length >= 2) {
-      const node = network.nodes.find((n) => n.id === nodeID)
-      if (
-        !node?.client ||
-        group.members.some((id) => id !== nodeID && !network.nodes.find((n) => n.id === id)?.client)
-      )
-        return true
-    }
-    if (
-      (network.group_links ?? []).some(
-        (l) => l.enabled && (l.group === group.id || l.source_group === group.id),
-      )
-    )
-      return true
-  }
-  return (network.group_links ?? []).some((l) => l.enabled && l.node === nodeID)
+  return effectiveEdges(network).some((e) => e.enabled && (e.a === nodeID || e.b === nodeID))
 }
 // routingView compares one Agent's link-state database with the
 // advertisements other connected Agents originate.
