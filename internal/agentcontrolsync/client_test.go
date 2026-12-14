@@ -111,7 +111,7 @@ func TestConfiguredControllerAddressPreservesRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := controllerEndpoint(t, ca, server.TLSName(), reg.AgentID)
-	c, err := NewClient(cache, controllerTestRuntime{}, Options{Server: s.URL + "/", ServerTransport: "tcp"})
+	c, err := NewClient(cache, onDataPlane(t, controllerTestRuntime{}), Options{Server: s.URL + "/", ServerTransport: "tcp"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestConfiguredControllerFailureFallsBack(t *testing.T) {
 	if err := cache.SaveDirectory(directory, nil); err != nil {
 		t.Fatal(err)
 	}
-	c, err := NewClient(cache, controllerTestRuntime{}, Options{Server: "https://127.0.0.1:1", ServerTransport: "tcp"})
+	c, err := NewClient(cache, onDataPlane(t, controllerTestRuntime{}), Options{Server: "https://127.0.0.1:1", ServerTransport: "tcp"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestConfiguredControllerLegacyRegistration(t *testing.T) {
 	reg, _ := cache.Registration()
 	before, _ := json.Marshal(reg)
 	s := controllerEndpoint(t, ca, "127.0.0.1", reg.AgentID)
-	c, err := NewClient(cache, controllerTestRuntime{}, Options{Server: s.URL})
+	c, err := NewClient(cache, onDataPlane(t, controllerTestRuntime{}), Options{Server: s.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestConfiguredControllerCannotChangeTrust(t *testing.T) {
 			s := controllerEndpoint(t, ca, name, reg.AgentID)
 			roots := x509.NewCertPool()
 			roots.AppendCertsFromPEM(ca.PEM)
-			c, err := NewClient(cache, controllerTestRuntime{}, Options{Server: s.URL, Roots: roots})
+			c, err := NewClient(cache, onDataPlane(t, controllerTestRuntime{}), Options{Server: s.URL, Roots: roots})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -238,7 +238,7 @@ func TestConfiguredControllerCannotChangeTrust(t *testing.T) {
 
 func TestConfiguredControllerRespectsRevocationAndDefaultSelection(t *testing.T) {
 	cache, _, _ := registeredController(t)
-	c, err := NewClient(cache, controllerTestRuntime{}, Options{})
+	c, err := NewClient(cache, onDataPlane(t, controllerTestRuntime{}), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestConfiguredControllerRespectsRevocationAndDefaultSelection(t *testing.T)
 		t.Fatal(err)
 	}
 	c.Close()
-	c, err = NewClient(cache, controllerTestRuntime{}, Options{Server: "https://127.0.0.1:2"})
+	c, err = NewClient(cache, onDataPlane(t, controllerTestRuntime{}), Options{Server: "https://127.0.0.1:2"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestConfiguredControllerThroughNetwork(t *testing.T) {
 	reg, _ := cache.Registration()
 	s := controllerEndpoint(t, ca, server.TLSName(), reg.AgentID)
 	var through []netip.AddrPort
-	c, err := NewClient(cache, controllerTestRuntime{}, Options{Server: "https://127.0.0.1:1", ServerTransport: "tcp",
+	c, err := NewClient(cache, onDataPlane(t, controllerTestRuntime{}), Options{Server: "https://127.0.0.1:1", ServerTransport: "tcp",
 		NetworkDial: func(ctx context.Context, address netip.AddrPort) (net.Conn, error) {
 			through = append(through, address)
 			var d net.Dialer

@@ -63,4 +63,3 @@ func TestRebuiltControllerConfiguresTheDataPlane(t *testing.T) {
 		t.Fatalf("report after the rebuilt controller's configuration: %+v", rep)
 	}
 }
-

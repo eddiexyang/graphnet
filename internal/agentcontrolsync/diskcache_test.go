@@ -72,7 +72,7 @@ func (f diskFixture) seed(t *testing.T, snapshots ...model.Snapshot) {
 	if err := c.SaveRegistration(f.reg); err != nil {
 		t.Fatal(err)
 	}
-	r := NewReconciler(c, &recordingRuntime{})
+	r := NewReconciler(c, onDataPlane(t, &recordingRuntime{}))
 	for _, s := range snapshots {
 		if err := r.Accept(t.Context(), s); err != nil {
 			t.Fatal(err)
@@ -105,7 +105,7 @@ func TestDiskFallbackRestoresOnlyUntilControllerConfirms(t *testing.T) {
 	c := f.open(t)
 	defer c.Close()
 	rt := &recordingRuntime{}
-	r := NewReconciler(c, rt)
+	r := NewReconciler(c, onDataPlane(t, rt))
 	got, err := r.RestoreFallback(t.Context())
 	if err != nil || got != 500 {
 		t.Fatalf("restore = %d, %v", got, err)
@@ -140,7 +140,7 @@ func TestDiskFallbackSameRevisionDifferentContentReapplies(t *testing.T) {
 	c := f.open(t)
 	defer c.Close()
 	rt := &recordingRuntime{}
-	r := NewReconciler(c, rt)
+	r := NewReconciler(c, onDataPlane(t, rt))
 	if got, _ := r.RestoreFallback(t.Context()); got != 7 {
 		t.Fatal("not restored")
 	}
@@ -158,7 +158,7 @@ func TestDiskFallbackSameRevisionDifferentContentReapplies(t *testing.T) {
 	c2 := f2.open(t)
 	defer c2.Close()
 	rt2 := &recordingRuntime{}
-	r2 := NewReconciler(c2, rt2)
+	r2 := NewReconciler(c2, onDataPlane(t, rt2))
 	r2.RestoreFallback(t.Context())
 	c2.SaveRegistration(f2.reg)
 	changed := f2.rev(7)
@@ -175,7 +175,7 @@ func TestDiskFallbackNotUsedOnceConfigured(t *testing.T) {
 	defer c.Close()
 	c.SaveRegistration(f.reg)
 	rt := &recordingRuntime{}
-	r := NewReconciler(c, rt)
+	r := NewReconciler(c, onDataPlane(t, rt))
 	if err := r.Accept(t.Context(), f.rev(6)); err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestDiskFallbackFailedDesiredUsesApplied(t *testing.T) {
 	f.edit(t, func(b *bolt.Bucket) error { raw, _ := json.Marshal(f.rev(6)); return b.Put(keyDesired, raw) })
 	c := f.open(t)
 	defer c.Close()
-	r := NewReconciler(c, &recordingRuntime{fail: map[uint64]bool{6: true}})
+	r := NewReconciler(c, onDataPlane(t, &recordingRuntime{fail: map[uint64]bool{6: true}}))
 	got, err := r.RestoreFallback(t.Context())
 	var apply *ApplyError
 	if got != 5 || !errors.As(err, &apply) {
@@ -309,7 +309,7 @@ func TestRunUsesDiskFallbackOnlyWhenControllerUnreachable(t *testing.T) {
 	c := f.open(t)
 	defer c.Close()
 	rt := &recordingRuntime{}
-	client, err := NewClient(c, rt, Options{Server: "https://127.0.0.1:1"})
+	client, err := NewClient(c, onDataPlane(t, rt), Options{Server: "https://127.0.0.1:1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestRunUsesDiskFallbackOnlyWhenControllerUnreachable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer empty.Close()
-	client, err = NewClient(empty, &recordingRuntime{}, Options{Server: "https://127.0.0.1:1"})
+	client, err = NewClient(empty, onDataPlane(t, &recordingRuntime{}), Options{Server: "https://127.0.0.1:1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestDiskCachePersistsRegistrationAndDirectoryWithoutPrivateKey(t *testing.T
 		t.Fatalf("updated directory not persisted: %+v, %v", reg2, err)
 	}
 	// NewClient succeeds with no Server or Roots flags, using persisted registration.
-	cl, err := NewClient(c2, &recordingRuntime{}, Options{})
+	cl, err := NewClient(c2, onDataPlane(t, &recordingRuntime{}), Options{})
 	if err != nil {
 		c2.Close()
 		t.Fatal("NewClient from persisted registration failed:", err)
@@ -439,7 +439,7 @@ func TestConfiguredDiskCacheServesOnlyItsOwnHash(t *testing.T) {
 	if err := c.SaveRegistration(f.reg); err != nil {
 		t.Fatal(err)
 	}
-	if err := NewReconciler(c, &recordingRuntime{}).Accept(t.Context(), f.rev(500)); err != nil {
+	if err := NewReconciler(c, onDataPlane(t, &recordingRuntime{})).Accept(t.Context(), f.rev(500)); err != nil {
 		t.Fatal(err)
 	}
 	c.Close()
@@ -449,7 +449,7 @@ func TestConfiguredDiskCacheServesOnlyItsOwnHash(t *testing.T) {
 	if reg, _ := c.Registration(); reg == nil {
 		t.Fatal("registration not loaded under the same hash")
 	}
-	if got, err := NewReconciler(c, &recordingRuntime{}).RestoreFallback(t.Context()); err != nil || got != 500 {
+	if got, err := NewReconciler(c, onDataPlane(t, &recordingRuntime{})).RestoreFallback(t.Context()); err != nil || got != 500 {
 		t.Fatalf("restore = %d, %v", got, err)
 	}
 	c.Close()
@@ -460,7 +460,7 @@ func TestConfiguredDiskCacheServesOnlyItsOwnHash(t *testing.T) {
 	if reg, _ := c.Registration(); reg != nil {
 		t.Fatal("registration of another configuration loaded")
 	}
-	if got, _ := NewReconciler(c, &recordingRuntime{}).RestoreFallback(t.Context()); got != 0 {
+	if got, _ := NewReconciler(c, onDataPlane(t, &recordingRuntime{})).RestoreFallback(t.Context()); got != 0 {
 		t.Fatalf("fallback of another configuration applied: %d", got)
 	}
 	c.Close()
@@ -482,7 +482,7 @@ func TestConfiguredDiskCacheReplacesStateOnAcceptedRegistration(t *testing.T) {
 	if err := c.SaveRegistration(f.reg); err != nil {
 		t.Fatal(err)
 	}
-	if err := NewReconciler(c, &recordingRuntime{}).Accept(t.Context(), f.rev(500)); err != nil {
+	if err := NewReconciler(c, onDataPlane(t, &recordingRuntime{})).Accept(t.Context(), f.rev(500)); err != nil {
 		t.Fatal(err)
 	}
 	c.Close()
@@ -497,7 +497,7 @@ func TestConfiguredDiskCacheReplacesStateOnAcceptedRegistration(t *testing.T) {
 	if reg, _ := c.Registration(); reg == nil {
 		t.Fatal("new registration not stored")
 	}
-	if got, _ := NewReconciler(c, &recordingRuntime{}).RestoreFallback(t.Context()); got != 0 {
+	if got, _ := NewReconciler(c, onDataPlane(t, &recordingRuntime{})).RestoreFallback(t.Context()); got != 0 {
 		t.Fatalf("snapshot of the previous configuration survived: %d", got)
 	}
 	c.Close()
@@ -527,7 +527,7 @@ func TestSaveRegistrationReplacesStateOfAnotherIdentity(t *testing.T) {
 	if reg, _ := c.Registration(); reg == nil || reg.AgentID != other.AgentID {
 		t.Fatalf("stored registration = %+v", reg)
 	}
-	if got, _ := NewReconciler(c, &recordingRuntime{}).RestoreFallback(t.Context()); got != 0 {
+	if got, _ := NewReconciler(c, onDataPlane(t, &recordingRuntime{})).RestoreFallback(t.Context()); got != 0 {
 		t.Fatalf("snapshot of the previous identity survived: %d", got)
 	}
 }

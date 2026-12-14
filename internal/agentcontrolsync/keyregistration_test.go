@@ -70,7 +70,7 @@ func TestAgentStartsFromRegisteredPublicKey(t *testing.T) {
 	roots.AppendCertsFromPEM(ca.PEM)
 
 	runtime := applyRecorder{applied: make(chan model.Snapshot, 1)}
-	client, err := NewClient(cache, runtime, Options{Server: listener.URL, ServerTransport: "tcp", Roots: roots})
+	client, err := NewClient(cache, onDataPlane(t, runtime), Options{Server: listener.URL, ServerTransport: "tcp", Roots: roots})
 	if err != nil {
 		t.Fatal(err)
 	}

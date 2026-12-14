@@ -134,7 +134,7 @@ func TestRenewalSendsSmallAcknowledgement(t *testing.T) {
 	server.StartTLS()
 	server.TLS.Certificates = nil // serve the controller certificate, not httptest's
 	defer server.Close()
-	c, err := NewClient(cache, controllerTestRuntime{}, Options{Server: server.URL, Version: "test"})
+	c, err := NewClient(cache, onDataPlane(t, controllerTestRuntime{}), Options{Server: server.URL, Version: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestPersistentConfigErrorNeverSendsAckRevision(t *testing.T) {
 	server.TLS.Certificates = nil // serve the controller certificate, not httptest's
 	defer server.Close()
 
-	c, err := NewClient(cache, failingRuntime{failRev: bad.Revision}, Options{Server: server.URL, Version: "test"})
+	c, err := NewClient(cache, onDataPlane(t, failingRuntime{failRev: bad.Revision}), Options{Server: server.URL, Version: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}

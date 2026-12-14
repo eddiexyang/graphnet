@@ -261,7 +261,7 @@ func TestHTTPSGatewayLearnsNothing(t *testing.T) {
 	runtime := gatewayTestRuntime{applied: make(chan model.Snapshot, 4)}
 	updater := &recordingUpdater{downloaded: make(chan []byte, 1)}
 
-	client, err := NewClient(cache, runtime, Options{
+	client, err := NewClient(cache, onDataPlane(t, runtime), Options{
 		Updater:         updater,
 		Server:          gateway.URL,
 		ServerTransport: "https",

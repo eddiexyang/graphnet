@@ -73,7 +73,7 @@ func TestEnrolledAgentRenewsCertificateBeforeExpiry(t *testing.T) {
 	t.Cleanup(func() { renewalClock = time.Now })
 
 	runtime := applyRecorder{applied: make(chan model.Snapshot, 1)}
-	client, err := NewClient(cache, runtime, Options{Version: "test"})
+	client, err := NewClient(cache, onDataPlane(t, runtime), Options{Version: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}

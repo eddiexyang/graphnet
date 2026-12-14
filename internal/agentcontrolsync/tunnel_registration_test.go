@@ -67,7 +67,7 @@ func TestAgentRegistersByKeyThroughAControllerTunnel(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(ca.PEM)
 	runtime := applyRecorder{applied: make(chan model.Snapshot, 1)}
-	client, err := NewClient(cache, runtime, Options{
+	client, err := NewClient(cache, onDataPlane(t, runtime), Options{
 		Server:          "https://" + listener.Addr().String(),
 		ServerTransport: "websocket",
 		Roots:           roots,
