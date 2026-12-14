@@ -67,6 +67,14 @@ func newKernelTUN(config tunnel.Config, offload ...bool) (*kernelTUN, error) {
 	d := &kernelTUN{config: config, ctx: ctx, cancel: cancel, packets: make(chan kernelPacket, 4096)}
 	d.stack = stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
 	d.link = channel.New(4096, uint32(config.MTU), "")
+	// The stack stands in for an operating system's TCP, whose RACK repairs
+	// a lost tail. gVisor's sends two segments per retransmission timeout
+	// after one (see client's newNetstack), which no kernel does.
+	recovery := tcpip.TCPRecovery(0)
+	if err := d.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
+		d.Close()
+		return nil, errors.New(err.String())
+	}
 	if len(offload) > 0 && offload[0] {
 		d.link.SupportedGSOKind = stack.HostGSOSupported
 	}

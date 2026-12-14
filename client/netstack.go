@@ -45,6 +45,16 @@ func newNetstack(config tunnel.Config) (*netstack, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &netstack{config: config, ctx: ctx, cancel: cancel}
 	n.stack = stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
+	// After a retransmission timeout gVisor's RACK marks a lost tail lost,
+	// but the pipe of the recovery it enters still counts the tail in
+	// flight, so the connection sends two segments per timeout until the
+	// tail is repaired. Without RACK the timeout's slow start repairs it;
+	// SACK stays on for losses that leave data after them.
+	recovery := tcpip.TCPRecovery(0)
+	if err := n.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
+		n.Close()
+		return nil, errors.New(err.String())
+	}
 	n.link = netstacklink.New(netstackQueue, uint32(config.MTU))
 	if err := n.stack.CreateNIC(1, n.link); err != nil {
 		n.Close()
