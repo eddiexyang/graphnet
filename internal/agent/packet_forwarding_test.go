@@ -173,6 +173,18 @@ func testTCPPacketsReuseConvergedTunnels(t *testing.T, carrier model.Transport) 
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// A packet a hop has no route for yet is dropped, as IP does; these
+	// packets are sent once, so every hop must route them first.
+	network, nodes := state.Networks[0].ID, state.Networks[0].Nodes
+	waitFor(t, 10*time.Second, "routes between A and C through B", func() bool {
+		for _, hop := range [][3]int{{0, 2, 1}, {1, 2, 2}, {2, 0, 1}, {1, 0, 0}} {
+			next, _, err := agents[hop[0]].state.Load().router.NextHop(network, nodes[hop[1]].Address)
+			if err != nil || next != nodes[hop[2]].ID {
+				return false
+			}
+		}
+		return true
+	})
 	var before int32
 	if connections != nil {
 		before = connections.Load()
