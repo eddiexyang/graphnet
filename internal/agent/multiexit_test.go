@@ -274,14 +274,29 @@ func datagramExit(t *testing.T, devices []*kernelTUN, state model.State, from ui
 	destination := netip.AddrPortFrom(exitServer, 5001)
 	message := []byte(fmt.Sprintf("datagram from %d", from))
 	raw := testutil.UDPPacket(source, destination, message)
+	// A datagram is sent again until one arrives, so an earlier call's
+	// copies can arrive late; each call sends from a port of its own.
+	stale := func(got []byte) bool {
+		s, _, _, ok := testutil.UDPDatagram(got)
+		return ok && s.Port() != from
+	}
 	for attempt := 0; attempt < 50; attempt++ {
 		devices[0].packets <- kernelPacket{raw: bytes.Clone(raw)}
-		select {
-		case got := <-devices[1].udp:
-			return checkDatagram(t, got, source, destination, message, 1)
-		case got := <-devices[3].udp:
-			return checkDatagram(t, got, source, destination, message, 3)
-		case <-time.After(100 * time.Millisecond):
+		timeout := time.After(100 * time.Millisecond)
+	wait:
+		for {
+			select {
+			case got := <-devices[1].udp:
+				if !stale(got) {
+					return checkDatagram(t, got, source, destination, message, 1)
+				}
+			case got := <-devices[3].udp:
+				if !stale(got) {
+					return checkDatagram(t, got, source, destination, message, 3)
+				}
+			case <-timeout:
+				break wait
+			}
 		}
 	}
 	t.Fatal("no exit received the datagram")
