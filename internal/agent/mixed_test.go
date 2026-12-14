@@ -15,14 +15,14 @@ import (
 // as streams where every Edge is reliable and as packets otherwise, and a
 // datagram from A reach C, and each Edge's Link uses its own transport.
 func TestMixedCarriersDeliver(t *testing.T) {
-	pairs := [][2]model.Transport{{model.QUIC, model.TCP}, {model.TCP, model.QUIC}, {model.QUIC, model.UDP}, {model.UDP, model.QUIC}, {model.QUIC, model.QUIC}, {model.TCP, model.UDP}, {model.UDP, model.TCP}}
+	pairs := [][2]model.Transport{{model.WS, model.TCP}, {model.TCP, model.WS}, {model.WS, model.UDP}, {model.UDP, model.WS}, {model.TCP, model.UDP}, {model.UDP, model.TCP}}
 	for _, pair := range pairs {
 		t.Run(fmt.Sprintf("%s-%s", pair[0], pair[1]), func(t *testing.T) {
 			agents, devices, state := graphAgents(t, pair[0], streamOptions{}, 3, 2, func(s *model.State) {
 				for i := range s.Agents {
 					port := s.Agents[i].ListenPort
 					s.Agents[i].Endpoints = nil
-					for j, carrier := range []model.Transport{model.UDP, model.TCP, model.QUIC} {
+					for j, carrier := range []model.Transport{model.UDP, model.TCP, model.WS} {
 						s.Agents[i].Endpoints = append(s.Agents[i].Endpoints, model.Endpoint{ID: testutil.ID(30 + 3*i + j), Transport: carrier, Source: model.Manual, URL: fmt.Sprintf("%s://127.0.0.1:%d", carrier, port)})
 					}
 				}

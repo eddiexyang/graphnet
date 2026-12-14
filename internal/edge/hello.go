@@ -24,8 +24,6 @@ func noiseCarrier(t model.Transport) noise.Carrier {
 		return noise.UDP
 	case model.TCP:
 		return noise.TCP
-	case model.QUIC:
-		return noise.QUIC
 	default:
 		return noise.WS
 	}

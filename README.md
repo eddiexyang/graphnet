@@ -72,7 +72,7 @@ Restarting with different bootstrap flags does not override the cached directory
 TUN setup requires root or `CAP_NET_ADMIN`. Add the enrolled Agent to a Network
 with a fixed virtual address, then create the desired Edges. Linux automatically
 advertises TCP/UDP endpoints from underlay interfaces; manual endpoints are also
-supported. QUIC uses explicit manual URLs.
+supported. WebSocket uses explicit manual URLs.
 New Agents automatically discover public mappings using configurable STUN services.
 The default peer listen port is 24752. No controller packet relay is
 used. Agents keep forwarding and can restart from cached configuration while the
@@ -83,7 +83,7 @@ gateway forwarding and Linux SNAT. External OS routes remain administrator-manag
 
 A Network's TCP proxy (`tcp_proxy`) terminates TCP where it enters the Network
 and carries it to its exit as a stream on every hop, so it survives Link changes.
-It requires every Edge to allow only `tcp`, `quic`, `ws` or `wss`. With it off,
+It requires every Edge to allow only `tcp`, `ws` or `wss`. With it off,
 all traffic crosses as IP packets on any carrier, TCP over a `tcp` Link included.
 
 ## Development

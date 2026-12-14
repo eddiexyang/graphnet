@@ -14,7 +14,7 @@ import (
 // packets from A to C, TCP over a TCP Link included, and no Agent
 // terminates TCP.
 func TestPacketsWithoutTCPProxy(t *testing.T) {
-	for _, carrier := range []model.Transport{model.UDP, model.TCP, model.WS, model.QUIC} {
+	for _, carrier := range []model.Transport{model.UDP, model.TCP, model.WS} {
 		t.Run(string(carrier), func(t *testing.T) {
 			agents, devices, state := streamAgents(t, carrier, func(s *model.State) { s.Networks[0].TCPProxy = false })
 			nodes := state.Networks[0].Nodes

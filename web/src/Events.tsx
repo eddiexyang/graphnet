@@ -34,7 +34,7 @@ function since(at?: string) {
 // LinkHealth shows one end's view of a Link: its state and why, how long it
 // has been so, how often its candidate flapped and its MTU errors.
 export function LinkHealth({ report }: { report: Link }) {
-  const mtu = (report.mtu_errors?.message_size ?? 0) + (report.mtu_errors?.datagram_too_large ?? 0)
+  const mtu = report.mtu_errors?.message_size ?? 0
   const held = since(report.since)
   return (
     <div className="link-metrics">
@@ -47,9 +47,7 @@ export function LinkHealth({ report }: { report: Link }) {
       )}
       {!!report.flaps && <span>{report.flaps} flaps in 10m</span>}
       {mtu > 0 && (
-        <span
-          title={`EMSGSIZE ${report.mtu_errors?.message_size ?? 0}, QUIC datagram too large ${report.mtu_errors?.datagram_too_large ?? 0}`}
-        >
+        <span title="EMSGSIZE">
           {mtu} MTU errors{report.mtu_errors?.last && `, last ${since(report.mtu_errors.last)} ago`}
         </span>
       )}

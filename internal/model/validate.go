@@ -366,5 +366,5 @@ func (n Network) validateTCPProxy() error {
 	if len(refused) == 0 {
 		return nil
 	}
-	return fmt.Errorf("network %s: the TCP proxy needs every Edge to allow only tcp, ws, wss or quic; these allow udp: %s", n.ID, strings.Join(refused, "; "))
+	return fmt.Errorf("network %s: the TCP proxy needs every Edge to allow only tcp, ws or wss; these allow udp: %s", n.ID, strings.Join(refused, "; "))
 }

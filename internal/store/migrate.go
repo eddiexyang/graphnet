@@ -25,6 +25,7 @@ func migrate(state *model.State, raw []byte) error {
 		}
 		state.Schema = 3
 	}
+	dropQUIC(state)
 	return nil
 }
 
@@ -65,26 +66,9 @@ func migrateSchema2(state *model.State, raw []byte) error {
 // which decode without an Agent, with their edges. A transport list left
 // empty falls back to UDP, and an override left empty inherits.
 func dropRemoved(state *model.State) {
-	removed := func(t model.Transport) bool { return !t.Valid() }
-	required := func(transports []model.Transport) []model.Transport {
-		if !slices.ContainsFunc(transports, removed) {
-			return transports
-		}
-		if transports = slices.DeleteFunc(transports, removed); len(transports) == 0 {
-			transports = []model.Transport{model.UDP}
-		}
-		return transports
-	}
-	overrides := func(list []model.EdgeOverride) {
-		for i := range list {
-			if list[i].Transports = slices.DeleteFunc(list[i].Transports, removed); len(list[i].Transports) == 0 {
-				list[i].Transports = nil
-			}
-		}
-	}
-	for i := range state.Agents {
-		state.Agents[i].Endpoints = slices.DeleteFunc(state.Agents[i].Endpoints, func(e model.Endpoint) bool { return removed(e.Transport) })
-	}
+	dropTransports(state, func(t model.Transport) bool { return !t.Valid() }, func(model.Network) []model.Transport {
+		return []model.Transport{model.UDP}
+	})
 	for i := range state.Networks {
 		n := &state.Networks[i]
 		if n.MTU == schema1DefaultMTU {
@@ -96,6 +80,47 @@ func dropRemoved(state *model.State) {
 			return leaves[node.ID]
 		})
 		n.Edges = slices.DeleteFunc(n.Edges, func(e model.Edge) bool { return leaves[e.A] || leaves[e.B] })
+		if len(leaves) != len(n.Nodes) {
+			n.PruneGroups()
+		}
+	}
+}
+
+// quic is the transport GraphNet carried before it carried TCP, UDP and
+// WebSocket alone.
+const quic model.Transport = "quic"
+
+// dropQUIC removes QUIC from a stored state: its endpoints, and its place in
+// every transport list. A list left empty takes its Network's default, and
+// an override left empty inherits. A state without QUIC is left as it is.
+func dropQUIC(state *model.State) {
+	dropTransports(state, func(t model.Transport) bool { return t == quic }, model.Network.DefaultTransports)
+}
+
+// dropTransports removes the endpoints and transports removed reports from
+// a state; a transport list left empty takes fallback's.
+func dropTransports(state *model.State, removed func(model.Transport) bool, fallback func(model.Network) []model.Transport) {
+	for i := range state.Agents {
+		state.Agents[i].Endpoints = slices.DeleteFunc(state.Agents[i].Endpoints, func(e model.Endpoint) bool { return removed(e.Transport) })
+	}
+	for i := range state.Networks {
+		n := &state.Networks[i]
+		required := func(transports []model.Transport) []model.Transport {
+			if !slices.ContainsFunc(transports, removed) {
+				return transports
+			}
+			if transports = slices.DeleteFunc(transports, removed); len(transports) == 0 {
+				transports = fallback(*n)
+			}
+			return transports
+		}
+		overrides := func(list []model.EdgeOverride) {
+			for i := range list {
+				if list[i].Transports = slices.DeleteFunc(list[i].Transports, removed); len(list[i].Transports) == 0 {
+					list[i].Transports = nil
+				}
+			}
+		}
 		for j := range n.Edges {
 			n.Edges[j].Transports = required(n.Edges[j].Transports)
 		}
@@ -106,9 +131,6 @@ func dropRemoved(state *model.State) {
 		for j := range n.GroupLinks {
 			n.GroupLinks[j].Transports = required(n.GroupLinks[j].Transports)
 			overrides(n.GroupLinks[j].Overrides)
-		}
-		if len(leaves) != len(n.Nodes) {
-			n.PruneGroups()
 		}
 	}
 }

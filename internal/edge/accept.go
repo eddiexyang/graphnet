@@ -209,16 +209,6 @@ func (m *Manager) acceptUDP() {
 		m.accept(conn, model.UDP)
 	}
 }
-func (m *Manager) acceptQUIC() {
-	defer m.wg.Done()
-	for {
-		conn, err := m.quic.Accept(m.ctx)
-		if err != nil {
-			return
-		}
-		m.accept(conn, model.QUIC)
-	}
-}
 func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
 	m.mu.Lock()
 	if m.closed {
@@ -240,11 +230,8 @@ func (m *Manager) accept(conn carrier.Conn, kind model.Transport) {
 		defer func() { <-m.acceptSlots }()
 		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
 		defer cancel()
-		var channel *link.NoiseChannel
-		var err error
-		if q, ok := conn.(*carrier.QUIC); ok {
-			channel = link.QUICChannel(q)
-		} else if channel, err = link.AcceptChannel(ctx, conn, noiseCarrier(kind), m.identity, &m.replay, m.authorize); err != nil {
+		channel, err := link.AcceptChannel(ctx, conn, noiseCarrier(kind), m.identity, &m.replay, m.authorize)
+		if err != nil {
 			reason := failureReason(err)
 			if reason == failTimeout {
 				// Nothing that opened arrived, as from a scanner.

@@ -79,7 +79,6 @@ func FuzzLinkMessages(f *testing.F) {
 	f.Add(AppendSelection(nil, Selection{Kind: MsgCommit, Term: [16]byte{1}, Sequence: 2}))
 	f.Add(AppendPath(nil, true, "192.0.2.1:9"))
 	f.Add(AppendRetire(nil, [32]byte{1}, false))
-	f.Add(AppendHopDelivered(nil, HopDelivered{Stream: 1, Consumed: 2, Delivered: 3, FinConsumed: true}))
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		if nonce, last, err := ParsePing(raw); err == nil && !bytes.Equal(AppendPing(nil, nonce, last), raw) {
 			t.Fatal("PING does not encode back")
@@ -98,14 +97,6 @@ func FuzzLinkMessages(f *testing.F) {
 		}
 		if nonce, reply, err := ParseSizeProbe(raw); err == nil && !bytes.Equal(AppendSizeProbe(nil, nonce, reply)[:9], raw[:9]) {
 			t.Fatal("SIZEPROBE does not encode back")
-		}
-		if h, err := ParseHopDelivered(raw); err == nil {
-			// Flag bits other than FIN and explicit carry nothing.
-			want := bytes.Clone(raw)
-			want[1] &= HopFlagFin | HopFlagExplicit
-			if !bytes.Equal(AppendHopDelivered(nil, h), want) {
-				t.Fatal("HOP_DELIVERED does not encode back")
-			}
 		}
 		if h, err := ParseHello(raw); err == nil && !bytes.Equal(AppendHello(nil, h), raw) {
 			t.Fatal("HELLO does not encode back")

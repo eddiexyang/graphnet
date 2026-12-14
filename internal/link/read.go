@@ -88,13 +88,6 @@ func (l *Link) readLoop() {
 			if count == len(ready) {
 				flush()
 			}
-		case wire.MsgHopDelivered:
-			h, err := wire.ParseHopDelivered(raw)
-			if !l.quicStreams.Load() || err != nil {
-				return
-			}
-			l.options.QUICStreamHandler.ReceiveHopDelivered(l, h.Stream, h.Consumed, h.Delivered, h.FinConsumed, h.Explicit)
-			l.sawStream(time.Now())
 		case wire.MsgLinkState:
 			if !l.linkStateReady.Load() || len(raw) < 2 {
 				return

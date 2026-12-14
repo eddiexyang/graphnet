@@ -136,9 +136,6 @@ func runAgentContext(parent context.Context, args []string) error {
 		}
 		return client.SetEndpoints(endpoints)
 	}}
-	if dpOpts.QUICResetKey, err = agent.LoadQUICResetKey(filepath.Join(*data, "quic-reset-key")); err != nil {
-		return err
-	}
 	if testAgentDataPlane != nil {
 		testAgentDataPlane(&dpOpts)
 	}

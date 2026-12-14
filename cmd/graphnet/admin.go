@@ -58,7 +58,7 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		fs.StringVar(&a, "a", "", "first Node ID (required)")
 		fs.StringVar(&b, "b", "", "second Node ID (required)")
 		fs.Uint64Var(&weight, "weight", 1, "positive edge weight, at most 4294967295")
-		fs.StringVar(&transports, "transports", "", "comma-separated udp,tcp,quic,ws,wss; by default udp,tcp, or tcp alone where the network has tcp_proxy")
+		fs.StringVar(&transports, "transports", "", "comma-separated udp,tcp,ws,wss; by default udp,tcp, or tcp alone where the network has tcp_proxy")
 		fs.BoolVar(&enabled, "enabled", true, "enable this edge")
 		fs.BoolVar(&v4, "ipv4-direct", true, "allow IPv4 direct connections")
 		fs.BoolVar(&v6, "ipv6-direct", true, "allow IPv6 direct connections")

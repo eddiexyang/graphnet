@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -19,7 +18,6 @@ import (
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	quic "github.com/eddiexyang/graphnet/internal/quic"
 )
 
 // Receive transfers a packet to the callback. The optional batch callback to
@@ -41,13 +39,10 @@ type policy struct {
 type Manager struct {
 	// muxResent counts stream frames sent again after a Link change;
 	// stallResets, TCP session hops reset for a stall.
-	muxResent      atomic.Uint64
-	relayForwarded atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
-	relayCopied    atomic.Uint64 // bytes a relay copied instead
-	stallResets    atomic.Uint64
-	// earlyPackets counts packets sent on a dialed QUIC connection before
-	// its Edge had an active Link: in 0-RTT, then as 1-RTT datagrams.
-	earlyPackets      atomic.Uint64
+	muxResent         atomic.Uint64
+	relayForwarded    atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
+	relayCopied       atomic.Uint64 // bytes a relay copied instead
+	stallResets       atomic.Uint64
 	streamHandler     atomic.Pointer[StreamHandler]
 	linkState         atomic.Pointer[LinkStateHandler]
 	headers           link.Headers
@@ -69,7 +64,6 @@ type Manager struct {
 	sniffSlots        chan struct{}
 	pending           map[net.Conn]bool
 	udp               *carrier.UDP
-	quic              *carrier.QUICHub
 	receive           Receive
 	mu                sync.Mutex
 	edges             map[key]*Edge
@@ -80,7 +74,6 @@ type Manager struct {
 	closed            bool
 	linkOptions       link.Options
 	streamWindow      uint64
-	quicBudget        *quic.StreamReceiveBudget
 	record            func(model.AgentEvent)
 	handshakeFailures handshakeFailures
 	consumingStreams  atomic.Int64
@@ -89,9 +82,6 @@ type Manager struct {
 
 // Options configures transport and mux receive windows for a Manager.
 type Options struct {
-	QUIC carrier.QUICOptions
-	// QUICResetKey keys QUIC stateless resets; see carrier.QUICConfig.
-	QUICResetKey [32]byte
 	StreamWindow uint64
 	// Record takes the Agent's events: Link transitions, MTU errors and
 	// handshake failures. It must not block.
@@ -102,13 +92,8 @@ func New(parent context.Context, identity ed25519.PrivateKey, host string, port 
 	if len(identity) != ed25519.PrivateKeySize || receive == nil || headers == nil {
 		return nil, errors.New("edge manager requires identity, packet receiver and headers")
 	}
-	var quicBudget *quic.StreamReceiveBudget
-	if opts.StreamWindow > 0 && opts.StreamWindow < uint64(muxWindow) {
-		quicBudget = quic.NewStreamReceiveBudget(opts.StreamWindow)
-		opts.QUIC.StreamReceiveBudget = quicBudget
-	}
-	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, quicBudget: quicBudget, record: opts.Record}
-	listener, udp, quicHub, err := listenTransports(parent, host, port, carrier.ListenTCP, carrier.QUICConfig{Identity: m.identity, ResetKey: opts.QUICResetKey, Authorize: m.authorize, Replay: &m.replay, Options: opts.QUIC, Refused: func(err error) { m.handshakeFailed(failureReason(err), "", "", model.QUIC) }})
+	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, record: opts.Record}
+	listener, udp, err := listenTransports(parent, host, port, carrier.ListenTCP)
 	if err != nil {
 		return nil, err
 	}
@@ -117,14 +102,12 @@ func New(parent context.Context, identity ed25519.PrivateKey, host string, port 
 	m.extensionSlots = make(chan struct{}, 4)
 	m.dns = newEndpointDNS()
 	m.tcp = listener
-	m.quic = quicHub
 	m.punches = map[punchKey]*punched{}
 	m.punchDials = map[punchKey]*punchDial{}
 	m.startHTTP()
-	m.wg.Add(3)
+	m.wg.Add(2)
 	go m.acceptTCP()
 	go m.acceptUDP()
-	go m.acceptQUIC()
 	return m, nil
 }
 func (m *Manager) Port() uint16 { return uint16(m.listener.Addr().(*net.TCPAddr).Port) }
@@ -202,9 +185,6 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 		}
 	}
 	m.dns.configure(hosts)
-	for _, network := range snapshot.Networks {
-		carrier.SetQUICMTU(network.MTU)
-	}
 	old := m.edges
 	next := make(map[key]*Edge)
 	retired := []*Edge{}
@@ -279,13 +259,6 @@ func (m *Manager) SendOwnedBatch(ctx context.Context, network, remote model.ID, 
 		packetbuf.ReleaseAll(frames)
 		return link.ErrUnavailable
 	}
-	if q := g.early.Load(); q != nil {
-		if g.selector.Active() == nil && !q.Closed() {
-			m.earlyPackets.Add(uint64(len(frames)))
-			return link.SendEarly(ctx, q, frames)
-		}
-		g.early.CompareAndSwap(q, nil)
-	}
 	return g.selector.SendOwnedBatch(ctx, frames)
 }
 func (m *Manager) Report() []model.LinkStatus {
@@ -299,7 +272,7 @@ func (m *Manager) Report() []model.LinkStatus {
 	now := time.Now()
 	for _, g := range edges {
 		links := g.report(now)
-		streams := uint32(g.mux.streamCount() + g.quicStreamCount())
+		streams := uint32(g.mux.streamCount())
 		for i := range links {
 			if links[i].Active {
 				links[i].StreamSessions = streams
@@ -321,27 +294,7 @@ func (m *Manager) Report() []model.LinkStatus {
 
 // Counters reports data-plane event totals for the Agent's report.
 func (m *Manager) Counters() map[string]uint64 {
-	counters := map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load(), "quic_early_packets": m.earlyPackets.Load()}
+	counters := map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
 	m.handshakeFailures.add(counters)
 	return counters
-}
-
-// NetworkChanged moves every QUIC Link this side dialed to a fresh socket,
-// as when the device changed networks. A Link that fails to move is left to
-// its health checks.
-func (m *Manager) NetworkChanged(ctx context.Context) {
-	m.mu.Lock()
-	edges := slices.Collect(maps.Values(m.edges))
-	m.mu.Unlock()
-	var links []*link.Link
-	for _, g := range edges {
-		g.mu.Lock()
-		links = slices.AppendSeq(links, maps.Values(g.links))
-		g.mu.Unlock()
-	}
-	var wg sync.WaitGroup
-	for _, l := range links {
-		wg.Go(func() { l.Migrate(ctx) })
-	}
-	wg.Wait()
 }

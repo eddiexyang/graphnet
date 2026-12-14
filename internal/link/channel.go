@@ -35,11 +35,10 @@ const (
 	udpFraming    framing = iota // [type][receiver][counter low] + sealed
 	streamFraming                // [index][length] + sealed
 	wsFraming                    // [index] + sealed
-	quicFraming                  // the message; QUIC frames and protects it
 )
 
 func (f framing) header() int {
-	return [...]int{wire.UDPDataHeaderSize, wire.StreamHeaderSize, wire.WSHeaderSize, 0}[f]
+	return [...]int{wire.UDPDataHeaderSize, wire.StreamHeaderSize, wire.WSHeaderSize}[f]
 }
 
 // framingOf returns a carrier connection's framing and the index the peer
@@ -393,11 +392,6 @@ func newChannel(conn carrier.Conn, f framing, keys noise.Result, peer ed25519.Pu
 	return c, nil
 }
 
-// QUICChannel is the Link on a QUIC connection, whose handshake QUIC ran.
-func QUICChannel(q *carrier.QUIC) *NoiseChannel {
-	return &NoiseChannel{conn: q, framing: quicFraming, keys: q.Keys(), peer: bytes.Clone(q.Peer()), created: time.Now()}
-}
-
 // Share makes this Link one of several on its TCP connection, which its
 // HELLO showed to be hole-punched; the Links then send on credit. It must
 // be called before the Link starts.
@@ -448,9 +442,6 @@ func (c *NoiseChannel) sendExempt(ctx context.Context, payload []byte) error {
 }
 
 func (c *NoiseChannel) send(ctx context.Context, payloads [][]byte) error {
-	if c.framing == quicFraming {
-		return c.conn.(*carrier.QUIC).SendBatch(ctx, payloads)
-	}
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	header := c.framing.header()
@@ -583,8 +574,6 @@ func (c *NoiseChannel) open(ctx context.Context, frame []byte) ([]byte, error) {
 		default:
 			return nil, nil
 		}
-	case quicFraming:
-		plain = frame
 	default:
 		header := c.framing.header()
 		opened, err := c.streamOpen.Open(frame[:header], frame[header:])

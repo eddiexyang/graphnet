@@ -408,7 +408,7 @@ func graphAgents(t *testing.T, carrier model.Transport, options streamOptions, c
 }
 
 func TestTCPStreamsAcrossGraph(t *testing.T) {
-	for _, carrier := range []model.Transport{model.TCP, model.WS, model.QUIC} {
+	for _, carrier := range []model.Transport{model.TCP, model.WS} {
 		t.Run(string(carrier), func(t *testing.T) {
 			_, devices, state := streamAgents(t, carrier)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -593,7 +593,7 @@ func transferApplication(t *testing.T, source, destination *kernelTUN, target ne
 }
 
 func TestTCPStreamsOnOneWayReachableEdge(t *testing.T) {
-	for _, carrier := range []model.Transport{model.TCP, model.QUIC} {
+	for _, carrier := range []model.Transport{model.TCP, model.WS} {
 		t.Run(string(carrier), func(t *testing.T) {
 			agents, devices, state := streamAgents(t, carrier, func(s *model.State) { s.Agents[2].Endpoints = nil })
 			transferApplication(t, devices[0], devices[2], state.Networks[0].Nodes[2].Address)

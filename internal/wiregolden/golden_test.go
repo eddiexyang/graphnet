@@ -141,9 +141,6 @@ func carrierHandshake(t testing.TB, carrier noise.Carrier, suite noise.Suite, ke
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(i.ZeroRTT(), rr.ZeroRTT) || (kex == noise.X25519) != (len(rr.ZeroRTT) == 32) {
-		t.Fatalf("%s: 0-RTT secrets %x and %x", kex.Name(), i.ZeroRTT(), rr.ZeroRTT)
-	}
 	return msg1, msg2, ir, rr
 }
 
@@ -187,9 +184,6 @@ func TestHandshake(t *testing.T) {
 			s.add(name+"i2r", ir.Send[:])
 			s.add(name+"r2i", rr.Send[:])
 			s.add(name+"link_id", ir.LinkID[:])
-			if kex == noise.X25519 {
-				s.add(name+"0rtt", rr.ZeroRTT)
-			}
 			hashes := handshakeHashes(t, suite, noise.UDP, msg1, msg2)
 			if hashes[7] != ir.LinkID || hashes[7] != rr.LinkID {
 				t.Fatalf("%s: h7 %x, Link ID %x", name, hashes[7], ir.LinkID)
@@ -197,23 +191,6 @@ func TestHandshake(t *testing.T) {
 			for i, h := range hashes {
 				s.add(fmt.Sprintf("%sh%d", name, i), h[:])
 			}
-		}
-	}
-	// On QUIC the client's Initial CRYPTO data is its suite and message 1,
-	// the server's message 2; each carries transport parameters, and the
-	// keys are the 1-RTT secrets.
-	clientParams, serverParams := []byte{0x04, 0x04, 0x80, 0x10, 0x00, 0x00}, []byte{0x01, 0x02, 0x7d, 0x00}
-	for _, suite := range suites {
-		for _, kex := range []noise.KEX{noise.X25519, noise.X25519MLKEM768} {
-			name := fmt.Sprintf("quic/%d/%s/", suite, kex.Name())
-			msg1, msg2, ir, rr := carrierHandshake(t, noise.QUIC, suite, kex, 0, 0, clientParams, serverParams)
-			if !bytes.Equal(ir.PeerParameters, serverParams) || !bytes.Equal(rr.PeerParameters, clientParams) {
-				t.Fatal("transport parameters changed")
-			}
-			s.add(name+"crypto_client", append([]byte{byte(suite)}, msg1...))
-			s.add(name+"crypto_server", msg2)
-			s.add(name+"client_secret", ir.Send[:])
-			s.add(name+"server_secret", rr.Send[:])
 		}
 	}
 	s.check(t, "handshake.txt")
@@ -269,7 +246,6 @@ func TestLinkMessages(t *testing.T) {
 	s.add("retired", wire.AppendRetire(nil, linkID, true))
 	s.add("size_probe", wire.AppendSizeProbe(nil, 3, false))
 	s.add("size_probe_reply", wire.AppendSizeProbe(nil, 3, true))
-	s.add("hop_delivered", wire.AppendHopDelivered(nil, wire.HopDelivered{Stream: 4, Consumed: 1 << 20, Delivered: 1<<20 - 5, FinConsumed: true, Explicit: true}))
 	packet := []byte{0x45, 0, 0, 20, 0, 0, 0x40, 0, 64, 6, 0, 0, 100, 64, 0, 1, 100, 64, 0, 2}
 	s.add("ip", wire.AppendIP(nil, 63, packet))
 	replay, err := wire.AppendOverlay(nil, wire.OverlayHeader{Kind: wire.OverlaySessionReplay, Network: networkID.Wire(), Source: initiatorID.Wire(), Destination: responderID.Wire(), HopLimit: 32}, []byte("0123456789abcdef0123"))

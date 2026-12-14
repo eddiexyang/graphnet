@@ -481,20 +481,12 @@ func (m *mux) splitLocked() {
 		sdelta := int64(m.stalled) - m.lastStalled
 		m.lastStalled = int64(m.stalled)
 		muxStalled := manager.stalledBytes.Add(sdelta)
-		var qConsuming int64
-		var qStalled uint64
-		if manager.quicBudget != nil {
-			manager.quicBudget.SetExternal(muxTotal, muxStalled)
-			qConsuming, qStalled, _ = manager.quicBudget.Stats()
+		if defWin < uint64(muxWindow) && muxTotal > divisor {
+			divisor = muxTotal
 		}
-		total := muxTotal + qConsuming
-		if defWin < uint64(muxWindow) && total > divisor {
-			divisor = total
-		}
+		totalStalled = 0
 		if muxStalled > 0 {
-			totalStalled = uint64(muxStalled) + qStalled
-		} else {
-			totalStalled = qStalled
+			totalStalled = uint64(muxStalled)
 		}
 	}
 	avail := eff
@@ -541,9 +533,6 @@ func (m *mux) close() {
 		if m.lastStalled != 0 {
 			manager.stalledBytes.Add(-m.lastStalled)
 			m.lastStalled = 0
-		}
-		if manager.quicBudget != nil {
-			manager.quicBudget.SetExternal(manager.consumingStreams.Load(), manager.stalledBytes.Load())
 		}
 	}
 	for _, s := range m.streams {

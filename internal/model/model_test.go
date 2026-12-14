@@ -168,7 +168,7 @@ func TestTCPProxyRequiresReliableEdges(t *testing.T) {
 		}
 	}
 	for i := range n.Edges {
-		n.Edges[i].Transports = []model.Transport{model.TCP, model.QUIC, model.WS, model.WSS}
+		n.Edges[i].Transports = []model.Transport{model.TCP, model.WS, model.WSS}
 	}
 	if err := s.Validate(); err != nil {
 		t.Fatal(err)

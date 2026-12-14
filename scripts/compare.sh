@@ -61,7 +61,7 @@ for i in $(seq 100); do [ "$(state | jq '[.agents[] | select(.name=="a" or .name
 AID=$(state | jq -r '.agents[] | select(.name=="a") | .id'); BID=$(state | jq -r '.agents[] | select(.name=="b") | .id')
 for pair in "$AID 10.250.0.11" "$BID 10.250.0.12"; do
   set -- $pair
-  call PATCH /api/v1/agents/$1 "{\"manual_endpoints\":[{\"id\":\"$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')\",\"transport\":\"quic\",\"url\":\"quic://$2:24752\",\"source\":\"manual\"},{\"id\":\"$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')\",\"transport\":\"ws\",\"url\":\"ws://$2:24752/gn\",\"source\":\"manual\"}]}" >/dev/null
+  call PATCH /api/v1/agents/$1 "{\"manual_endpoints\":[{\"id\":\"$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')\",\"transport\":\"ws\",\"url\":\"ws://$2:24752/gn\",\"source\":\"manual\"}]}" >/dev/null
 done
 PROXY=""
 if [ "$FLAVOR" = new ]; then

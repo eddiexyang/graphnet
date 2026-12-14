@@ -2,8 +2,8 @@ import ipaddr from 'ipaddr.js'
 import { equal } from './equal'
 import { effectiveEdges, pruneGroups, type FullMeshGroup, type GroupLink } from './groups'
 export { equal }
-export type Transport = 'udp' | 'tcp' | 'quic' | 'ws' | 'wss'
-export const transports: Transport[] = ['udp', 'tcp', 'quic', 'ws', 'wss']
+export type Transport = 'udp' | 'tcp' | 'ws' | 'wss'
+export const transports: Transport[] = ['udp', 'tcp', 'ws', 'wss']
 export type Endpoint = {
   id: string
   transport: Transport
@@ -112,7 +112,7 @@ export type Link = {
   reason?: { code: string; detail?: string }
   since?: string
   flaps?: number
-  mtu_errors?: { message_size?: number; datagram_too_large?: number; last?: string }
+  mtu_errors?: { message_size?: number; last?: string }
   received?: string
   // accepted marks the end that accepted the Link, which samples RTT only
   // rarely; the dialing end's RTT is current.

@@ -6,8 +6,8 @@ import (
 )
 
 // Hop is one stream of a resumable connection's chain between two Nodes. The
-// edge package implements it over mux frames and over native QUIC streams;
-// streamproxy runs connections over it.
+// edge package implements it over mux frames; streamproxy runs connections
+// over it.
 type Hop interface {
 	io.ReadWriteCloser
 	CloseWrite() error

@@ -67,14 +67,6 @@ func TestControlMessagesRoundTrip(t *testing.T) {
 		t.Fatal("an oversized path parsed")
 	}
 
-	for _, want := range []HopDelivered{{Stream: 1, Consumed: 2, Delivered: 3}, {Stream: 4, Consumed: 5, Delivered: 5, FinConsumed: true, Explicit: true}} {
-		got, err := ParseHopDelivered(AppendHopDelivered(nil, want))
-		if err != nil || got != want {
-			t.Fatal("hop delivered", got, err)
-		}
-		mutations(t, AppendHopDelivered(nil, want), func(b []byte) error { _, err := ParseHopDelivered(b); return err })
-	}
-
 	if got := AppendMuxAck(nil, 1, MuxAckFields{Relay: true}); len(got) != MuxSessionAckSize {
 		t.Fatal("session ack size", len(got))
 	}

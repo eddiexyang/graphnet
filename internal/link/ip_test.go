@@ -234,7 +234,7 @@ func TestEveryLinkCarriesTCPPackets(t *testing.T) {
 	tcp[0], tcp[9] = 0x45, 6
 	udp := bytes.Clone(tcp)
 	udp[9] = 17
-	for _, transport := range []model.Transport{model.TCP, model.WS, model.QUIC, model.UDP} {
+	for _, transport := range []model.Transport{model.TCP, model.WS, model.UDP} {
 		l := &Link{ctx: context.Background(), info: Info{Transport: transport}, dataReady: make(chan struct{}, 1)}
 		l.dataGeneration.Store(1)
 		if err := l.SendBatch(context.Background(), [][]byte{testFrame(t, tcp), testFrame(t, udp)}); err != nil {

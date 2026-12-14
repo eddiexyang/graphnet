@@ -34,10 +34,6 @@ var sameLayer = map[[2]string]bool{
 	{"internal/linkstate", "internal/routing"}: true,
 }
 
-// quic is a copy of quic-go: checked like a third-party module, not as
-// GraphNet code.
-const quic = "internal/quic"
-
 // The domain model may be used from layer 3 up, and by the control plane.
 const model = "internal/model"
 
@@ -68,9 +64,6 @@ func load(t *testing.T) map[string]*pkg {
 	fset := token.NewFileSet()
 	for _, top := range []string{"internal", "client", "cmd"} {
 		err := filepath.WalkDir(filepath.Join(root, top), func(path string, d os.DirEntry, err error) error {
-			if err == nil && d.IsDir() && path == filepath.Join(root, quic) {
-				return filepath.SkipDir
-			}
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return err
 			}
@@ -88,7 +81,7 @@ func load(t *testing.T) map[string]*pkg {
 			p.files[path] = f
 			for _, spec := range f.Imports {
 				imp, _ := strconv.Unquote(spec.Path.Value)
-				if strings.HasPrefix(imp, module) && !strings.HasPrefix(imp, module+quic) {
+				if strings.HasPrefix(imp, module) {
 					p.imports[strings.TrimPrefix(imp, module)] = true
 				}
 			}

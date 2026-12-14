@@ -13,8 +13,7 @@ const (
 	SchemaVersion = 3
 	DefaultPort   = 24752
 	// DefaultMTU fills a 1500-byte IPv4 underlay: an IPv4 and UDP header,
-	// 28 bytes, and 32 more for the largest per-packet carrier overhead,
-	// QUIC's.
+	// 28 bytes, and 32 more for a carrier's per-packet overhead.
 	DefaultMTU = 1500 - 28 - 32
 	// MinMTU is IPv6's minimum.
 	MinMTU       = 1280
@@ -27,16 +26,15 @@ const (
 type Transport string
 
 const (
-	UDP  Transport = "udp"
-	TCP  Transport = "tcp"
-	QUIC Transport = "quic"
-	WS   Transport = "ws"
-	WSS  Transport = "wss"
+	UDP Transport = "udp"
+	TCP Transport = "tcp"
+	WS  Transport = "ws"
+	WSS Transport = "wss"
 )
 
 func (t Transport) Valid() bool {
 	switch t {
-	case UDP, TCP, QUIC, WS, WSS:
+	case UDP, TCP, WS, WSS:
 		return true
 	}
 	return false

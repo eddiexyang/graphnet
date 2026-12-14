@@ -101,27 +101,6 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 	return nil
 }
 
-// SendEarly sends overlay frames as a Link would, on a dialed QUIC
-// connection whose handshake has not completed: they go in 0-RTT packets.
-// It takes the frames' buffers.
-func SendEarly(ctx context.Context, q *carrier.QUIC, frames []*packetbuf.Buffer) error {
-	defer packetbuf.ReleaseAll(frames)
-	messages := make([][]byte, 0, len(frames))
-	for i, buffer := range frames {
-		frame := buffer.Data
-		if len(frame) <= wire.OverlayHeaderSize || len(frame) > wire.MaxOverlayFrame {
-			return errors.New("invalid overlay frame size")
-		}
-		if wire.OverlayKind(frame) == wire.OverlayIP {
-			frames[i] = ipFrame(frame, frames, i)
-			messages = append(messages, frames[i].Data)
-			continue
-		}
-		messages = append(messages, wire.AppendData(nil, frame))
-	}
-	return q.SendBatch(ctx, messages)
-}
-
 // ipFrame replaces the packet header with the two-byte IP message prefix, in
 // place for an owned buffer.
 func ipFrame(frame []byte, owners []*packetbuf.Buffer, i int) *packetbuf.Buffer {
@@ -138,7 +117,7 @@ func ipFrame(frame []byte, owners []*packetbuf.Buffer, i int) *packetbuf.Buffer 
 }
 
 func (l *Link) tcpBacked() bool {
-	return l.info.Transport == model.TCP || l.info.Transport == model.QUIC || l.info.Transport == model.WS || l.info.Transport == model.WSS
+	return l.info.Transport == model.TCP || l.info.Transport == model.WS || l.info.Transport == model.WSS
 }
 
 func (l *Link) notifyData() {
@@ -187,13 +166,6 @@ func (l *Link) writeLoop() {
 		}
 		if count == 0 {
 			select {
-			case <-l.hopAckWake:
-				count = l.pullHopAcks(messages[:limit])
-			default:
-			}
-		}
-		if count == 0 {
-			select {
 			case messages[0] = <-l.linkStateOut:
 				count = 1
 			default:
@@ -212,8 +184,6 @@ func (l *Link) writeLoop() {
 				return
 			case messages[0] = <-l.control:
 				count = 1
-			case <-l.hopAckWake:
-				count = l.pullHopAcks(messages[:limit])
 			case messages[0] = <-l.linkStateOut:
 				count = 1
 			case <-l.streamWake:

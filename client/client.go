@@ -46,12 +46,8 @@ type Config struct {
 	Control func(network, address string, c syscall.RawConn) error
 	Lookup  func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	Logger  *slog.Logger
-	// QUICStreamReceiveWindow caps a QUIC Link per-stream receive window. Zero defaults to 32 MiB.
-	QUICStreamReceiveWindow uint64
-	// QUICConnectionReceiveWindow caps a QUIC Link connection receive window. Zero defaults to 48 MiB.
-	QUICConnectionReceiveWindow uint64
-	// StreamReceiveWindow caps the mux stream receive window when a Link does not
-	// expose a kernel socket receive buffer (such as QUIC). Zero defaults to 32 MiB.
+	// StreamReceiveWindow caps a stream's receive window. Zero defaults to
+	// 32 MiB.
 	StreamReceiveWindow uint64
 	// StateFile, when set, keeps the last controller configuration in this
 	// file. It is applied only if no controller can be reached when the node
@@ -60,8 +56,7 @@ type Config struct {
 	// is skipped with a warning. State is keyed by a hash of PrivateKey,
 	// Server, ServerTransport, CA and GatewayCA: state written under any other
 	// value is not loaded, and is replaced once the controller accepts the
-	// node's registration. Beside it, StateFile + ".quic-reset-key" keeps the
-	// key of QUIC stateless resets.
+	// node's registration.
 	StateFile string
 }
 
@@ -165,20 +160,11 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	c.ctx, c.cancel = context.WithCancel(sockets.With(context.WithoutCancel(ctx), sockets.Hooks{Control: cfg.Control, Lookup: cfg.Lookup}))
 	var control *agentcontrolsync.Client
-	var resetKey [32]byte
-	if cfg.StateFile != "" {
-		if resetKey, err = agent.LoadQUICResetKey(cfg.StateFile + ".quic-reset-key"); err != nil {
-			cfg.Logger.Warn("graphnet QUIC reset key not kept", "error", err)
-		}
-	}
 	c.runtime, err = agent.NewDataPlane(c.ctx, cfg.PrivateKey, agent.DataPlaneOptions{
-		QUICResetKey:                resetKey,
-		TunnelFactory:               c.newStack,
-		Embedded:                    true,
-		QUICStreamReceiveWindow:     cfg.QUICStreamReceiveWindow,
-		QUICConnectionReceiveWindow: cfg.QUICConnectionReceiveWindow,
-		StreamReceiveWindow:         cfg.StreamReceiveWindow,
-		Logger:                      cfg.Logger,
+		TunnelFactory:       c.newStack,
+		Embedded:            true,
+		StreamReceiveWindow: cfg.StreamReceiveWindow,
+		Logger:              cfg.Logger,
 		Endpoints: func(endpoints []model.Endpoint) error {
 			if control == nil {
 				return nil
@@ -319,15 +305,6 @@ func (c *Client) ListenUDP(ctx context.Context, destination netip.Addr) (net.Pac
 		return nil, err
 	}
 	return conn, nil
-}
-
-// NetworkChanged tells the node the device changed networks, as from Wi-Fi
-// to cellular: its QUIC Links move to the new network at once instead of
-// waiting for their health checks.
-func (c *Client) NetworkChanged() {
-	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
-	defer cancel()
-	c.runtime.NetworkChanged(ctx)
 }
 
 // Close disconnects the node and releases its state.

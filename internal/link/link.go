@@ -64,11 +64,6 @@ type Options struct {
 	Accepted bool
 	// Streams carries byte streams on a TCP-backed Link.
 	Streams StreamHandler
-	// QUICStreams carries per-hop byte streams and packets on native QUIC
-	// streams instead of stream 0.
-	QUICStreams       bool
-	QUICStreamHandler QUICStreamHandler
-	Substreams        *SubstreamProvider
 	// LinkState carries link-state advertisements; any carrier may.
 	LinkState LinkStateHandler
 	// SizeProbe holds the Link back from traffic until a full-size probe is
@@ -187,11 +182,6 @@ type Link struct {
 	sent, lost      uint64
 	rx, tx, dropped atomic.Uint64
 	streamsReady    atomic.Bool
-	quicStreams     atomic.Bool
-	hopAckMu        sync.Mutex
-	hopAcks         map[uint64]hopAckEntry
-	hopAckOrder     []uint64
-	hopAckWake      chan struct{}
 	streamWake      chan struct{}
 	linkStateReady  atomic.Bool
 	linkStateOut    chan []byte
@@ -229,14 +219,10 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	l := &Link{channel: channel, info: info, options: options, headers: headers, ctx: ctx, cancel: cancel, done: make(chan struct{}), dataReady: make(chan struct{}, 1), retime: make(chan struct{}, 1), selection: make(chan Selection, 8), control: make(chan []byte, 16), ownedPackets: packetbuf.NewQueue(queueSize), pending: map[uint64]time.Time{}, started: time.Now()}
 	l.retirements = make(chan Retirement, 8)
 	l.streamWake = make(chan struct{}, 1)
-	l.hopAckWake = make(chan struct{}, 1)
 	l.linkStateOut = make(chan []byte, linkStateQueue)
 	l.dataGeneration.Store(1)
 	l.initSizeProbe()
-	if options.QUICStreams && l.info.Transport == model.QUIC && options.Substreams != nil && options.QUICStreamHandler != nil {
-		l.quicStreams.Store(true)
-		l.streamsReady.Store(true)
-	} else if options.Streams != nil && l.tcpBacked() {
+	if options.Streams != nil && l.tcpBacked() {
 		l.streamsReady.Store(true)
 	}
 	l.linkStateReady.Store(options.LinkState != nil)
@@ -248,11 +234,7 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	go l.readLoop()
 	go l.writeLoop()
 	go l.healthLoop()
-	if l.quicStreams.Load() {
-		l.wg.Add(1)
-		go l.acceptSubstreamsLoop()
-		options.QUICStreamHandler.QUICStreamsReady(l)
-	} else if l.streamsReady.Load() {
+	if l.streamsReady.Load() {
 		options.Streams.StreamsReady(l)
 	}
 	if l.linkStateReady.Load() {
@@ -419,14 +401,5 @@ func (l *Link) mtuErrors() model.MTUErrors {
 		return model.MTUErrors{}
 	}
 	m := r.MTUErrors()
-	return model.MTUErrors{MessageSize: m.MessageSize, DatagramTooLarge: m.DatagramTooLarge, Last: m.Last}
-}
-
-// Migrate moves a QUIC Link this side dialed to a fresh socket, as when the
-// device changed networks; it leaves other Links as they are.
-func (l *Link) Migrate(ctx context.Context) error {
-	if c, ok := l.channel.(*NoiseChannel); ok && l.info.Transport == model.QUIC && !l.options.Accepted {
-		return c.Migrate(ctx)
-	}
-	return nil
+	return model.MTUErrors{MessageSize: m.MessageSize, Last: m.Last}
 }

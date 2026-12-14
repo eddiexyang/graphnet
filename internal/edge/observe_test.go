@@ -113,7 +113,7 @@ func waitUntil(t *testing.T, what string, ok func() bool) {
 // A Link up on both ends reports itself selected with when it was, and
 // records its coming up and being selected.
 func TestReportStatesAndEvents(t *testing.T) {
-	for i, transport := range []model.Transport{model.UDP, model.TCP, model.QUIC} {
+	for i, transport := range []model.Transport{model.UDP, model.TCP, model.WS} {
 		t.Run(string(transport), func(t *testing.T) {
 			a, b, ra, rb := observedPair(t, byte(40+4*i), transport, nil, false)
 			for _, m := range []*edge.Manager{a, b} {
@@ -150,9 +150,7 @@ func TestHandshakeFailuresByReason(t *testing.T) {
 		reason    string
 	}{
 		{"unknown peer", model.TCP, nil, true, "unknown_peer"},
-		{"unknown peer on QUIC", model.QUIC, nil, true, "unknown_peer"},
 		{"key exchange", model.TCP, func(n *model.NetworkConfig) { n.KeyExchange = model.KEXX25519MLKEM768 }, false, "kex_mismatch"},
-		{"key exchange on QUIC", model.QUIC, func(n *model.NetworkConfig) { n.KeyExchange = model.KEXX25519MLKEM768 }, false, "kex_mismatch"},
 		{"suite", model.UDP, func(n *model.NetworkConfig) { n.Cipher = model.AES256GCM }, false, "suite_mismatch"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

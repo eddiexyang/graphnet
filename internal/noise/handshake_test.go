@@ -227,9 +227,9 @@ func TestCounterReconstruction(t *testing.T) {
 
 // Message 2 read in parts fails until whole, then succeeds.
 func TestReadMessage2Retry(t *testing.T) {
-	i := initiator(t, AESGCM, X25519MLKEM768, QUIC)
+	i := initiator(t, AESGCM, X25519MLKEM768, TCP)
 	msg1, _ := i.Message1()
-	msg2, rr, err := Respond(responderKey, AESGCM, QUIC, msg1, nil, accept(X25519MLKEM768))
+	msg2, rr, err := Respond(responderKey, AESGCM, TCP, msg1, nil, accept(X25519MLKEM768))
 	if err != nil {
 		t.Fatal(err)
 	}

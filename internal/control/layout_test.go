@@ -37,7 +37,7 @@ func TestPutNetworkAutoPlacesNewGroupNode(t *testing.T) {
 		ID:         testutil.ID(90),
 		Name:       "Clients",
 		Members:    []model.ID{n.Nodes[0].ID, n.Nodes[1].ID},
-		Transports: []model.Transport{model.QUIC, model.TCP},
+		Transports: []model.Transport{model.WS, model.TCP},
 		Methods:    model.ConnectionMethods{IPv4Direct: true},
 	}}
 	cur, _ := db.Read()

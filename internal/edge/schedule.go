@@ -20,7 +20,6 @@ func (g *Edge) schedule() {
 		g.retireSessions()
 		g.drain()
 		g.mux.maintain()
-		g.maintainQUICStreams()
 		cfg := g.policy.Load()
 		candidates := g.candidates(cfg, true)
 		valid := map[string]bool{}

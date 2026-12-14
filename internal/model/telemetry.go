@@ -88,18 +88,17 @@ const (
 	ReasonDuplicate                  = "duplicate"
 )
 
-// MTUErrors counts a Link's messages too large for the path: refused by the
-// kernel (EMSGSIZE), and QUIC datagrams too large for a packet. Packets over
+// MTUErrors counts a Link's messages too large for the path, which the
+// kernel refused (EMSGSIZE). Packets over
 // the network's MTU are dropped before a Link is chosen; the Agent counts
 // them as mtu_dropped.
 type MTUErrors struct {
-	MessageSize      uint64    `json:"message_size,omitempty"`
-	DatagramTooLarge uint64    `json:"datagram_too_large,omitempty"`
-	Last             time.Time `json:"last,omitzero"`
+	MessageSize uint64    `json:"message_size,omitempty"`
+	Last        time.Time `json:"last,omitzero"`
 }
 
-// Total is the number of MTU errors of every kind.
-func (m MTUErrors) Total() uint64 { return m.MessageSize + m.DatagramTooLarge }
+// Total is the number of MTU errors.
+func (m MTUErrors) Total() uint64 { return m.MessageSize }
 
 // AgentEvent is one entry of an Agent's event log, numbered by Seq from the
 // Agent's start.

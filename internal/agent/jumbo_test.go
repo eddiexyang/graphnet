@@ -14,8 +14,8 @@ import (
 // every carrier and every mix of them, unchanged; each hop rebuilds the
 // overlay header from the packet.
 func TestJumboPacketsEveryCarrier(t *testing.T) {
-	carriers := []model.Transport{model.UDP, model.TCP, model.WS, model.QUIC}
-	pairs := [][2]model.Transport{{model.TCP, model.TCP}, {model.WS, model.WS}, {model.UDP, model.UDP}, {model.QUIC, model.QUIC}, {model.TCP, model.UDP}, {model.QUIC, model.WS}}
+	carriers := []model.Transport{model.UDP, model.TCP, model.WS}
+	pairs := [][2]model.Transport{{model.TCP, model.TCP}, {model.WS, model.WS}, {model.UDP, model.UDP}, {model.TCP, model.UDP}, {model.UDP, model.WS}}
 	for _, pair := range pairs {
 		t.Run(fmt.Sprintf("%s-%s", pair[0], pair[1]), func(t *testing.T) {
 			agents, devices, state := graphAgents(t, pair[0], streamOptions{}, 3, 2, func(s *model.State) {

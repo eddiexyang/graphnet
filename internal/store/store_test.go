@@ -1,8 +1,11 @@
 package store_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,4 +119,74 @@ func TestOpenMovesPreviousBucket(t *testing.T) {
 	if err != nil || got.Revision != want.Revision || len(got.Networks) != len(want.Networks) {
 		t.Fatalf("moved state %d networks at revision %d, want %d at %d: %v", len(got.Networks), got.Revision, len(want.Networks), want.Revision, err)
 	}
+}
+
+// A state stored while GraphNet carried QUIC opens without it: its endpoints
+// are gone, an Edge that allowed it alone takes its Network's default
+// transports, and one that allowed others keeps those. The next update
+// stores the state so.
+func TestStoredQUICIsDropped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	state := testutil.Topology()
+	state.Revision = 4
+	agent := &state.Agents[0]
+	agent.Endpoints = append(agent.Endpoints, model.Endpoint{ID: testutil.ID(90), Transport: "quic", URL: "quic://192.0.2.1:24752", Source: model.Manual})
+	edges := state.Networks[0].Edges
+	edges[0].Transports = []model.Transport{"quic"}
+	edges[1].Transports = []model.Transport{"quic", model.TCP}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := bolt.Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucket([]byte("graphnet"))
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte("state"), raw)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range got.Agents[0].Endpoints {
+		if e.Transport == "quic" {
+			t.Fatal("a QUIC endpoint is left")
+		}
+	}
+	if len(got.Agents[0].Endpoints) != 1 {
+		t.Fatalf("endpoints %+v", got.Agents[0].Endpoints)
+	}
+	n := got.Networks[0]
+	if !slices.Equal(n.Edges[0].Transports, n.DefaultTransports()) || !slices.Equal(n.Edges[1].Transports, []model.Transport{model.TCP}) {
+		t.Fatalf("transports %v and %v", n.Edges[0].Transports, n.Edges[1].Transports)
+	}
+	if _, err := s.Update(got.Revision, func(*model.State) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	db, err = bolt.Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.View(func(tx *bolt.Tx) error {
+		if stored := tx.Bucket([]byte("graphnet")).Get([]byte("state")); bytes.Contains(stored, []byte("quic")) {
+			t.Fatalf("the update stored QUIC: %s", stored)
+		}
+		return nil
+	})
 }

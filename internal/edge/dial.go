@@ -76,23 +76,6 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshakin
 			return nil, linkSetup{}, err
 		}
 		raw = conn
-	} else if candidate.Endpoint.Transport == model.QUIC {
-		// QUIC connects and handshakes in one.
-		handshaking.Store(true)
-		conn, err := g.manager.quic.DialAt(ctx, parsed, candidate.Family, target, carrier.QUICDial{Peer: cfg.peer.PublicKey, Suite: noiseSuite(cfg.cipher), KEX: noiseKEX(cfg.keyExchange), MTU: cfg.mtu})
-		if err != nil {
-			return nil, linkSetup{}, err
-		}
-		if conn.Early() {
-			// Packets for the peer go in 0-RTT while the handshake runs,
-			// and on this connection until the Edge has an active Link.
-			g.early.Store(conn)
-			if err := conn.AwaitHandshake(ctx); err != nil {
-				conn.Close()
-				return nil, linkSetup{}, err
-			}
-		}
-		raw = conn
 	} else {
 		if !target.IsValid() {
 			target, err = netip.ParseAddr(parsed.Hostname())
@@ -114,10 +97,8 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshakin
 		raw = conn
 	}
 	handshaking.Store(true)
-	var channel *link.NoiseChannel
-	if q, ok := raw.(*carrier.QUIC); ok {
-		channel = link.QUICChannel(q)
-	} else if channel, err = link.DialChannel(ctx, raw, link.DialConfig{Identity: g.manager.identity, Peer: cfg.peer.PublicKey, Suite: noiseSuite(cfg.cipher), KEX: noiseKEX(cfg.keyExchange), Carrier: noiseCarrier(candidate.Endpoint.Transport)}); err != nil {
+	channel, err := link.DialChannel(ctx, raw, link.DialConfig{Identity: g.manager.identity, Peer: cfg.peer.PublicKey, Suite: noiseSuite(cfg.cipher), KEX: noiseKEX(cfg.keyExchange), Carrier: noiseCarrier(candidate.Endpoint.Transport)})
+	if err != nil {
 		return nil, linkSetup{}, err
 	}
 	heartbeat, _ := linkTiming(cfg.failover, linkSetup{})

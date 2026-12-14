@@ -36,9 +36,6 @@ const (
 	// with the same bytes.
 	MsgSizeProbe      = 0x12
 	MsgSizeProbeReply = 0x13
-	// MsgHopDelivered is [kind][flags][stream ID 8][consumed 8][delivered 8],
-	// sent on QUIC stream 0 for a hop stream.
-	MsgHopDelivered = 0x1A
 	// MsgCredit is [kind][limit 8]: the peer may send sealed bytes up to limit.
 	MsgCredit = 0x1B
 	// MsgClose is [kind][reason].
@@ -47,28 +44,15 @@ const (
 
 // Fixed Link message sizes, kind byte included.
 const (
-	PingSize         = 17
-	PongSize         = 9
-	SelectionSize    = 25
-	RetireSize       = 33
-	HopDeliveredSize = 26
-	HelloAckSize     = 2
-	CreditSize       = 9
-	CloseSize        = 2
+	PingSize      = 17
+	PongSize      = 9
+	SelectionSize = 25
+	RetireSize    = 33
+	HelloAckSize  = 2
+	CreditSize    = 9
+	CloseSize     = 2
 	// MaxPathSize bounds a path message's observed address.
 	MaxPathSize = 130
-)
-
-// MsgHopDelivered flags.
-const (
-	HopFlagFin      = 1 << 0
-	HopFlagExplicit = 1 << 1
-)
-
-// Record kinds on a QUIC hop stream: data, and FIN with one flags byte.
-const (
-	RecordHopData = 10
-	RecordHopFin  = 11
 )
 
 // Before HELLO_ACK, neither side sends another message. CREDIT and CLOSE

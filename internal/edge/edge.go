@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
@@ -14,31 +13,25 @@ import (
 
 type Edge struct {
 	mux               *mux
-	qmu               sync.Mutex
-	qlinks            map[*link.Link]map[uint64]*qhopStream
-	qclosed           bool
 	extensionInflight int
 	extensionStart    time.Time
 	manager           *Manager
 	policy            atomic.Pointer[policy]
 	selector          *link.Selector
-	// early is a QUIC connection this side dialed that carries packets in
-	// 0-RTT and then 1-RTT datagrams until the Edge has an active Link.
-	early          atomic.Pointer[carrier.QUIC]
-	ctx            context.Context
-	cancel         context.CancelFunc
-	wake           chan struct{}
-	mu             sync.Mutex
-	links          map[string]*link.Link
-	linkCandidates map[string]link.Candidate
-	linkSetups     map[string]linkSetup
-	attempts       map[string]*attempt
-	retained       map[string]link.Candidate
-	suppressed     map[string]string
-	retiring       map[string]*retirement
-	draining       map[string]time.Time // disallowed Links kept until replaced
-	keepers        map[link.Path]string
-	wg             sync.WaitGroup
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wake              chan struct{}
+	mu                sync.Mutex
+	links             map[string]*link.Link
+	linkCandidates    map[string]link.Candidate
+	linkSetups        map[string]linkSetup
+	attempts          map[string]*attempt
+	retained          map[string]link.Candidate
+	suppressed        map[string]string
+	retiring          map[string]*retirement
+	draining          map[string]time.Time // disallowed Links kept until replaced
+	keepers           map[link.Path]string
+	wg                sync.WaitGroup
 	// observed holds when each reported Link entered its state and when
 	// each candidate went up or down; observedMu guards it.
 	observedMu sync.Mutex
@@ -70,7 +63,6 @@ func (m *Manager) newEdge(cfg *policy) *Edge {
 	return g
 }
 func (g *Edge) close() {
-	g.closeQUICStreams()
 	g.mux.close()
 	g.cancel()
 	g.mu.Lock()
@@ -143,19 +135,6 @@ func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, se
 	streams := g.manager.streamsEnabled() && streamTransport(t)
 	if streams {
 		options.Streams = g.mux
-	}
-	if streams && t == model.QUIC && channel.SupportsSubstreams() {
-		options.QUICStreams = true
-		options.QUICStreamHandler = g
-		options.Substreams = &link.SubstreamProvider{
-			Open: func(ctx context.Context, urgency int8, incremental bool) (link.Substream, error) {
-				return channel.OpenSubstream(ctx, urgency, incremental)
-			},
-			Accept: func(ctx context.Context) (link.Substream, error) {
-				return channel.AcceptSubstream(ctx)
-			},
-			ErrorCode: link.SubstreamErrorCode,
-		}
 	}
 	if g.manager.linkStateHandler() != nil {
 		options.LinkState = g

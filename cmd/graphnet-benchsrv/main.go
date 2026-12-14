@@ -172,7 +172,7 @@ func benchState() model.State {
 func main() {
 	dir := flag.String("dir", ".", "working directory")
 	infoOut := flag.String("out", "", "json info output file")
-	transportKind := flag.String("transport", "mixed", "mixed, quic, or tcp")
+	transportKind := flag.String("transport", "mixed", "mixed, ws, or tcp")
 	flag.Parse()
 
 	if err := os.MkdirAll(*dir, 0755); err != nil {
@@ -212,14 +212,14 @@ func main() {
 		}
 		state.Agents[i].ListenPort = p
 		state.Agents[i].Endpoints = []model.Endpoint{
-			{ID: id(30 + i*2), Transport: model.QUIC, Source: model.Manual, URL: fmt.Sprintf("quic://127.0.0.1:%d", p)},
+			{ID: id(30 + i*2), Transport: model.WS, Source: model.Manual, URL: fmt.Sprintf("ws://127.0.0.1:%d", p)},
 			{ID: id(31 + i*2), Transport: model.TCP, Source: model.Manual, URL: fmt.Sprintf("tcp://127.0.0.1:%d", p)},
 		}
 	}
 
 	var targetAddrs []string
 	switch mode {
-	case "quic", "tcp":
+	case "ws", "tcp":
 		tr := model.Transport(mode)
 		n.Edges = []model.Edge{
 			{ID: id(40), A: id(20), B: id(21), Weight: 20, Enabled: true, Transports: []model.Transport{tr}, Methods: model.ConnectionMethods{IPv4Direct: true}},
@@ -228,11 +228,11 @@ func main() {
 		}
 		targetAddrs = []string{fmt.Sprintf("%s:8080", n.Nodes[0].Address.String())}
 	default:
-		// Mixed topology: Client D reaches Node A over QUIC and Node C over TCP concurrently.
+		// Mixed topology: Client D reaches Node A over WebSocket and Node C over TCP concurrently.
 		n.Edges = []model.Edge{
 			{ID: id(40), A: id(20), B: id(21), Weight: 20, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{IPv4Direct: true}},
 			{ID: id(41), A: id(21), B: id(22), Weight: 20, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{IPv4Direct: true}},
-			{ID: id(42), A: id(20), B: id(23), Weight: 1, Enabled: true, Transports: []model.Transport{model.QUIC}, Methods: model.ConnectionMethods{IPv4Direct: true}},
+			{ID: id(42), A: id(20), B: id(23), Weight: 1, Enabled: true, Transports: []model.Transport{model.WS}, Methods: model.ConnectionMethods{IPv4Direct: true}},
 			{ID: id(43), A: id(23), B: id(22), Weight: 1, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{IPv4Direct: true}},
 		}
 		targetAddrs = []string{

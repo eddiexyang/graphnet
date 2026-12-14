@@ -24,7 +24,7 @@ func (m *Manager) streamsEnabled() bool {
 
 // Streams need ordered, reliable delivery from the Link's transport.
 func streamTransport(t model.Transport) bool {
-	return t == model.TCP || t == model.QUIC || t == model.WS || t == model.WSS
+	return t == model.TCP || t == model.WS || t == model.WSS
 }
 
 // AwaitStreams waits until the Edge to remote can carry a new stream: while
@@ -37,7 +37,7 @@ func (m *Manager) AwaitStreams(ctx context.Context, network, remote model.ID) er
 	if g == nil {
 		return link.ErrUnavailable
 	}
-	for g.quicStreamLink() == nil && !g.mux.Available() {
+	for !g.mux.Available() {
 		if !g.hasLink() {
 			return link.ErrUnavailable
 		}
@@ -64,7 +64,7 @@ func (m *Manager) StreamsUp(network, remote model.ID) bool {
 	if g == nil {
 		return false
 	}
-	return g.quicStreamLink() != nil || g.mux.Available()
+	return g.mux.Available()
 }
 
 // OpenStream starts a stream on the Edge's current Link. It sends nothing until
@@ -75,9 +75,6 @@ func (m *Manager) OpenStream(ctx context.Context, network, remote model.ID) (hop
 	m.mu.Unlock()
 	if g == nil {
 		return nil, link.ErrUnavailable
-	}
-	if l := g.quicStreamLink(); l != nil {
-		return g.openQUICStream(ctx, l)
 	}
 	return g.mux.Open(ctx)
 }

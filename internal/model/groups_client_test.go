@@ -17,14 +17,14 @@ func TestEmptyAndSingleMemberGroupsAllowed(t *testing.T) {
 			ID:         testutil.ID(90),
 			Name:       "Clients",
 			Members:    nil,
-			Transports: []model.Transport{model.QUIC, model.TCP},
+			Transports: []model.Transport{model.WS, model.TCP},
 			Methods:    model.ConnectionMethods{IPv4Direct: true},
 		},
 		{
 			ID:         testutil.ID(91),
 			Name:       "Single",
 			Members:    []model.ID{n.Nodes[0].ID},
-			Transports: []model.Transport{model.QUIC},
+			Transports: []model.Transport{model.WS},
 			Methods:    model.ConnectionMethods{IPv4Direct: true},
 		},
 	}
@@ -35,7 +35,7 @@ func TestEmptyAndSingleMemberGroupsAllowed(t *testing.T) {
 			Group:       testutil.ID(91),
 			Weight:      10,
 			Enabled:     true,
-			Transports:  []model.Transport{model.QUIC},
+			Transports:  []model.Transport{model.WS},
 			Methods:     model.ConnectionMethods{IPv4Direct: true},
 		},
 	}
@@ -77,14 +77,14 @@ func TestClientGroupSkipsClientToClientEdges(t *testing.T) {
 			ID:         testutil.ID(93),
 			Name:       "Clients",
 			Members:    []model.ID{n.Nodes[2].ID, n.Nodes[3].ID, testutil.ID(51)},
-			Transports: []model.Transport{model.QUIC, model.TCP},
+			Transports: []model.Transport{model.WS, model.TCP},
 			Methods:    model.ConnectionMethods{IPv4Direct: true},
 		},
 		{
 			ID:         testutil.ID(94),
 			Name:       "Ingress",
 			Members:    []model.ID{n.Nodes[0].ID, n.Nodes[1].ID},
-			Transports: []model.Transport{model.QUIC, model.TCP},
+			Transports: []model.Transport{model.WS, model.TCP},
 			Methods:    model.ConnectionMethods{IPv4Direct: true},
 		},
 	}
@@ -95,7 +95,7 @@ func TestClientGroupSkipsClientToClientEdges(t *testing.T) {
 			Group:       testutil.ID(94),
 			Weight:      10,
 			Enabled:     true,
-			Transports:  []model.Transport{model.QUIC},
+			Transports:  []model.Transport{model.WS},
 			Methods:     model.ConnectionMethods{IPv4Direct: true},
 		},
 	}

@@ -15,7 +15,6 @@ import (
 //	PATH            [MsgPath][ack 0|1][observed address]
 //	RETIRE(D)       [MsgRetire|MsgRetired][Link ID 32]
 //	SIZEPROBE       [MsgSizeProbe|MsgSizeProbeReply][nonce 8][zeros], SizeProbeSize bytes
-//	HOP_DELIVERED   [MsgHopDelivered][flags][stream ID 8][consumed 8][delivered 8]
 //	IP              [MsgIP][hop limit][IP packet]
 //	DATA            [MsgData][overlay frame]
 //	LINKSTATE       [MsgLinkState][advertisement]
@@ -121,42 +120,6 @@ func ParseSizeProbe(raw []byte) (nonce uint64, reply bool, err error) {
 		return 0, false, errMessage
 	}
 	return binary.BigEndian.Uint64(raw[1:9]), raw[0] == MsgSizeProbeReply, nil
-}
-
-// HopDelivered reports what a QUIC hop stream's far end consumed and, on a
-// relay, delivered.
-type HopDelivered struct {
-	Stream, Consumed, Delivered uint64
-	// FinConsumed: the reader took the stream's FIN. Explicit: Delivered is
-	// a relay's report, not implied by Consumed.
-	FinConsumed, Explicit bool
-}
-
-func AppendHopDelivered(dst []byte, h HopDelivered) []byte {
-	var flags byte
-	if h.FinConsumed {
-		flags |= HopFlagFin
-	}
-	if h.Explicit {
-		flags |= HopFlagExplicit
-	}
-	dst = append(dst, MsgHopDelivered, flags)
-	dst = binary.BigEndian.AppendUint64(dst, h.Stream)
-	dst = binary.BigEndian.AppendUint64(dst, h.Consumed)
-	return binary.BigEndian.AppendUint64(dst, h.Delivered)
-}
-
-func ParseHopDelivered(raw []byte) (HopDelivered, error) {
-	if len(raw) != HopDeliveredSize || raw[0] != MsgHopDelivered {
-		return HopDelivered{}, errMessage
-	}
-	return HopDelivered{
-		Stream:      binary.BigEndian.Uint64(raw[2:10]),
-		Consumed:    binary.BigEndian.Uint64(raw[10:18]),
-		Delivered:   binary.BigEndian.Uint64(raw[18:26]),
-		FinConsumed: raw[1]&HopFlagFin != 0,
-		Explicit:    raw[1]&HopFlagExplicit != 0,
-	}, nil
 }
 
 // AppendIP writes an IP message; the receiver rebuilds the overlay header.

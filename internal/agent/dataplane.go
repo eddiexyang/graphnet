@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/edge"
 	"github.com/eddiexyang/graphnet/internal/eventlog"
 	"github.com/eddiexyang/graphnet/internal/forwarding"
@@ -39,15 +37,8 @@ type DataPlaneOptions struct {
 	// host gateway rules and listens on an ephemeral port instead of the
 	// configured one.
 	Embedded bool
-	// QUICStreamReceiveWindow caps a QUIC Link per-stream receive window (0 = 32 MiB).
-	QUICStreamReceiveWindow uint64
-	// QUICConnectionReceiveWindow caps a QUIC Link connection receive window (0 = 48 MiB).
-	QUICConnectionReceiveWindow uint64
 	// StreamReceiveWindow caps a mux stream fallback receive window (0 = 32 MiB).
 	StreamReceiveWindow uint64
-	// QUICResetKey keys QUIC stateless resets; LoadQUICResetKey keeps one
-	// across restarts. A zero key is replaced by a random one.
-	QUICResetKey [32]byte
 }
 type runtimeState struct {
 	snapshot model.Snapshot
@@ -98,9 +89,6 @@ func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options D
 	}
 	if options.Logger == nil {
 		options.Logger = slog.Default()
-	}
-	if options.QUICResetKey == ([32]byte{}) {
-		rand.Read(options.QUICResetKey[:])
 	}
 	ctx, cancel := context.WithCancel(parent)
 	runtime := &DataPlane{identity: append(ed25519.PrivateKey{}, identity...), options: options, ctx: ctx, cancel: cancel, discoveryWake: make(chan struct{}, 1), repairWake: make(chan struct{}, 1), events: eventlog.New()}
@@ -218,11 +206,6 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 			port = 0
 		}
 		next.edges, err = edge.New(r.ctx, r.identity, r.options.BindHost, port, r.receiveBatch, headers{r}, edge.Options{
-			QUIC: carrier.QUICOptions{
-				MaxStreamReceiveWindow:     r.options.QUICStreamReceiveWindow,
-				MaxConnectionReceiveWindow: r.options.QUICConnectionReceiveWindow,
-			},
-			QUICResetKey: r.options.QUICResetKey,
 			Record:       r.events.Add,
 			StreamWindow: r.options.StreamReceiveWindow,
 		})
@@ -376,14 +359,6 @@ func (r *DataPlane) SendIP(ctx context.Context, network model.ID, raw []byte) er
 		return ErrNotConfigured
 	}
 	return state.router.FromTunnel(ctx, network, raw)
-}
-
-// NetworkChanged moves the QUIC Links this side dialed to fresh sockets, as
-// when the device changed networks.
-func (r *DataPlane) NetworkChanged(ctx context.Context) {
-	if state := r.state.Load(); state != nil {
-		state.edges.NetworkChanged(ctx)
-	}
 }
 
 func (r *DataPlane) Report() []model.LinkStatus {

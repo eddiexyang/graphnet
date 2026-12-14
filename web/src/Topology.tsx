@@ -2041,7 +2041,7 @@ function TCPProxyField({ network, change }: { network: Network; change: (n: Netw
       </label>
       {blocking.length > 0 && (
         <small>
-          Needs every Edge to allow only TCP, QUIC, WS or WSS. These allow UDP:{' '}
+          Needs every Edge to allow only TCP, WS or WSS. These allow UDP:{' '}
           {blocking.map((e) => `${name(e.a)}–${name(e.b)} (${e.transports.join(', ')})`).join('; ')}
         </small>
       )}

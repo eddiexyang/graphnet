@@ -11,7 +11,7 @@ import (
 )
 
 func TestTCPBacklogOwnershipAndDrain(t *testing.T) {
-	for _, kind := range []model.Transport{model.TCP, model.QUIC, model.UDP} {
+	for _, kind := range []model.Transport{model.TCP, model.WS, model.UDP} {
 		t.Run(string(kind), func(t *testing.T) {
 			l := &Link{ctx: context.Background(), info: Info{Transport: kind}, dataReady: make(chan struct{}, 1)}
 			l.dataGeneration.Store(1)

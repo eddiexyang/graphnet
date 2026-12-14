@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
-	"github.com/eddiexyang/graphnet/internal/sockets"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -35,8 +34,8 @@ type initKey struct {
 }
 
 // UDP carries Links over one data socket per address family, as frames that
-// name their receiver by index. The same socket is used for STUN, QUIC and
-// hole punching; a NAT mapping must never be discovered on a different socket
+// name their receiver by index. The same socket is used for STUN and hole
+// punching; a NAT mapping must never be discovered on a different socket
 // than the one carrying peer traffic.
 type UDP struct {
 	sockets      []*net.UDPConn
@@ -45,17 +44,13 @@ type UDP struct {
 	writeMu      sync.Mutex
 	peers        map[uint32]*Datagram
 	inits        map[initKey]*Datagram
-	quic         *QUICHub
-	// hooks are those of the sockets, for the sockets a QUIC connection
-	// migrates to.
-	hooks       sockets.Hooks
-	pending     int // Datagrams whose Link has not completed its handshake.
-	accept      chan *Datagram
-	done        chan struct{}
-	closeOnce   sync.Once
-	wg          sync.WaitGroup
-	stunMu      sync.Mutex
-	stunPending map[[12]byte]*stunTransaction
+	pending      int // Datagrams whose Link has not completed its handshake.
+	accept       chan *Datagram
+	done         chan struct{}
+	closeOnce    sync.Once
+	wg           sync.WaitGroup
+	stunMu       sync.Mutex
+	stunPending  map[[12]byte]*stunTransaction
 }
 
 // Datagram is one Link's frames on the UDP socket, received under its own
@@ -76,19 +71,14 @@ type Datagram struct {
 	authenticated atomic.Bool
 }
 
-// ListenUDP shares each address family's data socket between Links, QUIC
-// and STUN. The sockets use the hooks of ctx.
+// ListenUDP shares each address family's data socket between Links and
+// STUN. The sockets use the hooks of ctx.
 func ListenUDP(ctx context.Context, address string) (*UDP, error) {
 	listened, err := listenUDPSockets(ctx, address)
 	if err != nil {
 		return nil, err
 	}
-	hub, err := newUDP(listened)
-	if err != nil {
-		return nil, err
-	}
-	hub.hooks = sockets.From(ctx)
-	return hub, nil
+	return newUDP(listened)
 }
 
 func newUDP(sockets []*net.UDPConn) (*UDP, error) {
@@ -133,12 +123,6 @@ func setUDPSocketBuffers(socket *net.UDPConn) {
 func (h *UDP) LocalAddr() net.Addr { return h.sockets[0].LocalAddr() }
 func (h *UDP) Close() error {
 	h.stop()
-	h.mu.Lock()
-	q := h.quic
-	h.mu.Unlock()
-	if q != nil {
-		q.close()
-	}
 	h.wg.Wait()
 	return nil
 }
@@ -274,12 +258,6 @@ func (h *UDP) receivePackets(socket *net.UDPConn, packets []udpPacket) {
 			continue
 		}
 		remote := netip.AddrPortFrom(p.remote.Addr().Unmap(), p.remote.Port())
-		if raw[0]&0x40 != 0 {
-			if h.quic != nil {
-				h.quic.sockets[socket].pass(raw, p.remote)
-			}
-			continue
-		}
 		var peer *Datagram
 		switch raw[0] {
 		case wire.UDPInit:

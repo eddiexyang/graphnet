@@ -68,7 +68,7 @@ for i in $(seq 100); do [ "$(state | jq '[.agents[] | select(.name=="a" or .name
 AID=$(state | jq -r '.agents[] | select(.name=="a") | .id'); BID=$(state | jq -r '.agents[] | select(.name=="b") | .id')
 for pair in "a $AID 10.250.0.11" "b $BID 10.250.0.12"; do
   set -- $pair
-  call PATCH /api/v1/agents/$2 "{\"manual_endpoints\":[{\"id\":\"$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')\",\"transport\":\"quic\",\"url\":\"quic://$3:24752\",\"source\":\"manual\"},{\"id\":\"$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')\",\"transport\":\"ws\",\"url\":\"ws://$3:24752/gn\",\"source\":\"manual\"}]}" >/dev/null
+  call PATCH /api/v1/agents/$2 "{\"manual_endpoints\":[{\"id\":\"$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')\",\"transport\":\"ws\",\"url\":\"ws://$3:24752/gn\",\"source\":\"manual\"}]}" >/dev/null
 done
 
 NA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1; NB=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2; NET=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1; EDGE=ccccccccccccccccccccccccccccccc1
@@ -85,7 +85,7 @@ out=$(call POST /api/v1/networks "$(network udp)"); echo "$out" | jq -e .revisio
 for i in $(seq 60); do ip -n gn-b addr show | grep -q " $OB/" && break; sleep 0.5; done
 ip netns exec gn-b iperf3 -s -B $OB -D --logfile "$D/iperf-b.log" 2>/dev/null
 RESULT=0
-for run in "udp false" "tcp false" "tcp true" "ws false" "ws true" "quic false" "quic true"; do
+for run in "udp false" "tcp false" "tcp true" "ws false" "ws true"; do
   set -- $run; T=$1; PROXY=$2
   out=$(call PUT /api/v1/networks/$NET "$(network $T $PROXY)"); echo "$out" | jq -e .revision >/dev/null || { log "$T: put network: $out"; RESULT=1; continue; }
   ok=""
