@@ -20,7 +20,7 @@ const (
 	linkStateQueue = 256
 	// Leave room for multiple kernel GSO bursts while writers process bounded
 	// batches. The queue is still finite; control messages use a separate queue.
-	queueSize = 512
+	queueSize = 2048
 	// TCP-backed links retain at most 256 KiB of queued plaintext frames.
 	tcpQueueBytes = 256 * 1024
 	// acceptedProbe paces an accepted Link's own RTT samples.

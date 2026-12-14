@@ -218,7 +218,7 @@ func newEngine(parent context.Context, mtu int, output func([]byte) error, open 
 	e.stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
 	e.stack.SetSpoofing(1, true)
 	e.stack.SetPromiscuousMode(1, true)
-	e.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(e.stack, 0, MaxHandshakes, e.forward).HandlePacket)
+	e.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(e.stack, receiveBuffer.Default, MaxHandshakes, e.forward).HandlePacket)
 	if outputGSO == nil {
 		e.wg.Add(1)
 		go e.writePackets()

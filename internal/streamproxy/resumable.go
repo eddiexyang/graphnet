@@ -35,8 +35,9 @@ import (
 // send buffer (hop.Keep). Nothing else along the chain keeps bytes, and one
 // connection never waits on another's.
 const (
-	rebuildMin = 200 * time.Millisecond
-	rebuildMax = 2 * time.Second
+	rebuildMin            = 200 * time.Millisecond
+	rebuildMax            = 2 * time.Second
+	rebuildAttemptTimeout = 3 * time.Second
 )
 
 // An end without a working chain this long resets the connection.
@@ -565,7 +566,7 @@ func (e *End) rebuild() {
 		down, _ := e.keep.Bounds()
 		up := e.read
 		e.mu.Unlock()
-		ctx, cancel := context.WithTimeout(e.ctx, ConnectTimeout)
+		ctx, cancel := context.WithTimeout(e.ctx, rebuildAttemptTimeout)
 		e.mu.Lock()
 		e.attempt = cancel
 		e.mu.Unlock()

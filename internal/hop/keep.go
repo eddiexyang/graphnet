@@ -94,43 +94,56 @@ func (k *Keep) Add(data []byte, owner *packetbuf.Buffer, at int) {
 	}
 	k.mu.Lock()
 	if !k.closed {
+		wasEmpty := k.end == k.base
 		owner.Retain()
 		k.chunks = append(k.chunks, data)
 		k.owners = append(k.owners, owner)
 		k.at = append(k.at, at)
 		k.end += uint64(len(data))
-		k.budget.add(len(data))
+		k.budget.add(len(data), wasEmpty)
 	}
 	k.mu.Unlock()
 }
 
-// Budget totals the bytes an Agent's ends keep and bounds them together by
-// one send buffer, as the kernel bounds what all its TCP sockets hold: while
-// the total is below the limit an end keeps what its own buffer allows, and
-// above it only an end that holds less than its equal share keeps more. Ends
-// whose receivers stopped thus cannot grow, and no end waits on them for more
-// than its share.
+// Budget totals the bytes an Agent's ends keep and bounds them together under
+// a hard ceiling (StreamReceiveWindow when configured, else BudgetLimit). Each
+// active end may hold at most min(SendBuffer, ceiling/active), so active ends
+// scale naturally with concurrency below the ceiling and share equally once
+// active*SendBuffer reaches it, without idle ends shrinking their share.
 type Budget struct {
-	bytes atomic.Uint64
-	mu    sync.Mutex
-	ends  int
-	limit uint64        // zero until first used: SendBuffer
-	wake  chan struct{} // closed when bytes are released or an end leaves
+	bytes  atomic.Uint64
+	mu     sync.Mutex
+	ends   int
+	active int
+	limit  uint64        // zero until first used: BudgetLimit
+	wake   chan struct{} // closed when bytes are released or an active end leaves
 }
 
-func (r *Budget) add(n int) {
-	if r != nil {
-		r.bytes.Add(uint64(n))
+func (r *Budget) add(n int, becameActive bool) {
+	if r == nil {
+		return
 	}
-}
-
-func (r *Budget) release(n uint64) {
-	if r != nil && n > 0 {
-		r.bytes.Add(-n)
+	r.bytes.Add(uint64(n))
+	if becameActive {
 		r.mu.Lock()
-		r.wakeLocked()
+		r.active++
 		r.mu.Unlock()
 	}
+}
+
+func (r *Budget) release(n uint64, becameIdle bool) {
+	if r == nil || (n == 0 && !becameIdle) {
+		return
+	}
+	if n > 0 {
+		r.bytes.Add(-n)
+	}
+	r.mu.Lock()
+	if becameIdle && r.active > 0 {
+		r.active--
+	}
+	r.wakeLocked()
+	r.mu.Unlock()
 }
 
 // Total is the bytes the ends keep now.
@@ -188,14 +201,16 @@ func (r *Budget) room(held uint64, need int) (uint64, <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.limit == 0 {
-		r.limit = SendBuffer()
+		r.limit = BudgetLimit()
 	}
+	active := r.active
+	if held == 0 {
+		active++
+	}
+	share := r.limit / uint64(max(active, 1))
 	room := uint64(0)
-	if total := r.bytes.Load(); total < r.limit {
-		room = r.limit - total
-	}
-	if share := r.limit / uint64(max(r.ends, 1)); share > held {
-		room = max(room, share-held)
+	if share > held {
+		room = share - held
 	}
 	if held == 0 {
 		// An end that holds nothing always keeps its first bytes.
@@ -230,7 +245,7 @@ func (k *Keep) Release(delivered uint64) {
 		k.at[0] += int(limit - k.base)
 		k.base = limit
 	}
-	k.budget.release(released)
+	k.budget.release(released, k.base == k.end)
 	k.wakeLocked()
 }
 
@@ -275,7 +290,8 @@ func (k *Keep) Close() {
 	k.mu.Lock()
 	if !k.closed {
 		k.closed = true
-		k.budget.release(k.end - k.base)
+		held := k.end - k.base
+		k.budget.release(held, held > 0)
 		packetbuf.ReleaseAll(k.owners)
 		k.chunks, k.owners, k.at = nil, nil, nil
 		k.base = k.end

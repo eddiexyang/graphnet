@@ -90,7 +90,6 @@ type muxStream struct {
 	peerAborted   bool
 	leftover      []byte
 	keep          *hop.Keep
-	progress      time.Time // when sent frames last saw an acknowledgement
 }
 
 // reportDueLocked reports a session hop whose far end has not learned how far
@@ -343,9 +342,6 @@ func (s *muxStream) publish(b *frameBuilder) error {
 		return err
 	}
 	frames := b.finish()
-	if len(s.frames) == 0 {
-		s.progress = time.Now()
-	}
 	for _, frame := range frames {
 		m.queueLocked(s, len(frame.raw))
 	}
@@ -525,9 +521,6 @@ func (s *muxStream) CloseWrite() error {
 		flags |= wire.MuxEnd
 	}
 	raw := wire.AppendMuxData(make([]byte, 0, wire.MuxDataHeader), s.id, s.sendNext, flags)
-	if len(s.frames) == 0 {
-		s.progress = time.Now()
-	}
 	s.frames = append(s.frames, muxFrame{end: s.sendNext + 1, raw: raw})
 	m.queueLocked(s, len(raw))
 	m.enqueueLocked(s)
@@ -618,7 +611,9 @@ func (s *muxStream) consume(n int) {
 	// not that opens its window: the far end finishes the session only when
 	// it learns that everything was delivered.
 	window := s.windowLocked()
-	if (s.consumed+window > s.advertised && s.consumed+window-s.advertised >= min(muxAckThreshold, window/4) || s.session && s.finRecv && s.consumed == s.finAt && s.consumed != s.ackConsumed) && s.err == nil {
+	if (s.consumed+window > s.advertised && s.consumed+window-s.advertised >= min(muxAckThreshold, window/4) ||
+		s.recvBytes == 0 && (s.received != s.ackReceived || s.session && s.reportDueLocked()) ||
+		s.session && s.finRecv && s.consumed == s.finAt && s.consumed != s.ackConsumed) && s.err == nil {
 		s.ackDue = true
 		m.enqueueLocked(s)
 		l = m.current

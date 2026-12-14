@@ -51,6 +51,8 @@ func newBenchTun(cfg tunnel.Config) (*benchTun, error) {
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvOpt)
 	sndOpt := tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: 4 << 20, Max: 16 << 20}
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndOpt)
+	recovery := tcpip.TCPRecovery(0)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery)
 	ep := netstacklink.New(4096, uint32(cfg.MTU))
 	if err := s.CreateNIC(1, ep); err != nil {
 		cancel()
@@ -172,7 +174,7 @@ func benchState() model.State {
 func main() {
 	dir := flag.String("dir", ".", "working directory")
 	infoOut := flag.String("out", "", "json info output file")
-	transportKind := flag.String("transport", "mixed", "mixed, ws, or tcp")
+	transportKind := flag.String("transport", "mixed", "mixed, ws, tcp, or udp")
 	flag.Parse()
 
 	if err := os.MkdirAll(*dir, 0755); err != nil {
@@ -214,12 +216,13 @@ func main() {
 		state.Agents[i].Endpoints = []model.Endpoint{
 			{ID: id(30 + i*2), Transport: model.WS, Source: model.Manual, URL: fmt.Sprintf("ws://127.0.0.1:%d", p)},
 			{ID: id(31 + i*2), Transport: model.TCP, Source: model.Manual, URL: fmt.Sprintf("tcp://127.0.0.1:%d", p)},
+			{ID: id(60 + i), Transport: model.UDP, Source: model.Manual, URL: fmt.Sprintf("udp://127.0.0.1:%d", p)},
 		}
 	}
 
 	var targetAddrs []string
 	switch mode {
-	case "ws", "tcp":
+	case "ws", "tcp", "udp":
 		tr := model.Transport(mode)
 		n.Edges = []model.Edge{
 			{ID: id(40), A: id(20), B: id(21), Weight: 20, Enabled: true, Transports: []model.Transport{tr}, Methods: model.ConnectionMethods{IPv4Direct: true}},
@@ -241,8 +244,8 @@ func main() {
 		}
 	}
 
-	// Every Edge allows only reliable carriers: TCP crosses as streams.
-	n.TCPProxy = true
+	// Reliable carriers cross TCP as streams; UDP carries IP packets directly.
+	n.TCPProxy = mode != "udp"
 
 	tuns := make([]*benchTun, 3)
 	for i := range 3 {

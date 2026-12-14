@@ -20,7 +20,7 @@ const (
 	// udpReceiveBuffer absorbs receive bursts while readers hand batches on.
 	udpReceiveBuffer = 7 << 20
 	maxPendingUDP    = 512
-	udpQueueSize     = 256
+	udpQueueSize     = 2048
 	// maxRoaming bounds the new source addresses a Datagram remembers until
 	// its Link confirms one.
 	maxRoaming = 8

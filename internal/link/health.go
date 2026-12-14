@@ -71,10 +71,23 @@ func (l *Link) SetTiming(heartbeat, timeout time.Duration) error {
 }
 
 func (l *Link) timeoutLocked() time.Duration {
-	if l.rtt == 0 || !l.tcpBacked() {
+	if !l.tcpBacked() {
 		return l.options.Timeout
 	}
-	return max(l.options.Timeout, 2*l.rtt+tcpRTOMin+l.options.Heartbeat)
+	base := l.options.Timeout
+	if l.options.Accepted {
+		// An acceptor's peerHeard advances only on the dialer's next heartbeat
+		// after a pong arrives, adding one heartbeat cycle to the exchange.
+		base += l.options.Heartbeat
+	}
+	if l.rtt == 0 {
+		return base
+	}
+	needed := 2*l.rtt + tcpRTOMin + l.options.Heartbeat
+	if l.options.Accepted {
+		needed += l.options.Heartbeat
+	}
+	return max(base, needed)
 }
 
 // Held reports a Link kept open after failing so it can still carry traffic.

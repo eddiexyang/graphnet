@@ -93,14 +93,15 @@ func parseServerURL(raw, explicitTransport string) (origin, transport string, er
 var ErrUnreachable = errors.New("graphnet: destination is not reachable in the network")
 
 type Client struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	cache   *agentcontrolsync.Cache
-	runtime *agent.DataPlane
-	control *agentcontrolsync.Client
-	done    chan struct{}
-	mu      sync.Mutex
-	rawIP   *rawIPRelay
+	ctx          context.Context
+	cancel       context.CancelFunc
+	cache        *agentcontrolsync.Cache
+	runtime      *agent.DataPlane
+	control      *agentcontrolsync.Client
+	done         chan struct{}
+	mu           sync.Mutex
+	rawIP        *rawIPRelay
+	streamWindow uint64
 }
 
 // Start connects the client node. It returns once the node is running; the
@@ -139,7 +140,7 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 			return nil, errors.New("graphnet: CA contains no certificates")
 		}
 	}
-	c := &Client{rawIP: newRawIPRelay(), done: make(chan struct{})}
+	c := &Client{rawIP: newRawIPRelay(), done: make(chan struct{}), streamWindow: cfg.StreamReceiveWindow}
 	if cfg.StateFile != "" {
 		// State is keyed by the whole configuration: a file written under any
 		// other server, carrier, CA or key is a cache miss, never a fallback.
@@ -210,7 +211,7 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 }
 
 func (c *Client) newStack(config tunnel.Config) (tunnel.Device, error) {
-	n, err := newNetstack(config)
+	n, err := newNetstackWithBudget(config, c.streamWindow)
 	if err != nil {
 		return nil, err
 	}

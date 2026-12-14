@@ -9,14 +9,15 @@ import (
 )
 
 // A hole-punched TCP connection carries several Links, so one Link must not
-// hold the others back with bytes its reader has not taken. Each side may
-// send sealed message bytes up to a limit the other grants: 256 KiB at first,
-// and then what the receiver took plus 256 KiB, granted whenever it took
-// another 128 KiB. CREDIT, CLOSE, PING and PONG do not count, so credit can
-// always be granted and the Link stays alive.
+// hold the others back with bytes its reader has not taken. Each side starts
+// with 256 KiB of credit; as the receiver takes bytes it grants credit based
+// on the underlying TCP connection's receive buffer (SO_RCVBUF) split across
+// the Links sharing it, at least 256 KiB, whenever it took half the previous
+// window. CREDIT, CLOSE, PING and PONG do not count, so credit can always be
+// granted and the Link stays alive.
 const (
-	creditWindow = 256 << 10
-	creditUpdate = creditWindow / 2
+	creditWindow    = 256 << 10
+	creditMaxWindow = 16 << 20
 )
 
 type credit struct {
@@ -25,12 +26,15 @@ type credit struct {
 	sent    uint64
 	limit   uint64
 	// taken counts the bytes received; granted is taken as of the last
-	// CREDIT sent.
+	// CREDIT sent, and window is the window size of that grant.
 	taken, granted uint64
+	window         uint64
+	windowFn       func() uint64
+	onGrant        func(window uint64)
 }
 
-func newCredit() *credit {
-	return &credit{changed: make(chan struct{}), limit: creditWindow}
+func newCredit(windowFn func() uint64, onGrant func(uint64)) *credit {
+	return &credit{changed: make(chan struct{}), limit: creditWindow, window: creditWindow, windowFn: windowFn, onGrant: onGrant}
 }
 
 func creditExempt(payload []byte) bool {
@@ -85,17 +89,31 @@ func (c *credit) grant(limit uint64) {
 }
 
 // consumed counts a received message and returns the limit to grant when
-// another creditUpdate bytes were taken.
+// another half of the previous window was taken.
 func (c *credit) consumed(payload []byte) (uint64, bool) {
 	if creditExempt(payload) {
 		return 0, false
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.taken += sealedSize(payload)
-	if c.taken-c.granted < creditUpdate {
+	step := max(uint64(creditWindow/2), c.window/2)
+	if c.taken-c.granted < step {
+		c.mu.Unlock()
 		return 0, false
 	}
+	win := uint64(creditWindow)
+	if c.windowFn != nil {
+		if dynamic := c.windowFn(); dynamic > win {
+			win = min(dynamic, creditMaxWindow)
+		}
+	}
 	c.granted = c.taken
-	return c.taken + creditWindow, true
+	c.window = win
+	limit := c.taken + win
+	onGrant := c.onGrant
+	c.mu.Unlock()
+	if onGrant != nil {
+		onGrant(win)
+	}
+	return limit, true
 }

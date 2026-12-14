@@ -384,12 +384,24 @@ func newChannel(conn carrier.Conn, f framing, keys noise.Result, peer ed25519.Pu
 		return nil, err
 	}
 	if s, ok := conn.(*carrier.StreamLink); ok && s.Shared() {
-		c.credit = newCredit()
+		c.credit = newStreamCredit(s)
 	}
 	if a, ok := conn.(carrier.Authenticatable); ok {
 		a.Authenticated()
 	}
 	return c, nil
+}
+
+func newStreamCredit(s *carrier.StreamLink) *credit {
+	return newCredit(func() uint64 {
+		win, ok := s.ReceiveWindow()
+		if !ok || win <= 0 {
+			return 0
+		}
+		return uint64(win) / uint64(s.SharedLinks())
+	}, func(win uint64) {
+		s.SetQueueLimit(int64(win))
+	})
 }
 
 // Share makes this Link one of several on its TCP connection, which its
@@ -401,7 +413,7 @@ func (c *NoiseChannel) Share() bool {
 		return false
 	}
 	s.Stream().Share()
-	c.credit = newCredit()
+	c.credit = newStreamCredit(s)
 	return true
 }
 

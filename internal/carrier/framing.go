@@ -37,13 +37,16 @@ type Stream struct {
 }
 
 // sharedQueueBytes bounds the frame bodies a Link queues on a shared
-// Stream: the 256 KiB its peer may send on credit, and room for the control
-// messages credit does not bound.
-const sharedQueueBytes = 256<<10 + 16*64
+// Stream: its initial 256 KiB credit window (grown via SetQueueLimit when
+// larger credit is granted) plus room for exempt control messages.
+const (
+	sharedQueueSlack = 16 * 64
+	sharedQueueBytes = 256<<10 + sharedQueueSlack
+)
 
-// streamQueueFrames holds a full credit window of the smallest sealed
-// frames.
-const streamQueueFrames = sharedQueueBytes / (wire.TagSize + 1)
+// streamQueueFrames holds a full credit window of small sealed frames and
+// accommodates enlarged dynamic credit windows on shared connections.
+const streamQueueFrames = max(sharedQueueBytes/(wire.TagSize+1), 32768)
 
 var errStreamClosed = errors.New("stream closed")
 
@@ -118,6 +121,7 @@ func (s *Stream) Open(index uint32) (*StreamLink, error) {
 
 func (s *Stream) newLinkLocked(index uint32) *StreamLink {
 	l := &StreamLink{stream: s, index: index, incoming: packetbuf.NewQueue(streamQueueFrames)}
+	l.queueLimit.Store(sharedQueueBytes)
 	s.links[index] = l
 	return l
 }
@@ -195,7 +199,7 @@ func (s *Stream) deliver(frame *packetbuf.Buffer) {
 	}
 	s.mu.Unlock()
 	body := int64(len(frame.Data) - wire.StreamHeaderSize)
-	if l.queued.Add(body) > sharedQueueBytes {
+	if l.queued.Add(body) > l.queueLimit.Load() {
 		frame.Release()
 		l.overrun.Store(true)
 		l.Close()
@@ -310,17 +314,31 @@ func (s *Stream) remove(l *StreamLink) {
 
 // StreamLink is one Link's frames on a Stream.
 type StreamLink struct {
-	stream   *Stream
-	index    uint32
-	incoming *packetbuf.Queue
-	queued   atomic.Int64
-	overrun  atomic.Bool
-	first    *packetbuf.Buffer
-	once     sync.Once
+	stream     *Stream
+	index      uint32
+	incoming   *packetbuf.Queue
+	queued     atomic.Int64
+	queueLimit atomic.Int64
+	overrun    atomic.Bool
+	first      *packetbuf.Buffer
+	once       sync.Once
 }
 
-func (l *StreamLink) Index() uint32 { return l.index }
-func (l *StreamLink) Shared() bool  { return l.stream.shared.Load() }
+func (l *StreamLink) Index() uint32    { return l.index }
+func (l *StreamLink) Shared() bool     { return l.stream.shared.Load() }
+func (l *StreamLink) SharedLinks() int { return max(1, l.stream.Links()) }
+
+// SetQueueLimit updates the queued-body byte bound for a shared StreamLink to
+// match a dynamically granted credit window plus control slack.
+func (l *StreamLink) SetQueueLimit(window int64) {
+	limit := max(int64(sharedQueueBytes), window+sharedQueueSlack)
+	for {
+		cur := l.queueLimit.Load()
+		if limit <= cur || l.queueLimit.CompareAndSwap(cur, limit) {
+			return
+		}
+	}
+}
 
 // Stream is the connection the Link is on.
 func (l *StreamLink) Stream() *Stream      { return l.stream }

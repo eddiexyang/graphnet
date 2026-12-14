@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -33,9 +34,6 @@ const (
 	muxBurst = 16
 	// Streams wait this long for an Edge to regain a stream-capable Link.
 	muxLinkLoss = 30 * time.Second
-	// A TCP session hop whose sent frames see no acknowledgement this long is
-	// reset; the ingress rebuilds the session from what the egress delivered.
-	muxStall = time.Second
 	// Ended peer streams are remembered so frames sent again after a Link
 	// change cannot start them a second time.
 	muxTombstoneLifetime = 10 * time.Minute
@@ -77,7 +75,6 @@ type mux struct {
 	queuedStreams map[*muxStream]bool
 	resets        []muxResetEntry
 	lostSince     time.Time
-	lastAck       time.Time
 	closed        bool
 	// queued is the bytes of frames waiting for the Link writer. Once it
 	// reaches muxQueue a stream waits while it holds its share of that, so a
@@ -280,7 +277,6 @@ func (m *mux) linkDone(l *link.Link) {
 	var next *link.Link
 	if m.current == l {
 		m.current = nil
-		m.lastAck = time.Time{}
 		if pref := m.preferredActiveLocked(active); pref != nil {
 			m.switchLocked(pref)
 			next = pref
@@ -319,7 +315,6 @@ func (m *mux) bestLocked() *link.Link {
 func (m *mux) switchLocked(l *link.Link) {
 	m.current = l
 	m.lostSince = time.Time{}
-	m.lastAck = time.Time{}
 	resent := 0
 	for _, s := range m.streams {
 		resent += s.unsent
@@ -368,31 +363,13 @@ func (m *mux) maintain() {
 	}
 	var failed []*muxStream
 	now := time.Now()
-	for _, s := range m.streams {
-		switch {
-		case s.session:
-			// A session rebuilds what a stalled hop holds instead of waiting.
-			// While the current Link is actively acknowledging other streams in
-			// order, queued frames on this stream are backpressured, not stalled.
-			progress := s.progress
-			if m.current != nil && m.lastAck.After(progress) {
-				progress = m.lastAck
-			}
-			if len(s.frames) > 0 && now.Sub(progress) >= muxStall {
-				failed = append(failed, s)
-			}
-		case m.current == nil && !m.lostSince.IsZero() && now.Sub(m.lostSince) >= muxLinkLoss:
+	if m.current == nil && !m.lostSince.IsZero() && now.Sub(m.lostSince) >= muxLinkLoss {
+		for _, s := range m.streams {
 			failed = append(failed, s)
 		}
 	}
 	for _, s := range failed {
 		s.failLocked(errStreamReset)
-		if s.session {
-			m.resetLocked(s.id)
-			if m.g != nil && m.g.manager != nil {
-				m.g.manager.stallResets.Add(1)
-			}
-		}
 	}
 	m.shareLocked()
 	// ACK receipt independently of application consumption. Small messages
@@ -472,34 +449,42 @@ func (m *mux) splitLocked() {
 		}
 	}
 	divisor := int64(max(1, m.consuming))
+	globalDiv := divisor
 	totalStalled := m.stalled
 	if m.g != nil && m.g.manager != nil {
 		manager := m.g.manager
 		delta := int64(m.consuming) - m.lastConsuming
 		m.lastConsuming = int64(m.consuming)
 		muxTotal := manager.consumingStreams.Add(delta)
+		if muxTotal > globalDiv {
+			globalDiv = muxTotal
+		}
 		sdelta := int64(m.stalled) - m.lastStalled
 		m.lastStalled = int64(m.stalled)
 		muxStalled := manager.stalledBytes.Add(sdelta)
-		if defWin < uint64(muxWindow) && muxTotal > divisor {
-			divisor = muxTotal
-		}
 		totalStalled = 0
 		if muxStalled > 0 {
 			totalStalled = uint64(muxStalled)
 		}
 	}
-	avail := eff
+	var share uint64
 	if defWin < uint64(muxWindow) {
+		avail := eff
 		if totalStalled >= avail {
 			avail = 0
 		} else {
 			avail -= totalStalled
 		}
-	}
-	share := max(wire.MuxMaxData, avail/uint64(divisor))
-	if defWin < uint64(muxWindow) {
-		share = max(uint64(muxInitialWindow), avail/uint64(divisor))
+		share = max(uint64(muxInitialWindow), avail/uint64(globalDiv))
+	} else {
+		linkShare := max(wire.MuxMaxData, eff/uint64(divisor))
+		hostCap := hop.BudgetLimit()
+		hostAvail := uint64(0)
+		if hostCap > totalStalled {
+			hostAvail = hostCap - totalStalled
+		}
+		hostShare := max(uint64(muxInitialWindow), hostAvail/uint64(globalDiv))
+		share = min(linkShare, hostShare)
 	}
 	m.share = share
 	m.minShare = min(m.minShare, share)
@@ -741,6 +726,10 @@ func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *pac
 		s.recvBytes += len(chunk)
 		s.received = end
 		s.rx.Add(uint64(len(chunk)))
+		if len(data) < wire.MuxMaxData {
+			s.ackDue = true
+			m.enqueueLocked(s)
+		}
 		signal(s.readWake)
 	}
 	if flags&wire.MuxFin != 0 && offset == s.received && !s.finRecv {
@@ -784,11 +773,6 @@ func (m *mux) receiveAck(id, received, limit, consumed, delivered uint64, explic
 		s.peerDelivered = max(s.peerDelivered, delivered)
 	}
 	if received > s.acked {
-		now := time.Now()
-		s.progress = now
-		if m.current != nil {
-			m.lastAck = now
-		}
 		s.acked = received
 		drop := 0
 		for drop < len(s.frames) && s.frames[drop].end <= received {

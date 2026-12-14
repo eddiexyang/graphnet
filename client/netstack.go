@@ -30,6 +30,7 @@ type netstack struct {
 	config   tunnel.Config
 	stack    *stack.Stack
 	link     *netstacklink.Endpoint
+	budget   *tcpBudget
 	ctx      context.Context
 	cancel   context.CancelFunc
 	once     sync.Once
@@ -39,9 +40,18 @@ type netstack struct {
 	rawIP    atomic.Pointer[func([]byte) bool]
 }
 
-const netstackQueue = 1024
+const (
+	netstackQueue         = 1024
+	netstackDefaultTCPBuf = 256 << 10
+	netstackMaxRcvBuf     = 8 << 20
+	netstackMaxSndBuf     = tcp.MaxBufferSize
+)
 
 func newNetstack(config tunnel.Config) (*netstack, error) {
+	return newNetstackWithBudget(config, 0)
+}
+
+func newNetstackWithBudget(config tunnel.Config, budget uint64) (*netstack, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &netstack{config: config, ctx: ctx, cancel: cancel}
 	n.stack = stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
@@ -54,6 +64,9 @@ func newNetstack(config tunnel.Config) (*netstack, error) {
 	if err := n.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
 		n.Close()
 		return nil, errors.New(err.String())
+	}
+	if budget > 0 {
+		n.budget = newTCPBudget(n.stack, int64(budget))
 	}
 	n.link = netstacklink.New(netstackQueue, uint32(config.MTU))
 	if err := n.stack.CreateNIC(1, n.link); err != nil {
@@ -91,10 +104,12 @@ type boundTCP struct {
 	queue    waiter.Queue
 	port     uint16
 	stackCtx context.Context
+	budget   *tcpBudget
 	release  func()
 }
 
 func (b *boundTCP) abortAndRelease() {
+	b.budget.remove(b.Endpoint)
 	b.Close()
 	if b.release != nil {
 		b.release()
@@ -132,7 +147,7 @@ func (n *netstack) allocPort() (uint16, func(), error) {
 
 func (n *netstack) bindTCP(port uint16, release func()) (*boundTCP, error) {
 	onceRelease := sync.OnceFunc(release)
-	b := &boundTCP{port: port, stackCtx: n.ctx, release: onceRelease}
+	b := &boundTCP{port: port, stackCtx: n.ctx, budget: n.budget, release: onceRelease}
 	endpoint, err := n.stack.NewEndpoint(tcp.ProtocolNumber, n.protocol(), &b.queue)
 	if err != nil {
 		onceRelease()
@@ -168,6 +183,7 @@ func (b *boundTCP) connect(ctx context.Context, destination netip.AddrPort) (net
 		b.abortAndRelease()
 		return nil, &net.OpError{Op: "connect", Net: "tcp", Addr: net.TCPAddrFromAddrPort(destination), Err: errors.New(err.String())}
 	}
+	b.budget.add(b.Endpoint)
 	conn := gonet.NewTCPConn(&b.queue, b.Endpoint)
 	go func() {
 		closeEntry, closed := waiter.NewChannelEntry(waiter.EventHUp)
@@ -176,11 +192,13 @@ func (b *boundTCP) connect(ctx context.Context, destination netip.AddrPort) (net
 		for {
 			state := tcp.EndpointState(b.Endpoint.State())
 			if state == tcp.StateClose || state == tcp.StateTimeWait || state == tcp.StateError {
+				b.budget.remove(b.Endpoint)
 				b.release()
 				return
 			}
 			select {
 			case <-b.stackCtx.Done():
+				b.budget.remove(b.Endpoint)
 				b.release()
 				return
 			case <-closed:
@@ -246,4 +264,121 @@ func (n *netstack) Close() error {
 
 func fullAddress(a netip.AddrPort) tcpip.FullAddress {
 	return tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFromSlice(a.Addr().AsSlice()), Port: a.Port()}
+}
+
+// tcpBudget bounds the receive and send buffers of a netstack's packet-mode
+// TCP connections together. Updating the stack's range options caps gVisor's
+// receive and send auto-tuning proactively without calling SetReceiveBufferSize
+// before Connect (which would disable auto-tuning and shrink the SYN window
+// scale). Existing connections above their share are clamped after Connect and
+// restored once room opens again.
+type tcpBudget struct {
+	s          *stack.Stack
+	limit      int64
+	mu         sync.Mutex
+	conns      map[tcpip.Endpoint]struct{}
+	clampedRcv map[tcpip.Endpoint]bool
+	clampedSnd map[tcpip.Endpoint]bool
+}
+
+func newTCPBudget(s *stack.Stack, limit int64) *tcpBudget {
+	b := &tcpBudget{
+		s:          s,
+		limit:      limit,
+		conns:      map[tcpip.Endpoint]struct{}{},
+		clampedRcv: map[tcpip.Endpoint]bool{},
+		clampedSnd: map[tcpip.Endpoint]bool{},
+	}
+	b.applyLimitsLocked(min(limit, int64(netstackMaxRcvBuf)), min(limit, int64(netstackMaxSndBuf)))
+	return b
+}
+
+func (b *tcpBudget) applyLimitsLocked(rcvMax, sndMax int64) {
+	clamp := func(v, ceiling int64) int64 {
+		return max(int64(tcp.MinBufferSize), min(v, ceiling))
+	}
+	rcvMax = clamp(rcvMax, min(b.limit, int64(netstackMaxRcvBuf)))
+	sndMax = clamp(sndMax, min(b.limit, int64(netstackMaxSndBuf)))
+	rcvDef := min(int64(netstackDefaultTCPBuf), rcvMax)
+	sndDef := min(int64(netstackDefaultTCPBuf), sndMax)
+	rcv := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: int(rcvDef), Max: int(rcvMax)}
+	snd := tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: int(sndDef), Max: int(sndMax)}
+	_ = b.s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcv)
+	_ = b.s.SetTransportProtocolOption(tcp.ProtocolNumber, &snd)
+}
+
+func (b *tcpBudget) add(ep tcpip.Endpoint) {
+	if b == nil || ep == nil {
+		return
+	}
+	b.mu.Lock()
+	b.conns[ep] = struct{}{}
+	b.rebalanceLocked()
+	b.mu.Unlock()
+}
+
+func (b *tcpBudget) remove(ep tcpip.Endpoint) {
+	if b == nil || ep == nil {
+		return
+	}
+	b.mu.Lock()
+	if _, ok := b.conns[ep]; ok {
+		delete(b.conns, ep)
+		delete(b.clampedRcv, ep)
+		delete(b.clampedSnd, ep)
+		b.rebalanceLocked()
+	}
+	b.mu.Unlock()
+}
+
+func (b *tcpBudget) rebalanceLocked() {
+	n := int64(len(b.conns))
+	rcvCap := min(b.limit, int64(netstackMaxRcvBuf))
+	sndCap := min(b.limit, int64(netstackMaxSndBuf))
+	if n == 0 {
+		b.applyLimitsLocked(rcvCap, sndCap)
+		return
+	}
+	baseShare := max(int64(tcp.MinBufferSize), b.limit/n)
+	var excessRcv int64
+	var belowRcv int64
+	for ep := range b.conns {
+		held := ep.SocketOptions().GetReceiveBufferSize()
+		if q, err := ep.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err == nil && int64(q)*2 > held {
+			held = int64(q) * 2
+		}
+		if held > baseShare {
+			excessRcv += held - baseShare
+		} else {
+			belowRcv++
+		}
+	}
+	rcvShare := baseShare
+	if belowRcv > 0 && excessRcv > 0 {
+		avail := b.limit - (n-belowRcv)*baseShare - excessRcv
+		if avail < 0 {
+			avail = 0
+		}
+		rcvShare = max(int64(tcp.MinBufferSize), avail/belowRcv)
+	}
+	sndShare := baseShare
+	b.applyLimitsLocked(rcvShare, sndShare)
+	rcvTarget := min(rcvCap, rcvShare)
+	sndTarget := min(sndCap, sndShare)
+	for ep := range b.conns {
+		if cur := ep.SocketOptions().GetReceiveBufferSize(); cur > rcvTarget {
+			ep.SocketOptions().SetReceiveBufferSize(rcvTarget, true)
+			b.clampedRcv[ep] = true
+		} else if (b.clampedRcv[ep] || cur > netstackDefaultTCPBuf) && cur < rcvTarget {
+			ep.SocketOptions().SetReceiveBufferSize(rcvTarget, true)
+			b.clampedRcv[ep] = true
+		}
+		if cur := ep.SocketOptions().GetSendBufferSize(); cur > sndTarget {
+			ep.SocketOptions().SetSendBufferSize(sndTarget, true)
+			b.clampedSnd[ep] = true
+		} else if (b.clampedSnd[ep] || cur > netstackDefaultTCPBuf) && cur < sndTarget {
+			ep.SocketOptions().SetSendBufferSize(sndTarget, true)
+			b.clampedSnd[ep] = true
+		}
+	}
 }

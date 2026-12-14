@@ -2,12 +2,10 @@ package edge
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"testing"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -76,50 +74,26 @@ func TestMuxSessionRelayReportsDelivered(t *testing.T) {
 	}
 }
 
-// A session hop whose sent frames see no acknowledgement is reset, while a
-// plain stream keeps waiting for the Edge.
-func TestMuxSessionStallResets(t *testing.T) {
+// Small session frames are acknowledged immediately on receipt/drain without
+// waiting for the periodic maintenance tick.
+func TestMuxSessionSmallFrameAcknowledgesImmediately(t *testing.T) {
 	p := newMuxPair(t)
-	p.a.g.manager = &Manager{}
-	s, _ := sessionPair(t, p)
-	p.a.mu.Lock()
-	p.a.current, p.a.ready = nil, map[*link.Link]bool{} // frames now go nowhere
-	p.a.mu.Unlock()
-	if _, err := s.Write([]byte("lost")); err != nil {
+	s, peer := sessionPair(t, p)
+	msg := []byte("ssh-interactive")
+	if _, err := s.Write(msg); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(muxStall + 50*time.Millisecond)
-	p.a.maintain()
-	if _, err := s.Read(make([]byte, 1)); !errors.Is(err, errStreamReset) {
-		t.Fatal("stalled hop was not reset:", err)
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(peer, buf); err != nil {
+		t.Fatal(err)
 	}
-	if p.a.g.manager.Counters()["session_stall_resets"] != 1 {
-		t.Fatal("stall reset not counted")
-	}
-}
-
-// While the current Link is actively acknowledging frames on another stream,
-// queued session frames do not trigger a false stall reset.
-func TestMuxSessionStallSkippedWhileLinkProgresses(t *testing.T) {
-	p := newMuxPair(t)
-	p.a.g.manager = &Manager{}
-	s, _ := sessionPair(t, p)
-	p.a.mu.Lock()
-	s.frames = append(s.frames, muxFrame{end: 10, raw: []byte("queued")})
-	s.progress = time.Now().Add(-muxStall - 50*time.Millisecond)
-	p.a.lastAck = time.Now()
-	p.a.mu.Unlock()
-
-	p.a.maintain()
-
-	p.a.mu.Lock()
-	err := s.err
-	p.a.mu.Unlock()
-	if err != nil {
-		t.Fatalf("session hop spuriously reset while Link was progressing: %v", err)
-	}
-	if got := p.a.g.manager.Counters()["session_stall_resets"]; got != 0 {
-		t.Fatalf("session_stall_resets = %d, want 0", got)
+	// Do not call p.b.maintain(): direct ACK must report delivery promptly.
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for s.PeerDelivered() != 100+uint64(len(msg)) {
+		if time.Now().After(deadline) {
+			t.Fatalf("delivered = %d, want %d without maintain()", s.PeerDelivered(), 100+uint64(len(msg)))
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

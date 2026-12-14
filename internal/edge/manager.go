@@ -37,12 +37,10 @@ type policy struct {
 	mtu      int
 }
 type Manager struct {
-	// muxResent counts stream frames sent again after a Link change;
-	// stallResets, TCP session hops reset for a stall.
+	// muxResent counts stream frames sent again after a Link change.
 	muxResent         atomic.Uint64
 	relayForwarded    atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
 	relayCopied       atomic.Uint64 // bytes a relay copied instead
-	stallResets       atomic.Uint64
 	streamHandler     atomic.Pointer[StreamHandler]
 	linkState         atomic.Pointer[LinkStateHandler]
 	headers           link.Headers
@@ -294,7 +292,7 @@ func (m *Manager) Report() []model.LinkStatus {
 
 // Counters reports data-plane event totals for the Agent's report.
 func (m *Manager) Counters() map[string]uint64 {
-	counters := map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "session_stall_resets": m.stallResets.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
+	counters := map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
 	m.handshakeFailures.add(counters)
 	return counters
 }

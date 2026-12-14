@@ -97,15 +97,15 @@ func TestTCPSessionSurvivesStalledHop(t *testing.T) {
 		s.Agents[0].Endpoints = []model.Endpoint{}
 	})
 	debugSessions(t, agents)
-	var resetsBefore uint64
+	var rebuildsBefore uint64
 	sessionExchange(t, devices, state, 2, 16<<20, 4<<20, func() {
 		waitFor(t, 5*time.Second, "a chain through B", func() bool { return relaying(agents[1]) > 0 })
-		resetsBefore = agents[0].Counters()["session_stall_resets"] + agents[0].Counters()["session_rebuilds"]
+		rebuildsBefore = agents[0].Counters()["session_rebuilds"]
 		proxy.paused.Store(true)
 		waitFor(t, 10*time.Second, "the chain to move to D", func() bool { return relaying(agents[3]) > 0 })
 	})
-	if agents[0].Counters()["session_rebuilds"]+agents[0].Counters()["session_stall_resets"] <= resetsBefore {
-		t.Fatal("the stalled hop was neither reset nor rebuilt")
+	if agents[0].Counters()["session_rebuilds"] <= rebuildsBefore {
+		t.Fatal("the stalled hop was not rebuilt onto the alternate path")
 	}
 }
 
