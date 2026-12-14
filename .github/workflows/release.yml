@@ -36,8 +36,11 @@ jobs:
       # without the modules only other platforms use: fetch them all first.
       - name: Download modules
         run: go mod download
+      # A SNAT gateway's test installs its rules with nft.
+      - name: Install nftables
+        run: sudo apt-get install -y nftables
       - name: Run SNAT netns tests
-        run: sudo -E env "PATH=$PATH" go test -v -count=1 ./internal/agent -run 'TestDialSNAT|TestDeliver'
+        run: sudo -E env "PATH=$PATH" go test -v -count=1 ./internal/agent -run 'TestDialSNAT|TestTCPSNATEgress|TestDeliver'
       - name: Run Go tests
         run: sudo -E env "PATH=$PATH" go test -count=1 ./...
       - name: Check non-Linux builds

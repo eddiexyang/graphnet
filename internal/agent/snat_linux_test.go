@@ -3,10 +3,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -23,26 +25,40 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
+// inNetNamespace reports whether the test runs in a network namespace of its
+// own. If not, it runs the test again in one and reports false.
+func inNetNamespace(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv("GRAPHNET_NETNS_TEST") == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+	cmd.Env = append(os.Environ(), "GRAPHNET_NETNS_TEST="+t.Name())
+	attrs := &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
+	if os.Geteuid() != 0 {
+		attrs.Cloneflags |= syscall.CLONE_NEWUSER
+		attrs.UidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}}
+		attrs.GidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}}
+	}
+	cmd.SysProcAttr = attrs
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if os.Geteuid() != 0 && errors.Is(err, syscall.EPERM) {
+			t.Skipf("network namespace unavailable without privileges: %v", err)
+		}
+		t.Fatalf("netns helper failed: %v\n%s", err, out)
+	}
+	t.Logf("in a network namespace:\n%s", out)
+	return false
+}
+
 func TestDialSNATIsolatesHostAndOtherNetworkRoutes(t *testing.T) {
-	if os.Getenv("GRAPHNET_SNAT_NETNS_HELPER") != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestDialSNATIsolatesHostAndOtherNetworkRoutes$", "-test.v")
-		cmd.Env = append(os.Environ(), "GRAPHNET_SNAT_NETNS_HELPER=1")
-		attrs := &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
-		if os.Geteuid() != 0 {
-			attrs.Cloneflags |= syscall.CLONE_NEWUSER
-			attrs.UidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}}
-			attrs.GidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}}
-		}
-		cmd.SysProcAttr = attrs
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			if os.Geteuid() != 0 && errors.Is(err, syscall.EPERM) {
-				t.Skipf("network namespace unavailable without privileges: %v", err)
-			}
-			t.Fatalf("netns helper failed: %v\n%s", err, out)
-		}
+	if !inNetNamespace(t) {
 		return
 	}
 
@@ -352,4 +368,170 @@ func TestDialSNATIsolatesHostAndOtherNetworkRoutes(t *testing.T) {
 			t.Fatalf("checkSNATRoute(%s) = %v, want ErrDestination", dst, err)
 		}
 	}
+}
+
+// A TCP connection to an address outside the network leaves a SNAT gateway
+// as a connection of the host's own TCP: through the host's route, from its
+// address on the way out, and under the gateway rules the Agent installs.
+func TestTCPSNATEgressThroughTheHost(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("a SNAT gateway's rules need root")
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("a SNAT gateway's rules need nft")
+	}
+	if !inNetNamespace(t) {
+		return
+	}
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(lo); err != nil {
+		t.Fatal(err)
+	}
+	// The outside world: a host behind the WAN link, with a service at
+	// 203.0.113.10:443.
+	runtime.LockOSThread()
+	hostNS, err := netns.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostNS.Close()
+	outside, err := netns.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outside.Close()
+	if err := netns.Set(hostNS); err != nil {
+		t.Fatal(err)
+	}
+	runtime.UnlockOSThread()
+	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "wan0"}, PeerName: "pwan0"}); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := netlink.LinkByName("pwan0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetNsFd(peer, int(outside)); err != nil {
+		t.Fatal(err)
+	}
+	wan, err := netlink.LinkByName("wan0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wanAddr, _ := netlink.ParseAddr("198.51.100.1/30")
+	if err := netlink.AddrAdd(wan, wanAddr); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(wan); err != nil {
+		t.Fatal(err)
+	}
+	listening := make(chan net.Listener, 1)
+	go func() {
+		// The thread stays in the outside namespace and ends with the
+		// goroutine; the listener keeps its namespace on any thread.
+		runtime.LockOSThread()
+		var ln net.Listener
+		defer func() { listening <- ln }()
+		if netns.Set(outside) != nil {
+			return
+		}
+		pwan, err := netlink.LinkByName("pwan0")
+		if err != nil {
+			return
+		}
+		address, _ := netlink.ParseAddr("198.51.100.2/30")
+		if netlink.AddrAdd(pwan, address) != nil || netlink.LinkSetUp(pwan) != nil {
+			return
+		}
+		outsideLo, err := netlink.LinkByName("lo")
+		if err != nil {
+			return
+		}
+		service, _ := netlink.ParseAddr("203.0.113.10/32")
+		if netlink.LinkSetUp(outsideLo) != nil || netlink.AddrAdd(outsideLo, service) != nil {
+			return
+		}
+		ln, _ = net.Listen("tcp4", "203.0.113.10:443")
+	}()
+	listener := <-listening
+	if listener == nil {
+		t.Fatal("the outside service did not start")
+	}
+	defer listener.Close()
+	_, everywhere, _ := net.ParseCIDR("0.0.0.0/0")
+	if err := netlink.RouteAdd(&netlink.Route{Dst: everywhere, Gw: net.ParseIP("198.51.100.2"), LinkIndex: wan.Attrs().Index}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, devices, state := streamAgents(t, model.TCP, func(s *model.State) {
+		s.Networks[0].Nodes[2].AdvertisedSubnets = []model.AdvertisedSubnet{
+			{Prefix: netip.MustParsePrefix("0.0.0.0/0"), GatewayMode: model.GatewaySNAT},
+			{Prefix: netip.MustParsePrefix("198.51.100.128/25"), GatewayMode: model.GatewayRoute},
+		}
+	})
+	if out, err := exec.Command("nft", "list", "tables").CombinedOutput(); err != nil || !bytes.Contains(out, []byte("graphnet_")) {
+		t.Fatalf("the gateway installed no rules: %s %v", out, err)
+	}
+
+	payload := bytes.Repeat([]byte("SNAT egress kernel TCP stream\n"), 8*1024)
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		if from := conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr(); from != netip.MustParseAddr("198.51.100.1") {
+			serverErr <- fmt.Errorf("the service saw %s, not the gateway's WAN address", from)
+			return
+		}
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		raw, err := io.ReadAll(conn)
+		if err == nil && !bytes.Equal(raw, payload) {
+			err = errors.New("SNAT stream payload changed")
+		}
+		if err == nil {
+			_, err = conn.Write([]byte("snat ok"))
+		}
+		if err == nil {
+			err = conn.(*net.TCPConn).CloseWrite()
+		}
+		serverErr <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := devices[0].dialTCP(ctx, tcpip.AddrFrom4([4]byte{203, 0, 113, 10}), 443, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := io.ReadAll(conn)
+	if err != nil || string(reply) != "snat ok" {
+		t.Fatalf("SNAT reply %q, %v", reply, err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	if devices[2].writes.Load() != 0 {
+		t.Fatalf("SNAT egress wrote %d packets to egress TUN", devices[2].writes.Load())
+	}
+	// A more-specific non-SNAT prefix and overlay addresses still use the
+	// egress node's TUN/stack rather than host SNAT dialing.
+	routed := netip.MustParseAddr("198.51.100.200")
+	if err := devices[2].stack.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4(routed.As4()), PrefixLen: 32}}, stack.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
+	transferApplication(t, devices[0], devices[2], routed)
+	transferApplication(t, devices[0], devices[2], state.Networks[0].Nodes[2].Address)
 }

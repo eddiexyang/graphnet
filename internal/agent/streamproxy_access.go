@@ -420,37 +420,31 @@ func (r *DataPlane) dialSNAT(ctx context.Context, state *runtimeState, netID mod
 	if to.Addr().Is6() {
 		network = "tcp6"
 	}
-	dial := r.options.snatDial
-	if dial == nil {
-		if err := checkSNATRoute(state, netID, to.Addr()); err != nil {
-			return nil, err
-		}
-		var d net.Dialer
-		dial = d.DialContext
+	if err := checkSNATRoute(state, netID, to.Addr()); err != nil {
+		return nil, err
 	}
-	conn, err := dial(ctx, network, to.String())
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, network, to.String())
 	if err != nil {
 		return nil, err
 	}
-	if r.options.snatDial == nil {
-		var local netip.Addr
-		switch a := conn.LocalAddr().(type) {
-		case *net.TCPAddr:
-			if ip, ok := netip.AddrFromSlice(a.IP); ok {
-				local = ip.Unmap()
-			}
-		default:
-			if ap, err := netip.ParseAddrPort(a.String()); err == nil {
-				local = ap.Addr().Unmap()
-			}
+	var local netip.Addr
+	switch a := conn.LocalAddr().(type) {
+	case *net.TCPAddr:
+		if ip, ok := netip.AddrFromSlice(a.IP); ok {
+			local = ip.Unmap()
 		}
-		if !allowedSNATLocalAddr(state, netID, local, to.Addr()) {
-			if tcp, ok := conn.(lingerer); ok {
-				_ = tcp.SetLinger(0)
-			}
-			_ = conn.Close()
-			return nil, forwarding.ErrDestination
+	default:
+		if ap, err := netip.ParseAddrPort(a.String()); err == nil {
+			local = ap.Addr().Unmap()
 		}
+	}
+	if !allowedSNATLocalAddr(state, netID, local, to.Addr()) {
+		if tcp, ok := conn.(lingerer); ok {
+			_ = tcp.SetLinger(0)
+		}
+		_ = conn.Close()
+		return nil, forwarding.ErrDestination
 	}
 	return &snatConn{Conn: conn.(streamproxy.Conn)}, nil
 }
