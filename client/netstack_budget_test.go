@@ -358,3 +358,145 @@ func TestNetstackBudgetUploadSlowLink(t *testing.T) {
 	}
 	t.Logf("20 slow upload conns: sndBuf=%.2fMB buffered=%.2fMB", float64(sumSndBuf)/1e6, float64(buffered)/1e6)
 }
+
+// TestNetstackUnboundedAndConcurrentChurn verifies budget==0 leaves gVisor
+// unbounded (no tcpBudget created) and high-concurrency connect/read/write/RST
+// churn under a 4 MiB budget leaks neither ports nor budget endpoints.
+func TestNetstackUnboundedAndConcurrentChurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Part 1: budget == 0 (standard desktop mode) has no tcpBudget.
+	unbounded, err := newNetstackWithBudget(tunnel.Config{
+		Address: netip.MustParsePrefix("198.18.21.2/24"),
+		MTU:     1400,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unbounded.Close()
+	if unbounded.budget != nil {
+		t.Fatal("budget == 0 unexpectedly created tcpBudget")
+	}
+
+	// Part 2: 100 concurrent connect/read/write/close/RST cycles under 4 MiB budget.
+	const budgetBytes = 4 << 20
+	cli, err := newNetstackWithBudget(tunnel.Config{
+		Address: netip.MustParsePrefix("198.18.22.2/24"),
+		MTU:     1400,
+	}, budgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	srv, err := newNetstackWithBudget(tunnel.Config{
+		Address: netip.MustParsePrefix("198.18.22.1/24"),
+		MTU:     1400,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go (&delayedNetstackPipe{from: cli, to: srv, delay: 2 * time.Millisecond}).run(ctx)
+	go (&delayedNetstackPipe{from: srv, to: cli, delay: 2 * time.Millisecond}).run(ctx)
+
+	ln, err := gonet.ListenTCP(srv.stack, fullAddress(netip.MustParseAddrPort("198.18.22.1:8080")), srv.protocol())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var buf [4096]byte
+				n, err := c.Read(buf[:])
+				if n > 0 {
+					_, _ = c.Write(buf[:n])
+				}
+				_ = err
+			}(c)
+		}
+	}()
+
+	target := netip.MustParseAddrPort("198.18.22.1:8080")
+	const workers = 16
+	const totalCycles = 100
+	jobs := make(chan int, totalCycles)
+	for i := range totalCycles {
+		jobs <- i
+	}
+	close(jobs)
+
+	var errCount atomic.Int32
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			msg := make([]byte, 2048)
+			reply := make([]byte, 2048)
+			for idx := range jobs {
+				p, rel, err := cli.allocPort()
+				if err != nil {
+					errCount.Add(1)
+					continue
+				}
+				b, err := cli.bindTCP(p, rel)
+				if err != nil {
+					errCount.Add(1)
+					continue
+				}
+				c, err := b.connect(ctx, target)
+				if err != nil {
+					errCount.Add(1)
+					continue
+				}
+				if idx%3 == 0 {
+					// Abrupt close / RST churn right after handshake.
+					c.Close()
+					continue
+				}
+				if _, err := c.Write(msg); err != nil {
+					errCount.Add(1)
+					c.Close()
+					continue
+				}
+				if _, err := io.ReadFull(c, reply); err != nil {
+					errCount.Add(1)
+				}
+				c.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	if n := errCount.Load(); n != 0 {
+		t.Fatalf("concurrent churn had %d errors", n)
+	}
+
+	// Wait for gVisor endpoints to transition to Close/TimeWait and release budget & ports.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cli.budget.mu.Lock()
+		nConns := len(cli.budget.conns)
+		cli.budget.mu.Unlock()
+		cli.portMu.Lock()
+		nPorts := len(cli.ports)
+		cli.portMu.Unlock()
+		if nConns == 0 && nPorts == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cli.budget.mu.Lock()
+	nConns := len(cli.budget.conns)
+	cli.budget.mu.Unlock()
+	cli.portMu.Lock()
+	nPorts := len(cli.ports)
+	cli.portMu.Unlock()
+	t.Fatalf("leaked resources after 100 churn cycles: budget.conns=%d ports=%d", nConns, nPorts)
+}
