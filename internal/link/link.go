@@ -50,6 +50,10 @@ type Channel interface {
 	// when it is a kernel TCP socket.
 	ReceiveWindow() (int, bool)
 }
+
+type channelWriteCloser interface {
+	CloseWrite(byte) error
+}
 type Info struct {
 	NetworkID, EdgeID, PeerID model.ID
 	CandidateID               string

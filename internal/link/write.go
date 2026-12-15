@@ -178,7 +178,7 @@ func (l *Link) writeLoop() {
 			if count == 0 {
 				l.writeClosed = true
 				l.queueMu.Unlock()
-				if wc, ok := l.channel.(interface{ CloseWrite(byte) error }); ok {
+				if wc, ok := l.channel.(channelWriteCloser); ok {
 					_ = wc.CloseWrite(wire.CloseNormal)
 				}
 				cleanDrain = true
