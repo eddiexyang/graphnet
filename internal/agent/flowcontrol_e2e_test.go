@@ -142,9 +142,9 @@ func TestE2EKeepMultiStreamScalesBeyondSingleSocket(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				// Drain 1 MiB so mux opens the stream's window, then pause reading
+				// Drain 512 KiB so mux opens the stream's window, then pause reading
 				// so Keep retains in-flight bytes regardless of Link SO_RCVBUF size.
-				_, _ = io.ReadFull(c, make([]byte, 1<<20))
+				_, _ = io.ReadFull(c, make([]byte, 512<<10))
 				<-srvStop
 			}(c)
 		}
@@ -184,22 +184,28 @@ func TestE2EKeepMultiStreamScalesBeyondSingleSocket(t *testing.T) {
 			}(c)
 		}
 	}
-	sample := func(d time.Duration) {
+	sample := func(d time.Duration) bool {
 		end := time.Now().Add(d)
 		for time.Now().Before(end) {
 			if r := agents[0].Counters()["session_retained_bytes"]; r > peakRetained.Load() {
 				peakRetained.Store(r)
 			}
+			if peakRetained.Load() > hop.SendBuffer() {
+				return true
+			}
 			time.Sleep(20 * time.Millisecond)
 		}
+		return peakRetained.Load() > hop.SendBuffer()
 	}
 	start := time.Now()
-	// Wave 1 fills Keep up to the Link's SO_RCVBUF, then settles past muxIdle (1s)
-	// so wave 2 receives the Link's window too; total retained must exceed SendBuffer.
-	startWave(3)
-	sample(1600 * time.Millisecond)
-	startWave(3)
-	sample(1600 * time.Millisecond)
+	// Launch up to 6 muxIdle-staggered waves so even a 1 MiB single-Link
+	// SO_RCVBUF on 2-core CI accumulates retained bytes past single-socket SendBuffer.
+	for range 6 {
+		startWave(2)
+		if sample(1300 * time.Millisecond) {
+			break
+		}
+	}
 	elapsed := time.Since(start)
 	close(stop)
 	wg.Wait()
