@@ -139,6 +139,8 @@ func TestE2EKeepMultiStreamScalesBeyondSingleSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	srvStop := make(chan struct{})
+	defer close(srvStop)
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -147,13 +149,16 @@ func TestE2EKeepMultiStreamScalesBeyondSingleSocket(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				_, _ = io.Copy(io.Discard, c)
+				// Drain 512 KiB so mux expands each stream's receive window, then
+				// pause reading so Keep retains in-flight bytes regardless of CPU speed.
+				_, _ = io.ReadFull(c, make([]byte, 512<<10))
+				<-srvStop
 			}(c)
 		}
 	}()
 
 	const nStreams = 6
-	const dur = 3 * time.Second
+	const dur = 2 * time.Second
 	var totalBytes atomic.Int64
 	var peakRetained atomic.Uint64
 	stop := make(chan struct{})
@@ -768,8 +773,11 @@ func TestE2ESharedPunchedMultiLinkCreditAndNoOverrun(t *testing.T) {
 		}()
 	}
 
+	// Warm up 1s so Linux SO_RCVBUF auto-tuning ramps on 2-core CI runners before measuring.
+	const warmDur = time.Second
 	const dur = 3 * time.Second
-	start := time.Now()
+	warmStart := time.Now()
+	var measureStart atomic.Int64
 	var txErrs atomic.Int32
 	var txWG sync.WaitGroup
 	for i := range nLinks {
@@ -780,7 +788,10 @@ func TestE2ESharedPunchedMultiLinkCreditAndNoOverrun(t *testing.T) {
 			payload := make([]byte, 8<<10)
 			payload[0] = 0x0C // MsgStream (credit-counted)
 			batch := [][]byte{payload, payload, payload, payload}
-			for time.Since(start) < dur {
+			for {
+				if ms := measureStart.Load(); ms > 0 && time.Since(time.Unix(0, ms)) >= dur {
+					return
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				err := chAs[idx].SendBatch(ctx, batch)
 				cancel()
@@ -791,6 +802,12 @@ func TestE2ESharedPunchedMultiLinkCreditAndNoOverrun(t *testing.T) {
 			}
 		}()
 	}
+	time.Sleep(warmDur - time.Since(warmStart))
+	for i := range nLinks {
+		rxPerLink[i].Store(0)
+	}
+	start := time.Now()
+	measureStart.Store(start.UnixNano())
 	txWG.Wait()
 	elapsed := time.Since(start)
 	close(stop)
