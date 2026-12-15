@@ -142,55 +142,64 @@ func TestE2EKeepMultiStreamScalesBeyondSingleSocket(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				// Drain 2 MiB so direct loopback SO_RCVBUF and mux window expand,
-				// then pause reading so Keep fills past single-socket SendBuffer.
-				_, _ = io.ReadFull(c, make([]byte, 2<<20))
+				// Drain 1 MiB so mux opens the stream's window, then pause reading
+				// so Keep retains in-flight bytes regardless of Link SO_RCVBUF size.
+				_, _ = io.ReadFull(c, make([]byte, 1<<20))
 				<-srvStop
 			}(c)
 		}
 	}()
 
-	const nStreams = 6
-	const dur = 2500 * time.Millisecond
 	var totalBytes atomic.Int64
 	var peakRetained atomic.Uint64
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	for range nStreams {
-		c, err := devices[0].dialTCP(context.Background(), tcpip.AddrFrom4(address.As4()), 9201, ipv4.ProtocolNumber)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wg.Add(1)
-		go func(c net.Conn) {
-			defer wg.Done()
-			defer c.Close()
-			buf := make([]byte, 64<<10)
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				_ = c.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-				n, err := c.Write(buf)
-				totalBytes.Add(int64(n))
-				if err != nil {
-					if ne, ok := err.(net.Error); ok && ne.Timeout() {
-						continue
-					}
-					return
-				}
+	startWave := func(n int) {
+		for range n {
+			c, err := devices[0].dialTCP(context.Background(), tcpip.AddrFrom4(address.As4()), 9201, ipv4.ProtocolNumber)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}(c)
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				buf := make([]byte, 64<<10)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					_ = c.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+					n, err := c.Write(buf)
+					totalBytes.Add(int64(n))
+					if err != nil {
+						if ne, ok := err.(net.Error); ok && ne.Timeout() {
+							continue
+						}
+						return
+					}
+				}
+			}(c)
+		}
+	}
+	sample := func(d time.Duration) {
+		end := time.Now().Add(d)
+		for time.Now().Before(end) {
+			if r := agents[0].Counters()["session_retained_bytes"]; r > peakRetained.Load() {
+				peakRetained.Store(r)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 	start := time.Now()
-	for time.Since(start) < dur {
-		if r := agents[0].Counters()["session_retained_bytes"]; r > peakRetained.Load() {
-			peakRetained.Store(r)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	// Wave 1 fills Keep up to the Link's SO_RCVBUF, then settles past muxIdle (1s)
+	// so wave 2 receives the Link's window too; total retained must exceed SendBuffer.
+	startWave(3)
+	sample(1600 * time.Millisecond)
+	startWave(3)
+	sample(1600 * time.Millisecond)
 	elapsed := time.Since(start)
 	close(stop)
 	wg.Wait()
