@@ -43,6 +43,11 @@ type (
 	FrameWriter interface {
 		SendFrames(context.Context, []byte) error
 	}
+	// WriteCloser half-closes the write direction of a connection while
+	// keeping the read direction open to drain in-flight peer frames.
+	WriteCloser interface {
+		CloseWrite() error
+	}
 	// buffersWriter writes several buffers in one call, as net.Buffers does
 	// on a socket.
 	buffersWriter interface {

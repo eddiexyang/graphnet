@@ -104,6 +104,17 @@ func (s *Stream) Close() error {
 	return nil
 }
 
+// CloseWrite half-closes the write side of a direct connection while keeping
+// the read side open for in-flight frames from the peer.
+func (s *Stream) CloseWrite() error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if cw, ok := s.conn.(WriteCloser); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
 // Open starts the Link with the opener's index.
 func (s *Stream) Open(index uint32) (*StreamLink, error) {
 	s.mu.Lock()
@@ -222,20 +233,27 @@ func (s *Stream) readFrames(ctx context.Context, limit int) (out []*packetbuf.Bu
 		return nil, err
 	}
 	defer cleanup()
+	cleanEOF := false
 	defer func() {
 		if err != nil {
 			packetbuf.ReleaseAll(out)
 			out = nil
-			s.Close()
+			if !cleanEOF {
+				s.Close()
+			}
 		}
 	}()
 	for len(out) < limit {
 		if len(out) > 0 && s.reader.Buffered() < wire.StreamHeaderSize {
 			break
 		}
-		header, err := s.reader.Peek(wire.StreamHeaderSize)
-		if err != nil {
-			return out, ctxError(ctx, err)
+		header, peekErr := s.reader.Peek(wire.StreamHeaderSize)
+		if peekErr != nil {
+			err = ctxError(ctx, peekErr)
+			if len(out) == 0 && len(header) == 0 && errors.Is(err, io.EOF) && !s.shared.Load() {
+				cleanEOF = true
+			}
+			return out, err
 		}
 		_, size, err := wire.ParseStreamHeader(header)
 		if err != nil {
@@ -359,6 +377,15 @@ func (l *StreamLink) Close() error {
 		}
 	})
 	return nil
+}
+
+// CloseWrite half-closes a direct stream's write side; shared connections end
+// individual Links with NoiseChannel close messages instead.
+func (l *StreamLink) CloseWrite() error {
+	if l.stream.shared.Load() {
+		return errors.ErrUnsupported
+	}
+	return l.stream.CloseWrite()
 }
 
 // Send writes one whole frame.

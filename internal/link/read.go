@@ -1,17 +1,28 @@
 package link
 
 import (
+	"errors"
+	"io"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
+func isGracefulPeerClose(err error) bool {
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	var closed PeerClosedError
+	return errors.As(err, &closed)
+}
+
 func (l *Link) readLoop() {
 	var ownedPending []*packetbuf.Buffer
 	var current *packetbuf.Buffer
 	var ready [packetbuf.BatchSize]*packetbuf.Buffer
 	count := 0
+	cleanPeerClose := false
 	flush := func() {
 		if count == 0 {
 			return
@@ -22,7 +33,12 @@ func (l *Link) readLoop() {
 	}
 	defer l.wg.Done()
 	defer func() { current.Release(); packetbuf.ReleaseAll(ownedPending); packetbuf.ReleaseAll(ready[:count]) }()
-	defer l.stop()
+	defer func() {
+		l.markPeerClosed()
+		if !cleanPeerClose {
+			l.stop()
+		}
+	}()
 	for {
 		current.Release()
 		current = nil
@@ -31,6 +47,13 @@ func (l *Link) readLoop() {
 			var err error
 			ownedPending, err = l.channel.ReceiveOwnedBatch(l.ctx)
 			if err != nil || len(ownedPending) == 0 {
+				if isGracefulPeerClose(err) {
+					l.markPeerClosed()
+					if !l.draining.Load() {
+						l.failed()
+					}
+					cleanPeerClose = true
+				}
 				return
 			}
 			l.received.Store(time.Now().UnixNano())
@@ -107,7 +130,7 @@ func (l *Link) readLoop() {
 			if err != nil {
 				return
 			}
-			if !l.receivePing(nonce, lastPong, time.Now()) {
+			if !l.receivePing(nonce, lastPong, time.Now()) || l.draining.Load() {
 				continue
 			}
 			response := wire.AppendPong(make([]byte, 0, wire.PongSize), nonce)

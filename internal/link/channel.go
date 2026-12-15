@@ -78,11 +78,15 @@ type NoiseChannel struct {
 	// leftover holds messages received with the HELLO exchange.
 	leftoverMu sync.Mutex
 	leftover   []*packetbuf.Buffer
+	// pendingErr defers a clean PeerClosedError received in the same batch as
+	// preceding data frames so those frames are delivered first.
+	pendingErr error
 	// resend answers a repeated UDP Init: the Resp the responder sent.
 	resend []byte
 	credit *credit
 	// closeReason is the CLOSE reason plus one, once a reason is known.
 	closeReason atomic.Uint32
+	closeSent   sync.Once
 	once        sync.Once
 }
 
@@ -138,6 +142,29 @@ func (c *NoiseChannel) closeFor(reason byte) {
 	c.closeReason.CompareAndSwap(0, uint32(reason)+1)
 }
 
+// CloseWrite signals the peer that this side will send no more messages while
+// keeping the receive side open for in-flight peer messages.
+func (c *NoiseChannel) CloseWrite(reason byte) error {
+	c.closeFor(reason)
+	if c.credit != nil {
+		var err error
+		c.closeSent.Do(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			err = c.sendExempt(ctx, wire.AppendClose(nil, reason))
+			cancel()
+		})
+		return err
+	}
+	if wc, ok := c.conn.(carrier.WriteCloser); ok {
+		var err error
+		c.closeSent.Do(func() {
+			err = wc.CloseWrite()
+		})
+		return err
+	}
+	return nil
+}
+
 // Close ends the Link; on a shared connection the peer learns it, and why,
 // by CLOSE.
 func (c *NoiseChannel) Close() error {
@@ -147,9 +174,11 @@ func (c *NoiseChannel) Close() error {
 			if r := c.closeReason.Load(); r != 0 {
 				reason = byte(r - 1)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			c.sendExempt(ctx, wire.AppendClose(nil, reason))
-			cancel()
+			c.closeSent.Do(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				c.sendExempt(ctx, wire.AppendClose(nil, reason))
+				cancel()
+			})
 		}
 		c.leftoverMu.Lock()
 		packetbuf.ReleaseAll(c.leftover)
@@ -524,6 +553,11 @@ func (c *NoiseChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buff
 	if len(out) > 0 {
 		return out, nil
 	}
+	if c.pendingErr != nil {
+		err := c.pendingErr
+		c.pendingErr = nil
+		return nil, err
+	}
 	for {
 		frames, err := c.conn.ReceiveOwnedBatch(ctx)
 		if errors.Is(err, carrier.ErrCreditOverrun) {
@@ -533,9 +567,22 @@ func (c *NoiseChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buff
 			return nil, err
 		}
 		count := 0
-		for _, frame := range frames {
+		for i, frame := range frames {
 			plain, err := c.open(ctx, frame.Data)
 			if err != nil {
+				var peerClosed PeerClosedError
+				if errors.As(err, &peerClosed) {
+					packetbuf.ReleaseAll(frames[i:])
+					if count > 0 {
+						clear(frames[count:])
+						c.pendingErr = err
+						if k, ok := c.conn.(carrier.Keepalive); ok {
+							k.Alive()
+						}
+						return frames[:count], nil
+					}
+					return nil, err
+				}
 				c.closeFor(wire.CloseProtocol)
 				packetbuf.ReleaseAll(frames)
 				return nil, err
@@ -594,6 +641,13 @@ func (c *NoiseChannel) open(ctx context.Context, frame []byte) ([]byte, error) {
 		}
 		plain = opened
 	}
+	if len(plain) > 0 && plain[0] == wire.MsgClose {
+		reason, err := wire.ParseClose(plain)
+		if err != nil {
+			return nil, err
+		}
+		return nil, PeerClosedError{Reason: reason}
+	}
 	if c.credit != nil && len(plain) > 0 {
 		switch plain[0] {
 		case wire.MsgCredit:
@@ -603,12 +657,6 @@ func (c *NoiseChannel) open(ctx context.Context, frame []byte) ([]byte, error) {
 			}
 			c.credit.grant(limit)
 			return nil, nil
-		case wire.MsgClose:
-			reason, err := wire.ParseClose(plain)
-			if err != nil {
-				return nil, err
-			}
-			return nil, PeerClosedError{Reason: reason}
 		}
 		if update, ok := c.credit.consumed(plain); ok {
 			if err := c.sendExempt(ctx, wire.AppendCredit(nil, update)); err != nil {

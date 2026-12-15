@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -256,5 +257,45 @@ func TestStreamRejectsMalformedHeaders(t *testing.T) {
 				t.Fatal("accepted a malformed frame")
 			}
 		})
+	}
+}
+
+func TestDirectStreamHalfClosePreservesReverseDirection(t *testing.T) {
+	x, y := tcpPair(t)
+	a, b := NewStream(x, false), NewStream(y, false)
+	la, err := a.Open(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := la.Send(ctx, frame(7, []byte("req"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := la.CloseWrite(); err != nil {
+		t.Fatalf("la.CloseWrite: %v", err)
+	}
+	lb, err := b.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := receiveBodies(t, lb, 1); string(got[0]) != "req" {
+		t.Fatalf("got %q, want req", got[0])
+	}
+	// Clean frame-boundary EOF must NOT close lb's write half.
+	if _, err := lb.ReceiveOwnedBatch(ctx); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF, got %v", err)
+	}
+	if err := lb.Send(ctx, frame(7, []byte("reply-after-eof"))); err != nil {
+		t.Fatalf("lb.Send failed after clean EOF: %v", err)
+	}
+	if err := lb.CloseWrite(); err != nil {
+		t.Fatalf("lb.CloseWrite: %v", err)
+	}
+	if got := receiveBodies(t, la, 1); string(got[0]) != "reply-after-eof" {
+		t.Fatalf("la got %q, want reply-after-eof", got[0])
+	}
+	if _, err := la.ReceiveOwnedBatch(ctx); !errors.Is(err, io.EOF) {
+		t.Fatalf("la expected io.EOF, got %v", err)
 	}
 }

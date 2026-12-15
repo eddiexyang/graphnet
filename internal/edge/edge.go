@@ -20,8 +20,11 @@ type Edge struct {
 	selector          *link.Selector
 	ctx               context.Context
 	cancel            context.CancelFunc
+	schedCtx          context.Context
+	schedCancel       context.CancelFunc
 	wake              chan struct{}
 	mu                sync.Mutex
+	drainingEdge      bool
 	links             map[string]*link.Link
 	linkCandidates    map[string]link.Candidate
 	linkSetups        map[string]linkSetup
@@ -50,7 +53,8 @@ type attempt struct {
 
 func (m *Manager) newEdge(cfg *policy) *Edge {
 	ctx, cancel := context.WithCancel(m.ctx)
-	g := &Edge{manager: m, selector: link.NewSelector(cfg.self, cfg.peer.Node.ID, cfg.peer.Edge.PreferredCandidate), ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), links: map[string]*link.Link{}, linkCandidates: map[string]link.Candidate{}, linkSetups: map[string]linkSetup{}, attempts: map[string]*attempt{}, retained: map[string]link.Candidate{}}
+	schedCtx, schedCancel := context.WithCancel(ctx)
+	g := &Edge{manager: m, selector: link.NewSelector(cfg.self, cfg.peer.Node.ID, cfg.peer.Edge.PreferredCandidate), ctx: ctx, cancel: cancel, schedCtx: schedCtx, schedCancel: schedCancel, wake: make(chan struct{}, 1), links: map[string]*link.Link{}, linkCandidates: map[string]link.Candidate{}, linkSetups: map[string]linkSetup{}, attempts: map[string]*attempt{}, retained: map[string]link.Candidate{}}
 	g.policy.Store(cfg)
 	g.suppressed = map[string]string{}
 	g.retiring = map[string]*retirement{}
@@ -63,9 +67,11 @@ func (m *Manager) newEdge(cfg *policy) *Edge {
 	return g
 }
 func (g *Edge) close() {
+	g.schedCancel()
 	g.mux.close()
 	g.cancel()
 	g.mu.Lock()
+	g.drainingEdge = true
 	links := make([]*link.Link, 0, len(g.links))
 	for _, l := range g.links {
 		links = append(links, l)
@@ -75,6 +81,47 @@ func (g *Edge) close() {
 		l.Close()
 	}
 	g.wg.Wait()
+}
+
+func (g *Edge) hasEstablishedLink() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, l := range g.links {
+		if l.Established() {
+			return true
+		}
+	}
+	return false
+}
+
+// drainAndClose stops new dials and mux streams, lets established Links flush
+// queued data frames and finish reading in-flight peer frames, and waits for
+// all reader goroutines to deliver buffered packets before cancelling g.ctx.
+func (g *Edge) drainAndClose() {
+	g.schedCancel()
+	g.mux.close()
+	g.mu.Lock()
+	g.drainingEdge = true
+	links := make([]*link.Link, 0, len(g.links))
+	for _, l := range g.links {
+		links = append(links, l)
+	}
+	g.mu.Unlock()
+	var drainWG sync.WaitGroup
+	for _, l := range links {
+		if !l.Established() {
+			l.Close()
+			continue
+		}
+		drainWG.Add(1)
+		go func(l *link.Link) {
+			defer drainWG.Done()
+			l.Drain(l.DrainTimeout())
+		}(l)
+	}
+	drainWG.Wait()
+	g.wg.Wait()
+	g.cancel()
 }
 
 // linkSetup is what the HELLO exchange settled for a Link.
@@ -114,7 +161,7 @@ func linkTiming(failover time.Duration, setup linkSetup) (heartbeat, timeout tim
 
 func (g *Edge) register(channel *link.NoiseChannel, candidate link.Candidate, setup linkSetup) {
 	g.mu.Lock()
-	if g.ctx.Err() != nil {
+	if g.ctx.Err() != nil || g.drainingEdge {
 		g.mu.Unlock()
 		channel.Close()
 		return

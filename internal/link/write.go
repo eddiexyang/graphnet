@@ -56,7 +56,7 @@ func (l *Link) enqueue(ctx context.Context, frames [][]byte, owners []*packetbuf
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if l.ctx.Err() != nil {
+	if l.ctx.Err() != nil || l.writeClosed {
 		return net.ErrClosed
 	}
 	generation := l.dataGeneration.Load()
@@ -146,23 +146,56 @@ func (l *Link) writeLoop() {
 	}
 	// Alternate stream frames and packets when both are waiting.
 	preferStreams := false
+	cleanDrain := false
 	defer l.wg.Done()
+	defer close(l.writeDone)
 	defer func() {
-		l.stop()
+		if !cleanDrain {
+			l.stop()
+		}
 		packetbuf.ReleaseAll(owners[:])
 		l.queueMu.Lock()
 		defer l.queueMu.Unlock()
+		l.writeClosed = true
 		for l.dataCount > 0 {
 			l.takeData().buffer.Release()
 		}
 	}()
 	for {
 		count := 0
+		if l.draining.Load() {
+			l.queueMu.Lock()
+			for l.dataCount > 0 && count < limit {
+				data := l.takeData()
+				if data.generation%2 == 0 || data.generation != l.dataGeneration.Load() {
+					l.dropped.Add(1)
+					data.buffer.Release()
+					continue
+				}
+				messages[count], owners[count] = data.raw, data.buffer
+				count++
+			}
+			if count == 0 {
+				l.writeClosed = true
+				l.queueMu.Unlock()
+				if wc, ok := l.channel.(interface{ CloseWrite(byte) error }); ok {
+					_ = wc.CloseWrite(wire.CloseNormal)
+				}
+				cleanDrain = true
+				return
+			}
+			if l.dataCount > 0 {
+				l.notifyData()
+			}
+			l.queueMu.Unlock()
+		}
 		// Control traffic has priority at every bounded batch boundary.
-		select {
-		case messages[0] = <-l.control:
-			count = 1
-		default:
+		if count == 0 {
+			select {
+			case messages[0] = <-l.control:
+				count = 1
+			default:
+			}
 		}
 		if count == 0 {
 			select {
@@ -182,6 +215,8 @@ func (l *Link) writeLoop() {
 			select {
 			case <-l.ctx.Done():
 				return
+			case <-l.drainCh:
+				continue
 			case messages[0] = <-l.control:
 				count = 1
 			case messages[0] = <-l.linkStateOut:

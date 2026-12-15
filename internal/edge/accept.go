@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -72,6 +73,13 @@ func (c *bufferedConn) ReceiveWindow() (int, bool) {
 // underlying connection without flattening ciphertext or bypassing its writer.
 func (c *bufferedConn) WriteBuffers(parts net.Buffers) (int64, error) {
 	return parts.WriteTo(c.Conn)
+}
+
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(carrier.WriteCloser); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
 
 func (m *Manager) startHTTP() {

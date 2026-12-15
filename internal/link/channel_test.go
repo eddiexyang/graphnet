@@ -449,6 +449,50 @@ func TestSharedConnectionCloseReasons(t *testing.T) {
 	}
 }
 
+func TestReceiveOwnedBatchDeliversDataBeforeMsgClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dialers, acceptors, _ := sharedLinks(t, ctx, 1)
+
+	// Queue a data frame immediately followed by CLOSE before acceptor reads,
+	// so both arrive in the same ReceiveOwnedBatch call.
+	payload := []byte{wire.MsgData, 'o', 'k'}
+	if err := dialers[0].Send(ctx, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := dialers[0].CloseWrite(wire.CloseNormal); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	var gotData bool
+	var gotClose PeerClosedError
+	for {
+		buffers, err := acceptors[0].ReceiveOwnedBatch(ctx)
+		for _, b := range buffers {
+			if bytes.Equal(b.Data, payload) {
+				gotData = true
+			}
+		}
+		packetbuf.ReleaseAll(buffers)
+		if err != nil {
+			if !errors.As(err, &gotClose) {
+				t.Fatalf("expected PeerClosedError, got %v", err)
+			}
+			break
+		}
+	}
+	if !gotData {
+		t.Fatal("data frame preceding MsgClose in the same batch was dropped")
+	}
+	if gotClose.Reason != wire.CloseNormal {
+		t.Fatalf("close reason = %d, want CloseNormal", gotClose.Reason)
+	}
+	if r := acceptors[0].closeReason.Load(); r != 0 {
+		t.Fatalf("normal peer close unexpectedly marked local closeReason=%d", r-1)
+	}
+}
+
 // datagramFrom seals message as c would and sends it from conn.
 func datagramFrom(t *testing.T, c *NoiseChannel, n uint64, conn *net.UDPConn, to net.Addr, message []byte) {
 	t.Helper()

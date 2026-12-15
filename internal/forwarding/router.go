@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/eddiexyang/graphnet/internal/ippkt"
@@ -109,7 +110,59 @@ type Router struct {
 	mtuDropped     atomic.Pointer[atomic.Uint64]
 	sessionReplay  atomic.Pointer[SessionReplayHandler]
 	drops          atomic.Pointer[DropCounts]
+	drainingPeers  atomic.Pointer[DrainingPeers]
 }
+
+// DrainingPeers tracks (network, peer) pairs whose direct edge is draining
+// after being disabled while the peer remains an admitted node in the network.
+// It admits in-flight ingress frames without permitting outbound routing.
+type DrainingPeers struct {
+	mu     sync.RWMutex
+	counts map[[2]model.ID]int
+	active atomic.Bool
+}
+
+func (d *DrainingPeers) Add(network, peer model.ID) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.counts == nil {
+		d.counts = map[[2]model.ID]int{}
+	}
+	d.counts[[2]model.ID{network, peer}]++
+	d.active.Store(true)
+	d.mu.Unlock()
+}
+
+func (d *DrainingPeers) Remove(network, peer model.ID) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	k := [2]model.ID{network, peer}
+	if n := d.counts[k]; n <= 1 {
+		delete(d.counts, k)
+	} else {
+		d.counts[k] = n - 1
+	}
+	d.active.Store(len(d.counts) > 0)
+	d.mu.Unlock()
+}
+
+func (d *DrainingPeers) Contains(network, peer model.ID) bool {
+	if d == nil || !d.active.Load() {
+		return false
+	}
+	d.mu.RLock()
+	ok := d.counts[[2]model.ID{network, peer}] > 0
+	d.mu.RUnlock()
+	return ok
+}
+
+// SetDrainingPeers attaches the shared draining-peer set that outlives Router
+// replacements across configuration updates.
+func (r *Router) SetDrainingPeers(peers *DrainingPeers) { r.drainingPeers.Store(peers) }
 
 // DropCounts counts the packets from peers that were neither delivered nor
 // forwarded, by dropReasons, and those malformed or otherwise refused. Whoever
@@ -468,7 +521,9 @@ func (r *Router) fromPeer(ctx context.Context, peerID model.ID, frame []byte, de
 		return ErrNetwork
 	}
 	if !n.peers[peerID] {
-		return ErrPeer
+		if dp := r.drainingPeers.Load(); dp == nil || !dp.Contains(n.id, peerID) {
+			return ErrPeer
+		}
 	}
 	if len(raw) > n.mtu {
 		return r.oversize()

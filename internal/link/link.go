@@ -131,6 +131,14 @@ type Link struct {
 	stopOnce            sync.Once
 	wg                  sync.WaitGroup
 	done                chan struct{}
+	draining            atomic.Bool
+	drainOnce           sync.Once
+	drainCh             chan struct{}
+	peerClosed          atomic.Bool
+	peerClosedOnce      sync.Once
+	peerClosedCh        chan struct{}
+	writeClosed         bool
+	writeDone           chan struct{}
 	data                [queueSize]queuedPacket
 	dataHead, dataCount int
 	dataBytes           int
@@ -216,7 +224,7 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 		}
 	}
 	ctx, cancel := context.WithCancel(parent)
-	l := &Link{channel: channel, info: info, options: options, headers: headers, ctx: ctx, cancel: cancel, done: make(chan struct{}), dataReady: make(chan struct{}, 1), retime: make(chan struct{}, 1), selection: make(chan Selection, 8), control: make(chan []byte, 16), ownedPackets: packetbuf.NewQueue(queueSize), pending: map[uint64]time.Time{}, started: time.Now()}
+	l := &Link{channel: channel, info: info, options: options, headers: headers, ctx: ctx, cancel: cancel, done: make(chan struct{}), drainCh: make(chan struct{}), peerClosedCh: make(chan struct{}), writeDone: make(chan struct{}), dataReady: make(chan struct{}, 1), retime: make(chan struct{}, 1), selection: make(chan Selection, 8), control: make(chan []byte, 16), ownedPackets: packetbuf.NewQueue(queueSize), pending: map[uint64]time.Time{}, started: time.Now()}
 	l.retirements = make(chan Retirement, 8)
 	l.streamWake = make(chan struct{}, 1)
 	l.linkStateOut = make(chan []byte, linkStateQueue)
@@ -242,7 +250,7 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	}
 	go func() {
 		l.wg.Wait()
-		l.ownedPackets.Close()
+		l.ownedPackets.Finish()
 		close(l.done)
 	}()
 	return l, nil
@@ -333,12 +341,81 @@ func (l *Link) Created() time.Time    { return l.channel.Created() }
 func (l *Link) RenewalDue() bool {
 	return l.channel.RenewalDue(l.options.RenewAfter)
 }
+func (l *Link) startDrain() {
+	l.draining.Store(true)
+	l.drainOnce.Do(func() { close(l.drainCh) })
+}
+
+func (l *Link) markPeerClosed() {
+	l.peerClosed.Store(true)
+	l.peerClosedOnce.Do(func() { close(l.peerClosedCh) })
+}
+
+func (l *Link) isWriteClosed() bool {
+	l.queueMu.Lock()
+	defer l.queueMu.Unlock()
+	return l.writeClosed
+}
+
+func (l *Link) observedRTT() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.rtt
+}
+
+// Established reports whether this Link ever became healthy.
+func (l *Link) Established() bool {
+	return l.loggedUp.Load()
+}
+
+// DrainTimeout returns a bounded drain window sized for this Link's transport
+// and observed RTT.
+func (l *Link) DrainTimeout() time.Duration {
+	rtt := l.observedRTT()
+	if l.tcpBacked() {
+		return min(max(4*rtt, 2*time.Second), 5*time.Second)
+	}
+	return min(max(4*rtt, 300*time.Millisecond), time.Second)
+}
+
+// Drain flushes queued outbound data frames, half-closes the write side so the
+// peer receives them in order, and keeps reading in-flight peer frames until
+// the peer finishes or timeout elapses. Buffered inbound packets remain
+// readable via ReadOwnedBatch until the caller drains them.
+func (l *Link) Drain(timeout time.Duration) {
+	l.startDrain()
+	if timeout <= 0 {
+		timeout = l.DrainTimeout()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-l.writeDone:
+	case <-timer.C:
+		l.stop()
+		<-l.done
+		return
+	case <-l.ctx.Done():
+		l.stop()
+		<-l.done
+		return
+	}
+	select {
+	case <-l.peerClosedCh:
+	case <-timer.C:
+	case <-l.ctx.Done():
+	}
+	l.stop()
+	<-l.done
+}
+
 func (l *Link) stop() {
 	l.stopOnce.Do(func() { l.queueMu.Lock(); l.cancel(); l.queueMu.Unlock(); l.channel.Close() })
 }
 func (l *Link) Close() error {
 	l.stop()
 	<-l.done
+	l.ownedPackets.Close()
 	return nil
 }
 
