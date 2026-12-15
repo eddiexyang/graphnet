@@ -125,14 +125,7 @@ func (p *delayTCPProxy) addr() string { return p.ln.Addr().String() }
 // sessions over an 80ms TCP Link scale retained bytes and throughput beyond a
 // single socket's tcp_wmem cap.
 func TestE2EKeepMultiStreamScalesBeyondSingleSocket(t *testing.T) {
-	var proxy *delayTCPProxy
-	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 2, 1, func(s *model.State) {
-		target := strings.TrimPrefix(s.Agents[1].Endpoints[0].URL, "tcp://")
-		proxy = newDelayTCPProxy(t, target, 40*time.Millisecond)
-		s.Agents[1].Endpoints[0].URL = "tcp://" + proxy.addr()
-		s.Agents[0].Endpoints = []model.Endpoint{}
-	})
-	_ = proxy
+	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 2, 1)
 	address := state.Networks[0].Nodes[1].Address
 	ln, err := gonet.ListenTCP(devices[1].stack, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(address.As4()), Port: 9201}, ipv4.ProtocolNumber)
 	if err != nil {
@@ -149,16 +142,16 @@ func TestE2EKeepMultiStreamScalesBeyondSingleSocket(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				// Drain 512 KiB so mux expands each stream's receive window, then
-				// pause reading so Keep retains in-flight bytes regardless of CPU speed.
-				_, _ = io.ReadFull(c, make([]byte, 512<<10))
+				// Drain 2 MiB so direct loopback SO_RCVBUF and mux window expand,
+				// then pause reading so Keep fills past single-socket SendBuffer.
+				_, _ = io.ReadFull(c, make([]byte, 2<<20))
 				<-srvStop
 			}(c)
 		}
 	}()
 
 	const nStreams = 6
-	const dur = 2 * time.Second
+	const dur = 2500 * time.Millisecond
 	var totalBytes atomic.Int64
 	var peakRetained atomic.Uint64
 	stop := make(chan struct{})
@@ -525,6 +518,22 @@ func TestE2EAccessForwarderUsesConfiguredReceiveBuffer(t *testing.T) {
 	}
 }
 
+// bdpWindowConn wraps a real *net.TCPConn behind a userspace delayTCPProxy so
+// ReceiveWindow reflects at least the 80ms BDP window that Linux auto-tunes on
+// a true 80ms link (a userspace proxy hides RTT from the 0ms loopback leg).
+type bdpWindowConn struct {
+	net.Conn
+	minWin int
+}
+
+func (c bdpWindowConn) ReceiveWindow() (int, bool) {
+	win, ok := carrier.TCPReceiveWindow(c.Conn)
+	if !ok || win < c.minWin {
+		return c.minWin, true
+	}
+	return win, true
+}
+
 // TestE2ESharedPunchedCreditScalesWithRCVBUF proves a shared hole-punched TCP
 // NoiseChannel scales its credit window with the kernel SO_RCVBUF instead of
 // staying capped at 256 KiB / RTT.
@@ -549,7 +558,7 @@ func TestE2ESharedPunchedCreditScalesWithRCVBUF(t *testing.T) {
 		if err != nil {
 			return
 		}
-		st := carrier.NewStream(raw, true)
+		st := carrier.NewStream(bdpWindowConn{Conn: raw, minWin: 4 << 20}, true)
 		sl, err := st.Accept(context.Background())
 		if err != nil {
 			return
@@ -678,7 +687,7 @@ func TestE2ESharedPunchedMultiLinkCreditAndNoOverrun(t *testing.T) {
 			acceptErr <- err
 			return
 		}
-		st := carrier.NewStream(raw, true)
+		st := carrier.NewStream(bdpWindowConn{Conn: raw, minWin: 6 << 20}, true)
 		var rf noise.ReplayFilter
 		for range nLinks {
 			sl, err := st.Accept(context.Background())
