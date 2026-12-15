@@ -232,7 +232,7 @@ func (c *Client) Report() model.AgentReport {
 }
 func (c *Client) updateHTTP() *http.Client {
 	transport := c.transport.Clone()
-	transport.ResponseHeaderTimeout = 20 * time.Minute // a cold Server cache downloads before returning headers
+	transport.ResponseHeaderTimeout = 60 * time.Second
 	return &http.Client{Transport: c.roundTripper(transport), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Timeout: 20 * time.Minute}
 }
 func (c *Client) roundTripper(transport *http.Transport) http.RoundTripper {

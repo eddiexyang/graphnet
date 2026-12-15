@@ -156,3 +156,131 @@ func TestManagerDeduplicatesAndPreservesExecutable(t *testing.T) {
 		t.Fatal("missing install status")
 	}
 }
+
+func TestBundledAssetReuseAndFallback(t *testing.T) {
+	body := []byte("bundled controller agent binary")
+	a := testAsset(body)
+	assetsDir := t.TempDir()
+	localPath := filepath.Join(assetsDir, a.Version, a.OS+"-"+a.Arch)
+	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localPath, body, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "upstream unreachable", http.StatusBadGateway)
+	}))
+	defer down.Close()
+	client := down.Client()
+	base := client.Transport
+	client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		copy := r.Clone(r.Context())
+		u := *r.URL
+		copy.URL = &u
+		copy.URL.Scheme = "http"
+		copy.URL.Host = strings.TrimPrefix(down.URL, "http://")
+		return base.RoundTrip(copy)
+	})
+
+	s := New(t.TempDir())
+	s.AssetsDir = assetsDir
+	s.BundledVersion = a.Version
+	s.Client = client
+
+	got, err := s.Latest(context.Background(), a.OS, a.Arch)
+	if err != nil {
+		t.Fatalf("Latest fallback failed: %v", err)
+	}
+	if got != a {
+		t.Fatalf("got %+v, want %+v", got, a)
+	}
+	beforeCache := hits.Load()
+	cached, err := s.Cached(context.Background(), got)
+	if err != nil {
+		t.Fatalf("Cached bundled asset failed: %v", err)
+	}
+	if cached != localPath {
+		t.Fatalf("cached=%q, want bundled %q", cached, localPath)
+	}
+	if hits.Load() != beforeCache {
+		t.Fatalf("Cached hit upstream %d times despite bundled match", hits.Load()-beforeCache)
+	}
+}
+
+func TestFetchAbortsOnStalledStreamAndPerDigestCache(t *testing.T) {
+	prev := FetchStallTimeout
+	FetchStallTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { FetchStallTimeout = prev })
+
+	stalledBody := []byte("partial-stalled-binary-payload")
+	stalledAsset := testAsset(stalledBody)
+	fastBody := []byte("fast-different-binary-payload-12345")
+	fastAsset := testAsset(fastBody)
+	fastAsset.Version = "v9.9.8"
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	fastAsset.Name = "graphnet-v9.9.8-" + runtime.GOOS + "-" + runtime.GOARCH + suffix
+	fastAsset.URL = "https://github.com/eddiexyang/graphnet/releases/download/v9.9.8/" + fastAsset.Name
+
+	releaseStall := make(chan struct{})
+	defer close(releaseStall)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "v9.9.8") {
+			w.Write(fastBody)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write(stalledBody[:4])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-releaseStall:
+		}
+	}))
+	defer srv.Close()
+
+	client := srv.Client()
+	base := client.Transport
+	client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		copy := r.Clone(r.Context())
+		u := *r.URL
+		copy.URL = &u
+		copy.URL.Scheme = "http"
+		copy.URL.Host = strings.TrimPrefix(srv.URL, "http://")
+		return base.RoundTrip(copy)
+	})
+
+	s := New(t.TempDir())
+	s.Client = client
+
+	start := time.Now()
+	stallErrCh := make(chan error, 1)
+	go func() {
+		_, err := s.Cached(context.Background(), stalledAsset)
+		stallErrCh <- err
+	}()
+
+	fastPath, err := s.Cached(context.Background(), fastAsset)
+	if err != nil {
+		t.Fatalf("fast digest blocked or failed: %v", err)
+	}
+	if err := Verify(fastPath, fastAsset); err != nil {
+		t.Fatalf("fast digest verify failed: %v", err)
+	}
+
+	stallErr := <-stallErrCh
+	if stallErr == nil || !strings.Contains(stallErr.Error(), "stalled") {
+		t.Fatalf("expected stall error, got %v", stallErr)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stalled download took too long: %v", elapsed)
+	}
+}

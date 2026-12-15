@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import AgentUpdate from './AgentUpdate'
+import AgentUpdate, { UpdateAllAgents } from './AgentUpdate'
 import { Plus, Copy, Trash2, Server } from 'lucide-react'
 import { ResourceSummary } from './Resources'
 import { request, errorText } from './api'
@@ -476,7 +476,15 @@ export default function Agents({
 }) {
   const [editing, setEditing] = useState<Agent>()
   const [updating, setUpdating] = useState<Agent>()
+  const [updatingAll, setUpdatingAll] = useState(false)
   const [registering, setRegistering] = useState(false)
+  const hasManagedOnline =
+    live &&
+    state.agents.some((a) => {
+      if (a.revoked) return false
+      const st = statuses.find((s) => s.agent_id === a.id)
+      return Boolean(st?.connected && st.update?.managed)
+    })
   return (
     <>
       <div className="page-heading">
@@ -484,6 +492,17 @@ export default function Agents({
           <h1>Agents</h1>
         </div>
         <div className="actions">
+          <button
+            disabled={!hasManagedOnline}
+            onClick={() => setUpdatingAll(true)}
+            title={
+              hasManagedOnline
+                ? 'Queue update for all online managed agents'
+                : 'No online managed agents'
+            }
+          >
+            Update all
+          </button>
           <button className="primary" onClick={() => setRegistering(true)}>
             <Plus size={17} />
             Register key
@@ -543,6 +562,9 @@ export default function Agents({
                   <td>
                     {status?.version || '—'}
                     {status?.update?.phase && <small>{status.update.phase}</small>}
+                    {status?.update?.phase === 'failed' && status.update.error && (
+                      <small className="red">{status.update.error}</small>
+                    )}
                   </td>
                   <td>
                     <button onClick={() => setEditing(a)} aria-label={`Manage ${a.name}`}>
@@ -582,6 +604,15 @@ export default function Agents({
           csrf={csrf}
           saved={updated}
           close={() => setRegistering(false)}
+        />
+      )}
+      {updatingAll && (
+        <UpdateAllAgents
+          agents={state.agents}
+          statuses={statuses}
+          csrf={csrf}
+          updated={updated}
+          close={() => setUpdatingAll(false)}
         />
       )}
       {updating && (

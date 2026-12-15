@@ -88,6 +88,95 @@ func (s *Server) updateAgent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) updateAllAgents(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Source   string     `json:"source"`
+		Version  string     `json:"version"`
+		AgentIDs []model.ID `json:"agent_ids"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	if input.Source != "github" && input.Source != "server" {
+		fail(w, 422, "source must be github or server")
+		return
+	}
+	state, err := s.db.Read()
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	filter := map[model.ID]bool{}
+	for _, id := range input.AgentIDs {
+		filter[id] = true
+	}
+	statuses := map[model.ID]model.AgentStatus{}
+	for _, a := range s.telemetry(state) {
+		statuses[a.AgentID] = a
+	}
+	type platform struct{ os, arch string }
+	assets := map[platform]model.ReleaseAsset{}
+	queued := map[model.ID]model.ReleaseAsset{}
+	now := time.Now().UTC()
+	for _, agent := range state.Agents {
+		if agent.Revoked || (len(filter) > 0 && !filter[agent.ID]) {
+			continue
+		}
+		st, ok := statuses[agent.ID]
+		if !ok || !st.Connected || time.Since(st.LastSeen) > 45*time.Second || st.Update == nil || !st.Update.Managed {
+			continue
+		}
+		if st.Update.Phase == "downloading" || st.Update.Phase == "installing" {
+			continue
+		}
+		if agent.Update != nil && now.Sub(agent.Update.CreatedAt) < 30*time.Minute && (st.Update.RequestID != agent.Update.ID || st.Update.Phase == "downloading" || st.Update.Phase == "installing") {
+			continue
+		}
+		key := platform{st.Update.OS, st.Update.Arch}
+		asset, loaded := assets[key]
+		if !loaded {
+			asset, err = s.releases.Latest(r.Context(), key.os, key.arch)
+			if err != nil {
+				fail(w, 502, err.Error())
+				return
+			}
+			if input.Version != "" && input.Version != asset.Version {
+				fail(w, 409, "latest release changed; check again")
+				return
+			}
+			assets[key] = asset
+		}
+		if update.CheckVersion(st.Version, asset.Version) != nil {
+			continue
+		}
+		queued[agent.ID] = asset
+	}
+	if len(queued) == 0 {
+		fail(w, 409, "no eligible agents need an update")
+		return
+	}
+	s.change(w, r, 202, func(state *model.State) error {
+		count := 0
+		for i := range state.Agents {
+			p := &state.Agents[i]
+			asset, ok := queued[p.ID]
+			if !ok || p.Revoked {
+				continue
+			}
+			st := statuses[p.ID]
+			if p.Update != nil && time.Since(p.Update.CreatedAt) < 30*time.Minute && (st.Update == nil || st.Update.RequestID != p.Update.ID || st.Update.Phase == "downloading" || st.Update.Phase == "installing") {
+				continue
+			}
+			p.Update = &model.UpdateRequest{ID: model.NewID(), Source: input.Source, Asset: asset, CreatedAt: time.Now().UTC()}
+			count++
+		}
+		if count == 0 {
+			return errUpdatePending
+		}
+		return nil
+	})
+}
+
 var errUpdatePending = errors.New("an update is already queued or in progress")
 
 func (s *Server) downloadUpdate(w http.ResponseWriter, r *http.Request) {

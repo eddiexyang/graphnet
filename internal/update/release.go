@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
@@ -21,8 +23,19 @@ import (
 
 const LatestURL = "https://api.github.com/repos/eddiexyang/graphnet/releases/latest"
 
+// FetchStallTimeout aborts a download when no bytes arrive for this duration.
+var FetchStallTimeout = 30 * time.Second
+
 func GitHubClient() *http.Client {
-	return &http.Client{Timeout: 20 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return &http.Client{Transport: transport, Timeout: 20 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if len(via) >= 10 || r.URL.Scheme != "https" {
 			return errors.New("invalid GitHub redirect")
 		}
@@ -46,15 +59,75 @@ type release struct {
 	} `json:"assets"`
 }
 type Releases struct {
-	mu        sync.Mutex
-	metadata  release
-	checked   time.Time
-	Client    *http.Client
-	Directory string
-	cacheMu   sync.Mutex
+	mu             sync.Mutex
+	metadata       release
+	checked        time.Time
+	Client         *http.Client
+	Directory      string
+	AssetsDir      string
+	BundledVersion string
+	cacheMu        sync.Mutex
+	inflight       map[string]*sync.Mutex
 }
 
 func New(directory string) *Releases { return &Releases{Directory: directory, Client: GitHubClient()} }
+
+func (s *Releases) digestLock(digest string) *sync.Mutex {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if s.inflight == nil {
+		s.inflight = map[string]*sync.Mutex{}
+	}
+	mu := s.inflight[digest]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.inflight[digest] = mu
+	}
+	return mu
+}
+
+func (s *Releases) bundledAsset(goos, arch string) (model.ReleaseAsset, string, bool) {
+	if s.AssetsDir == "" || s.BundledVersion == "" || goos == "" || arch == "" {
+		return model.ReleaseAsset{}, "", false
+	}
+	if strings.ContainsAny(goos+arch+s.BundledVersion, "/\\") {
+		return model.ReleaseAsset{}, "", false
+	}
+	path := filepath.Join(s.AssetsDir, s.BundledVersion, goos+"-"+arch)
+	f, err := os.Open(path)
+	if err != nil {
+		return model.ReleaseAsset{}, "", false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+		return model.ReleaseAsset{}, "", false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil || n != info.Size() {
+		return model.ReleaseAsset{}, "", false
+	}
+	suffix := ""
+	if goos == "windows" {
+		suffix = ".exe"
+	}
+	name := "graphnet-" + s.BundledVersion + "-" + goos + "-" + arch + suffix
+	a := model.ReleaseAsset{
+		Version: s.BundledVersion,
+		OS:      goos,
+		Arch:    arch,
+		Name:    name,
+		URL:     "https://github.com/eddiexyang/graphnet/releases/download/" + s.BundledVersion + "/" + name,
+		SHA256:  hex.EncodeToString(h.Sum(nil)),
+		Size:    n,
+	}
+	if a.Validate() != nil {
+		return model.ReleaseAsset{}, "", false
+	}
+	return a, path, true
+}
+
 func (s *Releases) Latest(ctx context.Context, goos, arch string) (model.ReleaseAsset, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -69,10 +142,16 @@ func (s *Releases) Latest(ctx context.Context, goos, arch string) (model.Release
 		req.Header.Set("User-Agent", "GraphNet-updater")
 		resp, err := s.Client.Do(req)
 		if err != nil {
+			if a, _, ok := s.bundledAsset(goos, arch); ok {
+				return a, nil
+			}
 			return model.ReleaseAsset{}, err
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
+			if a, _, ok := s.bundledAsset(goos, arch); ok {
+				return a, nil
+			}
 			return model.ReleaseAsset{}, fmt.Errorf("GitHub latest release: HTTP %d", resp.StatusCode)
 		}
 		var next release
@@ -118,12 +197,28 @@ func Verify(path string, a model.ReleaseAsset) error {
 	return nil
 }
 
+type stallReader struct {
+	r       io.Reader
+	timeout time.Duration
+	timer   *time.Timer
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 {
+		s.timer.Reset(s.timeout)
+	}
+	return n, err
+}
+
 // Fetch writes to a fresh staging file. It never replaces a running executable.
 func Fetch(ctx context.Context, client *http.Client, url, path string, a model.ReleaseAsset) error {
 	if err := a.Validate(); err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, "GET", url, nil)
 	if err != nil {
 		return err
 	}
@@ -147,9 +242,23 @@ func Fetch(ctx context.Context, client *http.Client, url, path string, a model.R
 			os.Remove(path)
 		}
 	}()
+	var body io.Reader = io.LimitReader(resp.Body, a.Size+1)
+	var stalled atomic.Bool
+	if timeout := FetchStallTimeout; timeout > 0 {
+		timer := time.AfterFunc(timeout, func() {
+			stalled.Store(true)
+			cancel()
+			_ = resp.Body.Close()
+		})
+		defer timer.Stop()
+		body = &stallReader{r: body, timeout: timeout, timer: timer}
+	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, a.Size+1))
+	n, err := io.Copy(io.MultiWriter(f, h), body)
 	if err != nil {
+		if stalled.Load() {
+			return errors.New("release download stalled")
+		}
 		return err
 	}
 	if n != a.Size || hex.EncodeToString(h.Sum(nil)) != a.SHA256 {
@@ -165,14 +274,22 @@ func Fetch(ctx context.Context, client *http.Client, url, path string, a model.R
 	return nil
 }
 
-// Cached serializes downloads so concurrent agents reuse one verified file.
-// Entries are keyed by digest, survive restarts, and expire after seven days.
+// Cached serializes downloads per digest so concurrent agents reuse one verified file.
+// Bundled controller assets matching the requested digest are served directly without
+// touching GitHub. Cached downloads survive restarts and expire after seven days.
 func (s *Releases) Cached(ctx context.Context, a model.ReleaseAsset) (string, error) {
 	if err := a.Validate(); err != nil {
 		return "", err
 	}
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
+	if s.AssetsDir != "" {
+		local := filepath.Join(s.AssetsDir, a.Version, a.OS+"-"+a.Arch)
+		if Verify(local, a) == nil {
+			return local, nil
+		}
+	}
+	lock := s.digestLock(a.SHA256)
+	lock.Lock()
+	defer lock.Unlock()
 	if s.Directory == "" {
 		return "", errors.New("release cache is not configured")
 	}

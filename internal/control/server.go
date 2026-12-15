@@ -82,9 +82,12 @@ func New(db *store.Store, options Options) (*Server, error) {
 	if options.Logger == nil {
 		options.Logger = slog.Default()
 	}
+	releases := update.New(options.UpdateDirectory)
+	releases.AssetsDir = options.AgentAssetDirectory
+	releases.BundledVersion = options.Version
 	s := &Server{
 		updater: options.Updater, version: options.Version,
-		releases: update.New(options.UpdateDirectory),
+		releases: releases,
 		geoip:    geoip.New(options.GeoIPDirectory, options.Logger),
 		reload:   make(chan struct{}), db: db, auth: auth, ca: ca, log: options.Logger,
 		mux: http.NewServeMux(), tunnelMux: http.NewServeMux(),
@@ -113,6 +116,7 @@ func New(db *store.Store, options Options) (*Server, error) {
 		respond(w, 200, map[string]string{"csrf_token": session.CSRF})
 	}))
 	s.mux.HandleFunc("GET /api/v1/updates/latest", auth.require(s.latestRelease))
+	s.mux.HandleFunc("POST /api/v1/agents/update", auth.require(s.updateAllAgents))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/update", auth.require(s.updateAgent))
 	handleTunnel("GET /api/v1/agent/update/latest", s.agentLatestRelease)
 	handleTunnel("GET /api/v1/agent/update/download/{id}", s.downloadUpdate)
