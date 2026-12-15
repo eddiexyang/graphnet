@@ -103,7 +103,7 @@ func (p *delayTCPProxy) pipe(dst, src net.Conn) {
 		}
 	}()
 	defer close(q)
-	buf := make([]byte, 32<<10)
+	buf := make([]byte, 128<<10)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
@@ -613,6 +613,17 @@ func TestE2ESharedPunchedCreditScalesWithRCVBUF(t *testing.T) {
 	payload := make([]byte, 8<<10)
 	payload[0] = 0x0C // MsgStream (credit-counted)
 	batch := [][]byte{payload, payload, payload, payload}
+	// Warm up 1s so Linux TCP SO_RCVBUF auto-tuning ramps before measuring steady throughput.
+	warmEnd := time.Now().Add(time.Second)
+	for time.Now().Before(warmEnd) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := chA.SendBatch(ctx, batch)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rxBytes.Store(0)
 	start := time.Now()
 	const dur = 3 * time.Second
 	for time.Since(start) < dur {
