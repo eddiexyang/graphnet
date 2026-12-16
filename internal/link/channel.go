@@ -86,7 +86,6 @@ type NoiseChannel struct {
 	credit *credit
 	// closeReason is the CLOSE reason plus one, once a reason is known.
 	closeReason atomic.Uint32
-	closeSent   sync.Once
 	once        sync.Once
 }
 
@@ -142,29 +141,6 @@ func (c *NoiseChannel) closeFor(reason byte) {
 	c.closeReason.CompareAndSwap(0, uint32(reason)+1)
 }
 
-// CloseWrite signals the peer that this side will send no more messages while
-// keeping the receive side open for in-flight peer messages.
-func (c *NoiseChannel) CloseWrite(reason byte) error {
-	c.closeFor(reason)
-	if c.credit != nil {
-		var err error
-		c.closeSent.Do(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			err = c.sendExempt(ctx, wire.AppendClose(nil, reason))
-			cancel()
-		})
-		return err
-	}
-	if wc, ok := c.conn.(carrier.WriteCloser); ok {
-		var err error
-		c.closeSent.Do(func() {
-			err = wc.CloseWrite()
-		})
-		return err
-	}
-	return nil
-}
-
 // Close ends the Link; on a shared connection the peer learns it, and why,
 // by CLOSE.
 func (c *NoiseChannel) Close() error {
@@ -174,11 +150,9 @@ func (c *NoiseChannel) Close() error {
 			if r := c.closeReason.Load(); r != 0 {
 				reason = byte(r - 1)
 			}
-			c.closeSent.Do(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-				c.sendExempt(ctx, wire.AppendClose(nil, reason))
-				cancel()
-			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			c.sendExempt(ctx, wire.AppendClose(nil, reason))
+			cancel()
 		}
 		c.leftoverMu.Lock()
 		packetbuf.ReleaseAll(c.leftover)
@@ -641,13 +615,6 @@ func (c *NoiseChannel) open(ctx context.Context, frame []byte) ([]byte, error) {
 		}
 		plain = opened
 	}
-	if len(plain) > 0 && plain[0] == wire.MsgClose {
-		reason, err := wire.ParseClose(plain)
-		if err != nil {
-			return nil, err
-		}
-		return nil, PeerClosedError{Reason: reason}
-	}
 	if c.credit != nil && len(plain) > 0 {
 		switch plain[0] {
 		case wire.MsgCredit:
@@ -657,6 +624,12 @@ func (c *NoiseChannel) open(ctx context.Context, frame []byte) ([]byte, error) {
 			}
 			c.credit.grant(limit)
 			return nil, nil
+		case wire.MsgClose:
+			reason, err := wire.ParseClose(plain)
+			if err != nil {
+				return nil, err
+			}
+			return nil, PeerClosedError{Reason: reason}
 		}
 		if update, ok := c.credit.consumed(plain); ok {
 			if err := c.sendExempt(ctx, wire.AppendCredit(nil, update)); err != nil {

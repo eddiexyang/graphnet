@@ -104,17 +104,6 @@ func (s *Stream) Close() error {
 	return nil
 }
 
-// CloseWrite half-closes the write side of a direct connection while keeping
-// the read side open for in-flight frames from the peer.
-func (s *Stream) CloseWrite() error {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	if cw, ok := s.conn.(WriteCloser); ok {
-		return cw.CloseWrite()
-	}
-	return errors.ErrUnsupported
-}
-
 // Open starts the Link with the opener's index.
 func (s *Stream) Open(index uint32) (*StreamLink, error) {
 	s.mu.Lock()
@@ -377,15 +366,6 @@ func (l *StreamLink) Close() error {
 		}
 	})
 	return nil
-}
-
-// CloseWrite half-closes a direct stream's write side; shared connections end
-// individual Links with NoiseChannel close messages instead.
-func (l *StreamLink) CloseWrite() error {
-	if l.stream.shared.Load() {
-		return errors.ErrUnsupported
-	}
-	return l.stream.CloseWrite()
 }
 
 // Send writes one whole frame.

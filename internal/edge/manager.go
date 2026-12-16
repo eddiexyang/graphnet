@@ -65,9 +65,6 @@ type Manager struct {
 	receive           Receive
 	mu                sync.Mutex
 	edges             map[key]*Edge
-	draining          map[*Edge]struct{}
-	drainingByKey     map[key][]*Edge
-	drainingPunches   map[*carrier.Stream]struct{}
 	slots             chan struct{}
 	punchSlots        chan struct{}
 	acceptSlots       chan struct{}
@@ -76,8 +73,6 @@ type Manager struct {
 	linkOptions       link.Options
 	streamWindow      uint64
 	record            func(model.AgentEvent)
-	onDrainStart      func(network, peer model.ID)
-	onDrainDone       func(network, peer model.ID)
 	handshakeFailures handshakeFailures
 	consumingStreams  atomic.Int64
 	stalledBytes      atomic.Int64
@@ -89,17 +84,13 @@ type Options struct {
 	// Record takes the Agent's events: Link transitions, MTU errors and
 	// handshake failures. It must not block.
 	Record func(model.AgentEvent)
-	// OnDrainStart and OnDrainDone bracket the graceful drain of a disabled
-	// Edge whose peer remains admitted in the network directory.
-	OnDrainStart func(network, peer model.ID)
-	OnDrainDone  func(network, peer model.ID)
 }
 
 func New(parent context.Context, identity ed25519.PrivateKey, host string, port uint16, receive Receive, headers link.Headers, opts Options) (*Manager, error) {
 	if len(identity) != ed25519.PrivateKeySize || receive == nil || headers == nil {
 		return nil, errors.New("edge manager requires identity, packet receiver and headers")
 	}
-	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, draining: map[*Edge]struct{}{}, drainingByKey: map[key][]*Edge{}, drainingPunches: map[*carrier.Stream]struct{}{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, record: opts.Record, onDrainStart: opts.OnDrainStart, onDrainDone: opts.OnDrainDone}
+	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, record: opts.Record}
 	listener, udp, err := listenTransports(parent, host, port, carrier.ListenTCP)
 	if err != nil {
 		return nil, err
@@ -140,11 +131,6 @@ func (m *Manager) Close() error {
 	m.edges = map[key]*Edge{}
 	punches := m.punches
 	m.punches = map[punchKey]*punched{}
-	drainingPunches := make([]*carrier.Stream, 0, len(m.drainingPunches))
-	for s := range m.drainingPunches {
-		drainingPunches = append(drainingPunches, s)
-	}
-	m.drainingPunches = map[*carrier.Stream]struct{}{}
 	pending := make([]net.Conn, 0, len(m.pending))
 	for conn := range m.pending {
 		pending = append(pending, conn)
@@ -159,9 +145,6 @@ func (m *Manager) Close() error {
 	m.udp.Close()
 	for _, entry := range punches {
 		entry.stream.Close()
-	}
-	for _, s := range drainingPunches {
-		s.Close()
 	}
 	for _, g := range edges {
 		g.close()
@@ -203,17 +186,8 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 	old := m.edges
 	next := make(map[key]*Edge)
 	retired := []*Edge{}
-	type drainItem struct {
-		key  key
-		edge *Edge
-	}
-	var toDrain []drainItem
 	var retiredLinks []*link.Link
-	directoryKeys := map[key][]byte{}
 	for _, network := range snapshot.Networks {
-		for _, dest := range network.Directory {
-			directoryKeys[key{network.ID, dest.NodeID}] = dest.PublicKey
-		}
 		for _, p := range network.Peers {
 			k := key{network.ID, p.Node.ID}
 			cfg := &policy{network: network.ID, self: network.Self.ID, keyExchange: network.KeyExchange.Effective(), cipher: network.Cipher, peer: p, endpoints: snapshot.Endpoints, failover: model.FailoverDuration(network.FailoverTime), mtu: network.MTU}
@@ -230,13 +204,6 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 	}
 	for k, g := range old {
 		if _, ok := next[k]; !ok {
-			if pub, admitted := directoryKeys[k]; admitted && bytes.Equal(pub, g.policy.Load().peer.PublicKey) && g.hasEstablishedLink() {
-				m.draining[g] = struct{}{}
-				m.drainingByKey[k] = append(m.drainingByKey[k], g)
-				toDrain = append(toDrain, drainItem{key: k, edge: g})
-				m.wg.Add(1)
-				continue
-			}
 			retired = append(retired, g)
 		}
 	}
@@ -252,52 +219,10 @@ func (m *Manager) Apply(snapshot model.Snapshot) error {
 	for k, entry := range m.punches {
 		if !m.allowsTCPPunchLocked(entry.identity) {
 			delete(m.punches, k)
-			if len(m.draining) > 0 && entry.stream.Links() > 0 {
-				m.drainingPunches[entry.stream] = struct{}{}
-				continue
-			}
 			stalePunches = append(stalePunches, entry)
 		}
 	}
-	onDrainStart, onDrainDone := m.onDrainStart, m.onDrainDone
 	m.mu.Unlock()
-	for _, item := range toDrain {
-		if onDrainStart != nil {
-			onDrainStart(item.key.network, item.key.peer)
-		}
-		go func(item drainItem) {
-			defer m.wg.Done()
-			item.edge.drainAndClose()
-			var closeStreams []*carrier.Stream
-			m.mu.Lock()
-			delete(m.draining, item.edge)
-			list := m.drainingByKey[item.key]
-			for i, existing := range list {
-				if existing == item.edge {
-					list = append(list[:i], list[i+1:]...)
-					break
-				}
-			}
-			if len(list) == 0 {
-				delete(m.drainingByKey, item.key)
-			} else {
-				m.drainingByKey[item.key] = list
-			}
-			for s := range m.drainingPunches {
-				if s.Links() == 0 || len(m.draining) == 0 {
-					delete(m.drainingPunches, s)
-					closeStreams = append(closeStreams, s)
-				}
-			}
-			m.mu.Unlock()
-			for _, s := range closeStreams {
-				s.Close()
-			}
-			if onDrainDone != nil {
-				onDrainDone(item.key.network, item.key.peer)
-			}
-		}(item)
-	}
 	for _, l := range retiredLinks {
 		l.Close()
 	}
@@ -313,19 +238,9 @@ func compatible(a, b *policy) bool {
 	return a.network == b.network && a.mtu == b.mtu && a.self == b.self && a.keyExchange == b.keyExchange && a.cipher == b.cipher && a.peer.Node.ID == b.peer.Node.ID && a.peer.Edge.ID == b.peer.Edge.ID && bytes.Equal(a.peer.PublicKey, b.peer.PublicKey)
 }
 
-func (m *Manager) sendEdgeLocked(k key) *Edge {
-	if g := m.edges[k]; g != nil {
-		return g
-	}
-	if list := m.drainingByKey[k]; len(list) > 0 {
-		return list[len(list)-1]
-	}
-	return nil
-}
-
 func (m *Manager) Send(ctx context.Context, network, remote model.ID, frame []byte) error {
 	m.mu.Lock()
-	g := m.sendEdgeLocked(key{network, remote})
+	g := m.edges[key{network, remote}]
 	m.mu.Unlock()
 	if g == nil {
 		return link.ErrUnavailable
@@ -336,7 +251,7 @@ func (m *Manager) Send(ctx context.Context, network, remote model.ID, frame []by
 // SendOwnedBatch consumes frames on both successful enqueue and policy errors.
 func (m *Manager) SendOwnedBatch(ctx context.Context, network, remote model.ID, frames []*packetbuf.Buffer) error {
 	m.mu.Lock()
-	g := m.sendEdgeLocked(key{network, remote})
+	g := m.edges[key{network, remote}]
 	m.mu.Unlock()
 	if g == nil {
 		packetbuf.ReleaseAll(frames)

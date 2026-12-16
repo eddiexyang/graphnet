@@ -272,7 +272,7 @@ func TestDirectStreamHalfClosePreservesReverseDirection(t *testing.T) {
 	if err := la.Send(ctx, frame(7, []byte("req"))); err != nil {
 		t.Fatal(err)
 	}
-	if err := la.CloseWrite(); err != nil {
+	if err := x.(*net.TCPConn).CloseWrite(); err != nil {
 		t.Fatalf("la.CloseWrite: %v", err)
 	}
 	lb, err := b.Accept(ctx)
@@ -289,7 +289,7 @@ func TestDirectStreamHalfClosePreservesReverseDirection(t *testing.T) {
 	if err := lb.Send(ctx, frame(7, []byte("reply-after-eof"))); err != nil {
 		t.Fatalf("lb.Send failed after clean EOF: %v", err)
 	}
-	if err := lb.CloseWrite(); err != nil {
+	if err := y.(*net.TCPConn).CloseWrite(); err != nil {
 		t.Fatalf("lb.CloseWrite: %v", err)
 	}
 	if got := receiveBodies(t, la, 1); string(got[0]) != "reply-after-eof" {

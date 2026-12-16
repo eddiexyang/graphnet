@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -77,9 +76,8 @@ type DataPlane struct {
 	events *eventlog.Log
 	// mtuDropped counts packets over their network's MTU; drops, packets
 	// from peers the router refused. Each new Router counts in them.
-	mtuDropped    atomic.Uint64
-	drops         forwarding.DropCounts
-	drainingPeers forwarding.DrainingPeers
+	mtuDropped atomic.Uint64
+	drops      forwarding.DropCounts
 }
 
 func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options DataPlaneOptions) (*DataPlane, error) {
@@ -210,8 +208,6 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		next.edges, err = edge.New(r.ctx, r.identity, r.options.BindHost, port, r.receiveBatch, headers{r}, edge.Options{
 			Record:       r.events.Add,
 			StreamWindow: r.options.StreamReceiveWindow,
-			OnDrainStart: r.drainingPeers.Add,
-			OnDrainDone:  r.drainingPeers.Remove,
 		})
 		if err != nil {
 			return fmt.Errorf("listen for peers: %w", err)
@@ -228,7 +224,6 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	router.SetTCPIntercept(r.interceptTCP)
 	router.SetMTUDropped(&r.mtuDropped)
 	router.SetDropCounts(&r.drops)
-	router.SetDrainingPeers(&r.drainingPeers)
 	router.SetSessionReplay(r.handleReplayRequest)
 	next.router = router
 	for _, network := range snapshot.Networks {
@@ -262,24 +257,12 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		return fmt.Errorf("configure gateway: %w", err)
 	}
 	gatewayChanged = true
+	// Install live routes on the new router before publishing it.
 	if linkstate.Active(snapshot) {
-		// Compute and install link-state routes onto next.router BEFORE
-		// publishing next, so forwarding switches atomically with zero
-		// ErrUnreachable window.
 		if update := r.linkState.Configure(snapshot); update != nil {
 			start := time.Now()
 			err := r.applyRoutesToStateLocked(next, *update)
 			r.linkState.Applied(*update, err, time.Since(start))
-		}
-	}
-	var preDrain [][2]model.ID
-	if !newManager && previous != nil {
-		// Pre-register drain-eligible removed peers before publishing next so
-		// in-flight frames arriving during the handoff to edges.Apply are never
-		// rejected with ErrPeer.
-		preDrain = drainableRemovedPeers(previous.snapshot, snapshot)
-		for _, k := range preDrain {
-			r.drainingPeers.Add(k[0], k[1])
 		}
 	}
 	if newManager {
@@ -288,14 +271,9 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		}
 		r.state.Store(next)
 	} else {
-		// Publish the new router BEFORE retiring old edges so outbound traffic
-		// moves to the backup path before the disabled edge begins draining.
+		// Switch forwarding before the shared manager removes old edges.
 		r.state.Store(next)
-		err := next.edges.Apply(snapshot)
-		for _, k := range preDrain {
-			r.drainingPeers.Remove(k[0], k[1])
-		}
-		if err != nil {
+		if err := next.edges.Apply(snapshot); err != nil {
 			return err
 		}
 	}
@@ -335,36 +313,6 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		}
 	}
 	return nil
-}
-
-// drainableRemovedPeers returns (network, peer) pairs present in previous's
-// Peers that are absent from next's Peers while remaining in next's Directory
-// with the same public key (i.e. disabled/removed direct edge, not node
-// removal or revocation).
-func drainableRemovedPeers(previous, next model.Snapshot) [][2]model.ID {
-	nextPeers := map[[2]model.ID]bool{}
-	nextDir := map[[2]model.ID][]byte{}
-	for _, n := range next.Networks {
-		for _, p := range n.Peers {
-			nextPeers[[2]model.ID{n.ID, p.Node.ID}] = true
-		}
-		for _, d := range n.Directory {
-			nextDir[[2]model.ID{n.ID, d.NodeID}] = d.PublicKey
-		}
-	}
-	var out [][2]model.ID
-	for _, n := range previous.Networks {
-		for _, p := range n.Peers {
-			k := [2]model.ID{n.ID, p.Node.ID}
-			if nextPeers[k] {
-				continue
-			}
-			if pub, ok := nextDir[k]; ok && bytes.Equal(pub, p.PublicKey) {
-				out = append(out, k)
-			}
-		}
-	}
-	return out
 }
 
 // applyGateway leaves host rules alone when embedded; client nodes have no

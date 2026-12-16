@@ -32,10 +32,6 @@ func carryLiveRoutes(snapshot model.Snapshot, previous *model.RouteUpdate) model
 		for _, p := range n.Peers {
 			peers[p.Node.ID] = p
 		}
-		compiled := make(map[model.ID]model.Route, len(n.Routes))
-		for _, r := range n.Routes {
-			compiled[r.Destination] = r
-		}
 		maxCost := uint64(model.MaxNodes) * uint64(^uint32(0))
 		seen := make(map[model.ID]bool, len(old[n.ID]))
 		kept := make([]model.Route, 0, len(old[n.ID]))
@@ -45,16 +41,6 @@ func carryLiveRoutes(snapshot model.Snapshot, previous *model.RouteUpdate) model
 			}
 			peer, ok := peers[r.NextHop]
 			if !ok || r.Cost < uint64(peer.Edge.Weight) || (r.Destination == r.NextHop && r.Cost != uint64(peer.Edge.Weight)) {
-				// The old next hop was disabled/removed or its direct weight
-				// changed; fall back to the new snapshot's route for this
-				// already-reachable destination so there is no ErrUnreachable
-				// window before the next route update.
-				if fallback, has := compiled[r.Destination]; has {
-					if fp, fOK := peers[fallback.NextHop]; fOK && fallback.Cost >= uint64(fp.Edge.Weight) {
-						seen[r.Destination] = true
-						kept = append(kept, fallback)
-					}
-				}
 				continue
 			}
 			var alts []model.ID

@@ -59,7 +59,7 @@ func (g *Edge) schedule() {
 		g.mu.Unlock()
 		for _, candidate := range candidates {
 			g.mu.Lock()
-			if g.schedCtx.Err() != nil {
+			if g.ctx.Err() != nil {
 				g.mu.Unlock()
 				return
 			}
@@ -119,7 +119,7 @@ func (g *Edge) schedule() {
 				}
 				g.extensionInflight++
 			}
-			dialCtx, cancel := context.WithTimeout(g.schedCtx, timeout)
+			dialCtx, cancel := context.WithTimeout(g.ctx, timeout)
 			state.inflight, state.candidate, state.cancel = true, candidate, cancel
 			state.last = time.Now()
 			g.wg.Add(1)
@@ -156,7 +156,7 @@ func (g *Edge) schedule() {
 			}()
 		}
 		select {
-		case <-g.schedCtx.Done():
+		case <-g.ctx.Done():
 			return
 		case <-g.wake:
 		case <-ticker.C:

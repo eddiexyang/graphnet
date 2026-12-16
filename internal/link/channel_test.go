@@ -460,7 +460,7 @@ func TestReceiveOwnedBatchDeliversDataBeforeMsgClose(t *testing.T) {
 	if err := dialers[0].Send(ctx, payload); err != nil {
 		t.Fatal(err)
 	}
-	if err := dialers[0].CloseWrite(wire.CloseNormal); err != nil {
+	if err := dialers[0].Close(); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond)

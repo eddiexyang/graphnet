@@ -107,16 +107,12 @@ func (l *Link) usable() bool {
 
 func (l *Link) unhealthyLocked() bool {
 	// Keep the selected Link available between its deadline and the health
-	// worker recording the failure, and briefly after a clean peer half-close
-	// while link-state reroutes off it.
-	if l.ctx.Err() != nil || l.isWriteClosed() {
-		return false
-	}
-	return l.held || l.peerClosed.Load() || l.keep.Load() != nil && l.loggedUp.Load() && l.loggedActive.Load()
+	// worker recording the failure, too.
+	return l.ctx.Err() == nil && (l.held || l.keep.Load() != nil && l.loggedUp.Load() && l.loggedActive.Load())
 }
 
 func (l *Link) healthyLocked(now time.Time) bool {
-	if l.held || l.sizeFailed || l.peerClosed.Load() || l.draining.Load() {
+	if l.held || l.sizeFailed {
 		return false
 	}
 	return l.aliveLocked(now)
@@ -136,55 +132,15 @@ func (l *Link) aliveLocked(now time.Time) bool {
 // healthLoop also wakes at the health deadline so a missed probe is reflected
 // in selection without waiting for the next heartbeat.
 func (l *Link) healthLoop() {
-	cleanDrain := false
 	defer l.wg.Done()
-	defer func() {
-		if !cleanDrain {
-			l.failed()
-			l.stop()
-		}
-	}()
+	defer l.failed()
+	defer l.stop()
 	now := time.Now()
 	next := now
 	var mtuSeen uint64
 	timer := time.NewTimer(0)
 	defer timer.Stop()
-	finishPeerClosed := func() {
-		l.failed()
-		grace := min(max(2*l.observedRTT(), 250*time.Millisecond), time.Second)
-		graceTimer := time.NewTimer(grace)
-		select {
-		case <-l.drainCh:
-			graceTimer.Stop()
-			cleanDrain = true
-			l.logDown("draining")
-			return
-		case <-l.ctx.Done():
-			graceTimer.Stop()
-			l.logDown("closed")
-			return
-		case <-graceTimer.C:
-		}
-		l.startDrain()
-		writeTimer := time.NewTimer(time.Second)
-		select {
-		case <-l.writeDone:
-		case <-writeTimer.C:
-		case <-l.ctx.Done():
-		}
-		writeTimer.Stop()
-		l.logDown("peer-closed")
-	}
 	for {
-		if l.draining.Load() {
-			cleanDrain = true
-			l.logDown("draining")
-			return
-		}
-		if l.peerClosed.Load() {
-			finishPeerClosed()
-			return
-		}
 		if !l.heartbeat(now) {
 			if !l.hold() {
 				l.logDown(l.failureReason())
@@ -217,13 +173,6 @@ func (l *Link) healthLoop() {
 		select {
 		case <-l.ctx.Done():
 			l.logDown("closed")
-			return
-		case <-l.drainCh:
-			cleanDrain = true
-			l.logDown("draining")
-			return
-		case <-l.peerClosedCh:
-			finishPeerClosed()
 			return
 		case <-l.retime:
 			// The next probe follows the new heartbeat.

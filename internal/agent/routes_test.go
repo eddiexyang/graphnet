@@ -81,3 +81,35 @@ func TestDiscoveryRevisionKeepsLiveRoutes(t *testing.T) {
 		t.Fatal("deleting one destination wiped all unrelated live routes")
 	}
 }
+
+func TestCarryLiveRoutesDoesNotReplaceDisabledHopWithStaticRoute(t *testing.T) {
+	s := testutil.Topology()
+	snap, err := routing.Compile(s, s.Agents[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only A-B is live. The configured path A-D-C-B has never been up.
+	n := &s.Networks[0]
+	up := map[routing.EdgeKey]bool{{Network: n.ID, Edge: n.Edges[0].ID}: true}
+	live := routing.LiveRoutes(s, snap, up)
+	dest := n.Nodes[1].ID
+	if len(live.Networks[0].Routes) != 1 || live.Networks[0].Routes[0].NextHop != dest {
+		t.Fatal("expected a single live route over A-B")
+	}
+	n.Edges[0].Enabled = false
+	s.Revision++
+	next, err := routing.Compile(s, snap.AgentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range next.Networks[0].Routes {
+		if route.Destination == dest && route.NextHop == n.Nodes[3].ID {
+			got := carryLiveRoutes(next, &live)
+			if len(got.Networks[0].Routes) != 0 {
+				t.Fatal("disabled live hop was replaced with an unverified static route")
+			}
+			return
+		}
+	}
+	t.Fatal("expected a static route to B via D")
+}

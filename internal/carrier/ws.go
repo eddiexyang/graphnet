@@ -287,15 +287,6 @@ func (c *wsFrameConn) Close() error {
 	c.writeMu.Unlock()
 	return c.conn.Close()
 }
-
-func (c *wsFrameConn) CloseWrite() error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.closed {
-		return nil
-	}
-	return c.writeFrameLocked(wsOpClose, nil)
-}
 func (c *wsFrameConn) LocalAddr() net.Addr                { return c.conn.LocalAddr() }
 func (c *wsFrameConn) RemoteAddr() net.Addr               { return c.conn.RemoteAddr() }
 func (c *wsFrameConn) SetDeadline(t time.Time) error      { return c.conn.SetDeadline(t) }
@@ -311,7 +302,6 @@ type WebSocket struct {
 	path          string
 	index         uint32
 	first         *packetbuf.Buffer
-	eof           bool
 	closeOnce     sync.Once
 }
 
@@ -351,10 +341,6 @@ func (w *WebSocket) Close() error {
 		}
 	})
 	return err
-}
-
-func (w *WebSocket) CloseWrite() error {
-	return w.frameConn.CloseWrite()
 }
 
 func (w *WebSocket) UseKernelWriteBacklog() error {
@@ -425,9 +411,6 @@ func (w *WebSocket) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer,
 		w.first = nil
 		return []*packetbuf.Buffer{first}, nil
 	}
-	if w.eof {
-		return nil, io.EOF
-	}
 	cleanup, err := deadline(ctx, w.frameConn.conn.SetReadDeadline)
 	if err != nil {
 		return nil, err
@@ -437,13 +420,6 @@ func (w *WebSocket) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer,
 	for len(out) < 32 && (len(out) == 0 || w.frameConn.buffered()) {
 		msg, err := w.frameConn.readMessage(maxWSMessage)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				w.eof = true
-				if len(out) > 0 {
-					return out, nil
-				}
-				return nil, io.EOF
-			}
 			packetbuf.ReleaseAll(out)
 			w.Close()
 			return nil, ctxError(ctx, err)
