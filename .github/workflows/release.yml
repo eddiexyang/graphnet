@@ -25,34 +25,59 @@ jobs:
     if: ${{ !github.event.deleted }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: read
     steps:
+      - name: Skip duplicate tests on already-tested tag
+        id: tested
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs?per_page=100" \
+            --jq '[.check_runs[] | select(.name == "Test" and .status == "completed" and .conclusion == "success")] | length')
+          if [ "$passed" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Commit ${{ github.sha }} already passed Test ($passed run(s)); skipping duplicate test execution."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v7.0.1
+        if: ${{ steps.tested.outputs.skip != 'true' }}
         with:
           persist-credentials: false
       - uses: actions/setup-go@v5
+        if: ${{ steps.tested.outputs.skip != 'true' }}
         with:
           go-version-file: .go-version
       # The tests run as root and would leave the module cache root-owned,
       # without the modules only other platforms use: fetch them all first.
       - name: Download modules
+        if: ${{ steps.tested.outputs.skip != 'true' }}
         run: go mod download
       # A SNAT gateway's test installs its rules with nft.
       - name: Install nftables
+        if: ${{ steps.tested.outputs.skip != 'true' }}
         run: sudo apt-get install -y nftables
       - name: Run SNAT netns tests
+        if: ${{ steps.tested.outputs.skip != 'true' }}
         run: sudo -E env "PATH=$PATH" go test -v -count=1 ./internal/agent -run 'TestDialSNAT|TestTCPSNATEgress|TestDeliver'
       # TestWireE2E builds this v0.2.7 tree to check wire compatibility.
       - name: Check out wire compatibility baseline
+        if: ${{ steps.tested.outputs.skip != 'true' }}
         uses: actions/checkout@v7.0.1
         with:
           ref: 7bb9727e730852e10234c13459bcf896719ad9a9 # v0.2.7
           path: .wire-baseline
           persist-credentials: false
       - name: Run Go tests
+        if: ${{ steps.tested.outputs.skip != 'true' }}
         run: |
           (cd .wire-baseline && go mod download)
           sudo -E env "PATH=$PATH" GRAPHNET_WIRE_BASELINE="$PWD/.wire-baseline" go test -count=1 ./...
       - name: Check non-Linux builds
+        if: ${{ steps.tested.outputs.skip != 'true' }}
         run: |
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./client ./cmd/graphnet
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./client ./cmd/graphnet
