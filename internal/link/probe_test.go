@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -340,9 +341,9 @@ func TestStreamBytesKeepABusyLinkUp(t *testing.T) {
 		now := start
 		for tick := 1; tick <= ticks; tick++ {
 			now = start.Add(time.Duration(tick) * h)
-			l.sawStream(now)
+			l.sawTraffic(now)
 			if !l.heartbeat(now) || !l.healthyLocked(now) {
-				t.Fatalf("accepted=%v: a Link receiving stream bytes failed after %v without a probe answer", accepted, now.Sub(start))
+				t.Fatalf("accepted=%v: a Link receiving traffic failed after %v without a probe answer", accepted, now.Sub(start))
 			}
 		}
 		if at := now.Add(o.Timeout - time.Millisecond); !l.healthyLocked(at) {
@@ -420,5 +421,247 @@ func TestStatsReportsLastArrival(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 	if got := l.Stats().Received; !got.Equal(silent) {
 		t.Fatalf("received advanced while the peer was silent: %v then %v", silent, got)
+	}
+}
+
+type probeDroppingChannel struct {
+	*pipeChannel
+	dropProbes    *atomic.Bool
+	droppedProbes *atomic.Int64
+}
+
+func (c *probeDroppingChannel) Send(ctx context.Context, b []byte) error {
+	if c.dropProbes.Load() && len(b) > 0 && (b[0] == wire.MsgPing || b[0] == wire.MsgPong) {
+		c.droppedProbes.Add(1)
+		return nil
+	}
+	return c.pipeChannel.Send(ctx, b)
+}
+
+type testStreamHandler struct {
+	mu       sync.Mutex
+	out      [][]byte
+	received atomic.Int64
+}
+
+func (h *testStreamHandler) StreamsReady(*Link) {}
+func (h *testStreamHandler) LinkHealthy(*Link)  {}
+func (h *testStreamHandler) ReceiveStream(_ *Link, raw []byte, _ *packetbuf.Buffer) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	h.received.Add(1)
+	return true
+}
+func (h *testStreamHandler) PullStream(_ *Link, dst [][]byte, _ []*packetbuf.Buffer) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := min(len(dst), len(h.out))
+	for i := range n {
+		dst[i] = h.out[i]
+	}
+	h.out = h.out[n:]
+	return n
+}
+func (h *testStreamHandler) enqueue(l *Link, payload []byte) {
+	msg := append([]byte{wire.MsgStream}, payload...)
+	h.mu.Lock()
+	h.out = append(h.out, msg)
+	h.mu.Unlock()
+	l.WakeStreams()
+}
+
+// Across every transport (UDP, TCP, WS, WSS) and every payload message kind
+// (MsgIP, MsgData, MsgStream), validated traffic keeps both dialer and
+// acceptor healthy even when 100% of heartbeats are dropped, and both ends
+// fail cleanly once traffic stops.
+func TestPayloadTrafficKeepsLinksHealthyAcrossAllTransports(t *testing.T) {
+	type tc struct {
+		transport model.Transport
+		kind      string
+	}
+	cases := []tc{
+		{model.UDP, "ip"},
+		{model.UDP, "data"},
+		{model.TCP, "ip"},
+		{model.TCP, "data"},
+		{model.TCP, "stream"},
+		{model.WS, "ip"},
+		{model.WS, "data"},
+		{model.WS, "stream"},
+		{model.WSS, "ip"},
+		{model.WSS, "data"},
+		{model.WSS, "stream"},
+	}
+
+	// Valid synthetic IPv4 header (20 bytes) + 12 bytes payload for MsgIP.
+	validIPv4 := make([]byte, 32)
+	validIPv4[0] = 0x45
+	binary.BigEndian.PutUint16(validIPv4[2:4], uint16(len(validIPv4)))
+	validIPv4[8] = 64
+	validIPv4[9] = 17
+	copy(validIPv4[12:16], []byte{10, 99, 0, 1})
+	copy(validIPv4[16:20], []byte{10, 99, 0, 2})
+
+	for _, c := range cases {
+		t.Run(string(c.transport)+"/"+c.kind, func(t *testing.T) {
+			t.Parallel()
+			var dropProbes atomic.Bool
+			var droppedProbes atomic.Int64
+			rawA, rawB := pipePair()
+			chA := &probeDroppingChannel{pipeChannel: rawA, dropProbes: &dropProbes, droppedProbes: &droppedProbes}
+			chB := &probeDroppingChannel{pipeChannel: rawB, dropProbes: &dropProbes, droppedProbes: &droppedProbes}
+
+			var streamsA, streamsB *testStreamHandler
+			optA := Options{Heartbeat: 60 * time.Millisecond, Timeout: 240 * time.Millisecond}
+			optB := Options{Heartbeat: 60 * time.Millisecond, Timeout: 240 * time.Millisecond, Accepted: true}
+			if c.kind == "stream" {
+				streamsA, streamsB = &testStreamHandler{}, &testStreamHandler{}
+				optA.Streams, optB.Streams = streamsA, streamsB
+			}
+
+			info := Info{NetworkID: testNetwork, EdgeID: testSource, PeerID: testDest, CandidateID: "candidate", Transport: c.transport}
+			dialer, err := New(context.Background(), chA, info, testHeaders{}, optA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dialer.Close()
+			acceptor, err := New(context.Background(), chB, info, testHeaders{}, optB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer acceptor.Close()
+
+			// Wait for initial probe-based admission on both ends.
+			upDeadline := time.Now().Add(3 * time.Second)
+			for !(dialer.Healthy() && acceptor.Healthy()) && time.Now().Before(upDeadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if !dialer.Healthy() || !acceptor.Healthy() {
+				t.Fatalf("links failed initial admission: dialer=%v acceptor=%v", dialer.Healthy(), acceptor.Healthy())
+			}
+
+			// Drain incoming packet queues in background so readLoop never blocks.
+			drainCtx, stopDrain := context.WithCancel(context.Background())
+			defer stopDrain()
+			var rxDialer, rxAcceptor atomic.Int64
+			drain := func(l *Link, counter *atomic.Int64) {
+				var buf [8]*packetbuf.Buffer
+				for {
+					n, err := l.ReadOwnedBatch(drainCtx, buf[:])
+					if err != nil {
+						return
+					}
+					counter.Add(int64(n))
+					packetbuf.ReleaseAll(buf[:n])
+				}
+			}
+			if c.kind != "stream" {
+				go drain(dialer, &rxDialer)
+				go drain(acceptor, &rxAcceptor)
+			}
+
+			var frame []byte
+			switch c.kind {
+			case "ip":
+				frame = testFrame(t, validIPv4)
+			case "data":
+				frame, err = wire.AppendOverlay(nil, wire.OverlayHeader{Kind: 1, Network: testNetwork.Wire(), Source: testSource.Wire(), Destination: testDest.Wire(), HopLimit: 9}, []byte("non-ip-payload"))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Drop 100% of heartbeats in both directions while sending real payload traffic.
+			dropProbes.Store(true)
+			keepUntil := time.Now().Add(4 * optA.Timeout)
+			for time.Now().Before(keepUntil) {
+				if c.kind == "stream" {
+					streamsA.enqueue(dialer, []byte("stream-ab"))
+					streamsB.enqueue(acceptor, []byte("stream-ba"))
+				} else {
+					if err := dialer.Send(context.Background(), frame); err != nil {
+						t.Fatalf("dialer send failed while traffic active: %v", err)
+					}
+					if err := acceptor.Send(context.Background(), frame); err != nil {
+						t.Fatalf("acceptor send failed while traffic active: %v", err)
+					}
+				}
+				if !dialer.Healthy() || !acceptor.Healthy() {
+					t.Fatalf("link turned unhealthy during active %s traffic on %s: dialer=%v acceptor=%v", c.kind, c.transport, dialer.Healthy(), acceptor.Healthy())
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if got := droppedProbes.Load(); got < 4 {
+				t.Fatalf("expected >= 4 dropped probes during traffic window, got %d", got)
+			}
+			if c.kind == "stream" {
+				if streamsA.received.Load() == 0 || streamsB.received.Load() == 0 {
+					t.Fatalf("expected stream frames on both sides, got A=%d B=%d", streamsA.received.Load(), streamsB.received.Load())
+				}
+			} else {
+				if rxDialer.Load() == 0 || rxAcceptor.Load() == 0 {
+					t.Fatalf("expected payload frames on both sides, got dialer=%d acceptor=%d", rxDialer.Load(), rxAcceptor.Load())
+				}
+			}
+
+			// Stop traffic with heartbeats still dropped: both ends must fail within bounded timeout.
+			stopDrain()
+			failWait := 5 * optA.Timeout
+			if c.transport != model.UDP {
+				// TCP-backed links add tcpRTOMin + extra heartbeat headroom.
+				failWait += 2 * time.Second
+			}
+			failDeadline := time.Now().Add(failWait)
+			for (dialer.Healthy() || acceptor.Healthy()) && time.Now().Before(failDeadline) {
+				time.Sleep(15 * time.Millisecond)
+			}
+			if dialer.Healthy() || acceptor.Healthy() {
+				t.Fatalf("links stayed healthy after traffic stopped without heartbeats: dialer=%v acceptor=%v", dialer.Healthy(), acceptor.Healthy())
+			}
+		})
+	}
+}
+
+// Rejected MsgIP frames (headers.Rebuild == false) must not keep a silent Link up.
+func TestInvalidIPDoesNotKeepLinkHealthy(t *testing.T) {
+	var dropProbes atomic.Bool
+	var droppedProbes atomic.Int64
+	rawA, rawB := pipePair()
+	chA := &probeDroppingChannel{pipeChannel: rawA, dropProbes: &dropProbes, droppedProbes: &droppedProbes}
+	chB := &probeDroppingChannel{pipeChannel: rawB, dropProbes: &dropProbes, droppedProbes: &droppedProbes}
+
+	info := Info{NetworkID: testNetwork, EdgeID: testSource, PeerID: testDest, CandidateID: "candidate", Transport: model.UDP}
+	dialer, err := New(context.Background(), chA, info, testHeaders{}, Options{Heartbeat: 60 * time.Millisecond, Timeout: 240 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+	acceptor, err := New(context.Background(), chB, info, testHeaders{}, Options{Heartbeat: 60 * time.Millisecond, Timeout: 240 * time.Millisecond, Accepted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acceptor.Close()
+
+	upDeadline := time.Now().Add(3 * time.Second)
+	for !(dialer.Healthy() && acceptor.Healthy()) && time.Now().Before(upDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !dialer.Healthy() || !acceptor.Healthy() {
+		t.Fatalf("links failed initial admission: dialer=%v acceptor=%v", dialer.Healthy(), acceptor.Healthy())
+	}
+
+	dropProbes.Store(true)
+	invalidIP := wire.AppendIP(nil, 9, []byte{0xff, 0x00, 0x01, 0x02})
+	failDeadline := time.Now().Add(4 * 240 * time.Millisecond)
+	for acceptor.Healthy() && time.Now().Before(failDeadline) {
+		_ = rawA.Send(context.Background(), invalidIP)
+		time.Sleep(25 * time.Millisecond)
+	}
+	if acceptor.Healthy() {
+		t.Fatal("invalid MsgIP frames kept acceptor link healthy without heartbeats")
+	}
+	if acceptor.Stats().Dropped == 0 {
+		t.Fatal("expected rejected MsgIP frames to be counted as dropped")
 	}
 }

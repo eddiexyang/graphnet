@@ -12,6 +12,14 @@ func (l *Link) readLoop() {
 	var current *packetbuf.Buffer
 	var ready [packetbuf.BatchSize]*packetbuf.Buffer
 	count := 0
+	var batchAt int64
+	batchTraffic := false
+	markTraffic := func() {
+		if !batchTraffic {
+			batchTraffic = true
+			l.sawTrafficNano(batchAt)
+		}
+	}
 	flush := func() {
 		if count == 0 {
 			return
@@ -33,7 +41,9 @@ func (l *Link) readLoop() {
 			if err != nil || len(ownedPending) == 0 {
 				return
 			}
-			l.received.Store(time.Now().UnixNano())
+			batchAt = time.Now().UnixNano()
+			batchTraffic = false
+			l.received.Store(batchAt)
 		}
 		current, ownedPending[0] = ownedPending[0], nil
 		ownedPending = ownedPending[1:]
@@ -65,6 +75,7 @@ func (l *Link) readLoop() {
 				return
 			}
 			l.rx.Add(uint64(len(raw) - 1))
+			markTraffic()
 			current.Advance(1)
 			ready[count], current = current, nil
 			count++
@@ -83,6 +94,7 @@ func (l *Link) readLoop() {
 			}
 			copy(buffer.Data[wire.OverlayHeaderSize:], raw[2:])
 			l.rx.Add(uint64(len(buffer.Data)))
+			markTraffic()
 			ready[count] = buffer
 			count++
 			if count == len(ready) {
@@ -101,7 +113,7 @@ func (l *Link) readLoop() {
 			if !l.options.Streams.ReceiveStream(l, raw[1:], current) {
 				return
 			}
-			l.sawStream(time.Now())
+			markTraffic()
 		case wire.MsgPing:
 			nonce, lastPong, err := wire.ParsePing(raw)
 			if err != nil {

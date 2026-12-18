@@ -26,16 +26,14 @@ func (l *Link) heardLocked() time.Time {
 	return l.started
 }
 
-// movedLocked is the later of t and when stream bytes last arrived. Probes
-// and their answers travel in order with the stream bytes, behind what either
-// side has queued and not yet read, so on a busy Link an answer can take
-// longer than the timeout though nothing is wrong. Arriving stream bytes show
-// that the peer is alive and that its direction works; they keep arriving only
-// while the peer receives this side's acknowledgements, which shows the other
-// direction within one stream window. So the Link's deadlines count from the
-// last stream bytes, and probes alone decide while it is idle.
+// movedLocked is the later of t and when validated payload traffic last
+// arrived. On stream-backed links probes queue behind stream bytes; on UDP
+// links return-path loss can drop probes while data packets (such as TCP ACKs)
+// still arrive. Counting validated payload frames (MsgIP, MsgData, MsgStream)
+// keeps active links up across all transports while idle or silent links still
+// fail one timeout after traffic stops.
 func (l *Link) movedLocked(t time.Time) time.Time {
-	if seen := l.streamSeen.Load(); seen != 0 {
+	if seen := l.trafficSeen.Load(); seen != 0 {
 		if at := time.Unix(0, seen); at.After(t) {
 			return at
 		}
@@ -43,8 +41,11 @@ func (l *Link) movedLocked(t time.Time) time.Time {
 	return t
 }
 
-// sawStream records stream bytes arriving at now.
-func (l *Link) sawStream(now time.Time) { l.streamSeen.Store(now.UnixNano()) }
+// sawTraffic records validated payload traffic arriving at now.
+func (l *Link) sawTraffic(now time.Time) { l.sawTrafficNano(now.UnixNano()) }
+
+// sawTrafficNano records validated payload traffic using a pre-sampled UnixNano timestamp.
+func (l *Link) sawTrafficNano(ns int64) { l.trafficSeen.Store(ns) }
 
 // timeoutLocked is the Link's health timeout. A TCP-backed Link loses no
 // message: a dropped segment stalls it until the kernel retransmits, an RTT

@@ -171,9 +171,9 @@ type Link struct {
 	// lastPongNonce what this side's own pings confirm.
 	confirmed uint64
 	peerHeard time.Time
-	// streamSeen is when stream bytes last arrived, in Unix nanoseconds; see
-	// movedLocked.
-	streamSeen atomic.Int64
+	// trafficSeen is when validated payload traffic (IP, data, or stream) last
+	// arrived, in Unix nanoseconds; see movedLocked.
+	trafficSeen atomic.Int64
 	// received is when anything last arrived from the peer, in Unix
 	// nanoseconds: what a client compares across its edges.
 	received        atomic.Int64
