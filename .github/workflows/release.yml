@@ -43,6 +43,19 @@ jobs:
         run: sudo -E env "PATH=$PATH" go test -v -count=1 ./internal/agent -run 'TestDialSNAT|TestTCPSNATEgress|TestDeliver'
       - name: Run Go tests
         run: sudo -E env "PATH=$PATH" go test -count=1 ./...
+      - name: Check out wire compatibility baseline
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: 7bb9727e730852e10234c13459bcf896719ad9a9 # v0.2.7
+          path: .wire-baseline
+          persist-credentials: false
+      - name: Verify real TUN forwarding and v0.2.7 wire compatibility
+        timeout-minutes: 12
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping ethtool tcpdump tshark iperf3
+          go build -o "$HOME/graphnet-new" ./cmd/graphnet
+          (cd .wire-baseline && go build -o "$HOME/graphnet-old" ./cmd/graphnet)
+          sudo python3 scripts/wire_e2e.py "$HOME/graphnet-new" --old "$HOME/graphnet-old"
       - name: Check non-Linux builds
         run: |
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./client ./cmd/graphnet
