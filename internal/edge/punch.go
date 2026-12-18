@@ -156,7 +156,7 @@ func (m *Manager) installPunch(stream *carrier.Stream, identity ed25519.PublicKe
 		case <-old.stream.Done():
 		default:
 			m.mu.Unlock()
-			return false
+			return old.stream == stream
 		}
 	}
 	entry := &punched{stream: stream, identity: bytes.Clone(identity)}

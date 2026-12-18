@@ -458,3 +458,123 @@ func TestWaitForInstalledPunchWakesImmediately(t *testing.T) {
 		t.Fatalf("waitForInstalledPunch took %v, expected immediate wake", elapsed)
 	}
 }
+
+type fixedAddrConn struct {
+	net.Conn
+	local  net.Addr
+	remote net.Addr
+}
+
+func (c fixedAddrConn) LocalAddr() net.Addr  { return c.local }
+func (c fixedAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestInstallPunchReusesSameStreamAndRejectsConflict(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, keyA, _ := ed25519.GenerateKey(rand.Reader)
+	_, keyB, _ := ed25519.GenerateKey(rand.Reader)
+	peerPub := keyB.Public().(ed25519.PublicKey)
+
+	mA, err := New(ctx, keyA, "127.0.0.1", 0, receiveEach(func(context.Context, model.ID, []byte) error { return nil }), zeroHeaders{}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mA.Close()
+
+	netID := testutil.ID(1)
+	nodeA := testutil.ID(21)
+	nodeB := testutil.ID(22)
+	edgeID := testutil.ID(31)
+	if err := mA.Apply(model.Snapshot{
+		Schema: model.SchemaVersion, Revision: 1, AgentID: testutil.ID(11), ListenPort: mA.Port(),
+		Networks: []model.NetworkConfig{{
+			ID: netID, Name: "net", CIDR: netip.MustParsePrefix("10.99.0.0/24"), MTU: 1280, Cipher: model.AES128GCM,
+			Self: model.Node{ID: nodeA, AgentID: testutil.ID(11), Name: "A", Address: netip.MustParseAddr("10.99.0.1"), Client: true},
+			Directory: []model.Destination{
+				{NodeID: nodeA, Address: netip.MustParseAddr("10.99.0.1"), Client: true, Index: 1},
+				{NodeID: nodeB, Address: netip.MustParseAddr("10.99.0.2"), Index: 2},
+			},
+			Peers: []model.Peer{{
+				Node:      model.Node{ID: nodeB, AgentID: testutil.ID(12), Name: "B", Address: netip.MustParseAddr("10.99.0.2")},
+				PublicKey: peerPub,
+				Edge:      model.Edge{ID: edgeID, A: nodeA, B: nodeB, Weight: 10, Enabled: true, Transports: []model.Transport{model.TCP}, Methods: model.ConnectionMethods{HolePunch: true}},
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	localAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41001}
+	remoteAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41002}
+
+	a1, b1 := net.Pipe()
+	t.Cleanup(func() { a1.Close(); b1.Close() })
+	s1 := carrier.NewStream(fixedAddrConn{Conn: a1, local: localAddr, remote: remoteAddr}, true)
+	t.Cleanup(func() { s1.Close() })
+
+	a2, b2 := net.Pipe()
+	t.Cleanup(func() { a2.Close(); b2.Close() })
+	s2 := carrier.NewStream(fixedAddrConn{Conn: a2, local: localAddr, remote: remoteAddr}, true)
+	t.Cleanup(func() { s2.Close() })
+
+	if !mA.installPunch(s1, peerPub) {
+		t.Fatal("initial installPunch(s1) returned false")
+	}
+
+	k := punchKey{
+		remote:   netip.MustParseAddrPort("127.0.0.1:41002"),
+		identity: [32]byte(peerPub),
+		local:    netip.MustParseAddrPort("127.0.0.1:41001"),
+	}
+	mA.mu.Lock()
+	entry1 := mA.punches[k]
+	notify1 := mA.punchNotify
+	mA.mu.Unlock()
+	if entry1 == nil || entry1.stream != s1 {
+		t.Fatalf("installed entry = %+v, want s1", entry1)
+	}
+
+	// Re-installing the exact same live stream for the same peer must succeed
+	// without replacing the entry or starting a duplicate accept loop.
+	if !mA.installPunch(s1, peerPub) {
+		t.Fatal("duplicate installPunch(s1) returned false, want true")
+	}
+	mA.mu.Lock()
+	entryAfterReuse := mA.punches[k]
+	notifyAfterReuse := mA.punchNotify
+	mA.mu.Unlock()
+	if entryAfterReuse != entry1 {
+		t.Fatal("duplicate installPunch(s1) replaced existing punch entry")
+	}
+	if notifyAfterReuse != notify1 {
+		t.Fatal("duplicate installPunch(s1) re-triggered punchNotify")
+	}
+
+	// A different stream on the same four-tuple while s1 is live must be rejected.
+	if mA.installPunch(s2, peerPub) {
+		t.Fatal("conflicting installPunch(s2) returned true, want false")
+	}
+	mA.mu.Lock()
+	entryAfterConflict := mA.punches[k]
+	mA.mu.Unlock()
+	if entryAfterConflict != entry1 {
+		t.Fatal("conflicting installPunch(s2) altered existing punch entry")
+	}
+
+	// Once s1 is closed, s2 can take over the slot.
+	s1.Close()
+	select {
+	case <-s1.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("s1.Done() did not close")
+	}
+	if !mA.installPunch(s2, peerPub) {
+		t.Fatal("installPunch(s2) after s1 closed returned false")
+	}
+	mA.mu.Lock()
+	entry2 := mA.punches[k]
+	mA.mu.Unlock()
+	if entry2 == nil || entry2.stream != s2 {
+		t.Fatalf("replacement entry = %+v, want s2", entry2)
+	}
+}
