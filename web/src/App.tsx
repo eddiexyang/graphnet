@@ -703,7 +703,7 @@ function CreateNetwork({
 }) {
   const [name, setName] = useState('')
   const [cidr, setCIDR] = useState('10.42.0.0/24')
-  const [mtu, setMTU] = useState(1440)
+  const [mtu, setMTU] = useState(1425)
   const [mtuInvalid, setMtuInvalid] = useState(false)
   const [keyExchange, setKeyExchange] = useState('x25519-mlkem768')
   const [cipher, setCipher] = useState('aes-128-gcm')

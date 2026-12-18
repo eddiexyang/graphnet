@@ -124,7 +124,14 @@ func TestCreateNetworkDefaultAndExplicitKeyExchange(t *testing.T) {
 		t.Fatalf("default KeyExchange = %q, want %q", st.Networks[0].KeyExchange, model.KEXX25519MLKEM768)
 	}
 
-	st = post(map[string]any{"name": "pure-pq", "cidr": "10.43.0.0/24", "key_exchange": "mlkem1024"}, http.StatusCreated)
+	if got := st.Networks[0].MTU; got != 1425 {
+		t.Fatalf("default MTU = %d, want 1425", got)
+	}
+
+	st = post(map[string]any{"name": "pure-pq", "cidr": "10.43.0.0/24", "key_exchange": "mlkem1024", "mtu": 1440}, http.StatusCreated)
+	if got := st.Networks[1].MTU; got != 1440 {
+		t.Fatalf("explicit MTU = %d, want 1440", got)
+	}
 	if st.Networks[1].KeyExchange != model.KEXMLKEM1024 {
 		t.Fatalf("explicit KeyExchange = %q, want %q", st.Networks[1].KeyExchange, model.KEXMLKEM1024)
 	}
