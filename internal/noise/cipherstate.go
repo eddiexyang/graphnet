@@ -151,3 +151,18 @@ func (o *DatagramOpener) shift(n uint64) {
 		o.seen[0] <<= rest
 	}
 }
+
+// Counter24 unwraps a compact packet number around the next expected one.
+// Heartbeats pass their full number directly to Open, sharing this window.
+func (o *DatagramOpener) Counter24(low uint32) uint64 {
+	const period = 1 << 24
+	expected := o.highest
+	c := expected&^(period-1) | uint64(low)&(period-1)
+	if c <= expected && expected-c >= period/2 && c <= ^uint64(0)-period {
+		return c + period
+	}
+	if c > expected && c-expected > period/2 && c >= period {
+		return c - period
+	}
+	return c
+}

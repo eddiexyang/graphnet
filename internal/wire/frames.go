@@ -5,7 +5,7 @@ import (
 	"errors"
 )
 
-// UDP frames. A datagram's first byte is its type:
+// Legacy UDP frames. Negotiated compact data headers are in compact.go.
 //
 //	Init  [0x01][suite][Noise message 1]
 //	Resp  [0x02][receiver index 4][Noise message 2]
@@ -20,7 +20,7 @@ const (
 	UDPRespHeaderSize = 5
 	UDPDataHeaderSize = 9
 	// MaxUDPFrame is a Data frame of the largest Link message.
-	MaxUDPFrame = UDPDataHeaderSize + MaxPlaintext + TagSize
+	MaxUDPFrame = SyncUDPHeader + MaxPlaintext + TagSize
 )
 
 // TagSize is the AEAD tag that ends every sealed frame.
@@ -57,7 +57,7 @@ func UDPReceiver(frame []byte) (uint32, bool) {
 // UDPCounterLow returns the low 32 bits of a Data frame's counter.
 func UDPCounterLow(frame []byte) uint32 { return binary.BigEndian.Uint32(frame[5:9]) }
 
-// Stream frames on TCP: [index 4][body length 2][body]. On an index,
+// Legacy TCP frames are [index 4][body length 2][body]. On an index,
 // the opener's first body is suite ‖ message 1, the second, the other way, is
 // message 2, and later bodies are sealed Link messages whose additional data
 // is the 6-byte header. On WebSocket a message is [index 4][body] and

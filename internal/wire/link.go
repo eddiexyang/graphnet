@@ -158,3 +158,10 @@ func ParseCredit(raw []byte) (uint64, error) {
 	}
 	return binary.BigEndian.Uint64(raw[1:]), nil
 }
+
+// CompactIP reserves the high half of the Link kind space for IP hops 1..127.
+const CompactIP byte = 0x80
+
+func CanCompactIP(p []byte) bool {
+	return len(p) > 2 && p[0] == MsgIP && p[1] > 0 && p[1] < CompactIP
+}

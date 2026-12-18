@@ -122,3 +122,23 @@ func FuzzLinkMessages(f *testing.F) {
 		UDPReceiver(raw)
 	})
 }
+
+func TestShortTCP(t *testing.T) {
+	for _, i := range []uint16{1, 511, 512, 1023} {
+		for _, size := range []int{17, 255, 256, 1417, MaxStreamBody} {
+			var h [3]byte
+			PutShortTCP(h[:], i, size)
+			if got, n, err := ParseShortTCP(h[:]); err != nil || got != i || n != size {
+				t.Fatalf("%x: %d %d %v", h, got, n, err)
+			}
+		}
+	}
+	for _, raw := range [][]byte{{}, {1, 2}, {0, 0, 17}, {0, 64, 16}, {255, 255, 255}} {
+		if _, _, err := ParseShortTCP(raw); err == nil {
+			t.Fatalf("accepted %x", raw)
+		}
+	}
+	if i, n, err := ParseShortTCP([]byte{0, 0, 0}); i != 0 || n != 0 || err != nil {
+		t.Fatal("rejected escape")
+	}
+}

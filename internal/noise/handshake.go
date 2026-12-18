@@ -67,7 +67,7 @@ type InitiatorConfig struct {
 	Carrier  Carrier
 	// Index is the initiator's receive index, stated in P1.
 	Index uint32
-	// Parameters are the carrier's parameters; no carrier states any.
+	// Parameters are the carrier's authenticated framing offer.
 	Parameters []byte
 	// Timestamp overrides the clock when non-zero (tests).
 	Timestamp uint64
