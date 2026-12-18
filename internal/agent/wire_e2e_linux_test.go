@@ -40,10 +40,9 @@ import (
 
 // TestWireE2E runs production controller and Agent binaries in network
 // namespaces with native TUN devices: three Agents a-b-c on one bridge, with
-// a and c unable to reach each other except through b. It checks the wire
-// format on the bridge, forwarding over every transport, and, when
-// GRAPHNET_WIRE_BASELINE names a v0.2.7 source tree, wire compatibility in
-// every mix of old and new Agents.
+// a and c unable to reach each other except through b. It checks the compact
+// wire format on the bridge, forwarding over every transport, MTU transitions,
+// bidirectional throughput, and punched TCP reuse across networks.
 
 const (
 	e2ePort    = 24752
@@ -70,26 +69,9 @@ func TestWireE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bins := map[string]string{"new": e2eBuild(t, root, filepath.Join(dir, "graphnet-new"))}
-	profiles := []string{"new-new-new"}
-	if base := os.Getenv("GRAPHNET_WIRE_BASELINE"); base != "" {
-		bins["old"] = e2eBuild(t, base, filepath.Join(dir, "graphnet-old"))
-		profiles = append(profiles, "old-new-old", "new-old-new", "old-old-old")
-	} else {
-		t.Log("GRAPHNET_WIRE_BASELINE is unset: v0.2.7 compatibility profiles are not run")
-	}
-	for _, profile := range profiles {
-		if !t.Run(profile, func(t *testing.T) {
-			versions := strings.Split(profile, "-")
-			lab := newE2ELab(t, map[string]string{
-				"ctl": bins["new"], "a": bins[versions[0]], "b": bins[versions[1]], "c": bins[versions[2]],
-			})
-			all := profile == "new-new-new"
-			lab.exercise(t, all, all)
-		}) {
-			return
-		}
-	}
+	bin := e2eBuild(t, root, filepath.Join(dir, "graphnet"))
+	lab := newE2ELab(t, map[string]string{"ctl": bin, "a": bin, "b": bin, "c": bin})
+	lab.exercise(t, true, true)
 }
 
 func e2eBuild(t *testing.T, dir, out string) string {

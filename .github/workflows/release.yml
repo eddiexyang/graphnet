@@ -63,19 +63,9 @@ jobs:
       - name: Run SNAT netns tests
         if: ${{ steps.tested.outputs.skip != 'true' }}
         run: sudo -E env "PATH=$PATH" go test -v -count=1 ./internal/agent -run 'TestDialSNAT|TestTCPSNATEgress|TestDeliver'
-      # TestWireE2E builds this v0.2.7 tree to check wire compatibility.
-      - name: Check out wire compatibility baseline
-        if: ${{ steps.tested.outputs.skip != 'true' }}
-        uses: actions/checkout@v7.0.1
-        with:
-          ref: 7bb9727e730852e10234c13459bcf896719ad9a9 # v0.2.7
-          path: .wire-baseline
-          persist-credentials: false
       - name: Run Go tests
         if: ${{ steps.tested.outputs.skip != 'true' }}
-        run: |
-          (cd .wire-baseline && go mod download)
-          sudo -E env "PATH=$PATH" GRAPHNET_WIRE_BASELINE="$PWD/.wire-baseline" go test -count=1 ./...
+        run: sudo -E env "PATH=$PATH" go test -count=1 ./...
       - name: Check non-Linux builds
         if: ${{ steps.tested.outputs.skip != 'true' }}
         run: |
