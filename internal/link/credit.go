@@ -21,6 +21,7 @@ const (
 )
 
 type credit struct {
+	compact bool
 	mu      sync.Mutex
 	changed chan struct{} // closed when limit grows
 	sent    uint64
@@ -45,7 +46,13 @@ func creditExempt(payload []byte) bool {
 	return false
 }
 
-func sealedSize(payload []byte) uint64 { return uint64(len(payload) + noise.TagSize) }
+func (c *credit) sealedSize(payload []byte) uint64 {
+	n := len(payload) + noise.TagSize
+	if c.compact && wire.CanCompactIP(payload) {
+		n--
+	}
+	return uint64(n)
+}
 
 // take waits until the peer's credit covers the first message, and returns
 // how many of payloads, in order, it covers; their bytes count as sent.
@@ -55,10 +62,10 @@ func (c *credit) take(ctx context.Context, payloads [][]byte) (int, error) {
 		n, sent := 0, c.sent
 		for n < len(payloads) {
 			if !creditExempt(payloads[n]) {
-				if sent+sealedSize(payloads[n]) > c.limit {
+				if sent+c.sealedSize(payloads[n]) > c.limit {
 					break
 				}
-				sent += sealedSize(payloads[n])
+				sent += c.sealedSize(payloads[n])
 			}
 			n++
 		}
@@ -95,7 +102,7 @@ func (c *credit) consumed(payload []byte) (uint64, bool) {
 		return 0, false
 	}
 	c.mu.Lock()
-	c.taken += sealedSize(payload)
+	c.taken += c.sealedSize(payload)
 	step := max(uint64(creditWindow/2), c.window/2)
 	if c.taken-c.granted < step {
 		c.mu.Unlock()

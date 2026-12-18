@@ -277,3 +277,34 @@ func TestEncoders(t *testing.T) {
 	s.add("streamproxy/request", req.Bytes())
 	s.check(t, "encoders.txt")
 }
+
+func TestCompact(t *testing.T) {
+	cryptotest.SetGlobalRandom(t, 7)
+	var s samples
+	for _, transport := range []noise.Carrier{noise.UDP, noise.TCP} {
+		profile := wire.CompactUDP
+		if transport == noise.TCP {
+			profile = wire.CompactTCP
+		}
+		params := wire.CompactParams(profile, 0x123)
+		_, _, r, _ := carrierHandshake(t, transport, noise.AES128GCM, noise.X25519, 0x123, 0x123, params, params)
+		plain := []byte{wire.CompactIP | 32, 0x45, 0, 0, 20}
+		if transport == noise.TCP {
+			s.add("tcp/params", params)
+			h := make([]byte, wire.CompactTCPHeader)
+			wire.PutShortTCP(h, 0x123, len(plain)+wire.TagSize)
+			seal, _ := noise.NewStreamSealer(r.Suite, r.Send)
+			s.add("tcp/ip", seal.Seal(h, h, plain))
+		} else {
+			s.add("udp/params", params)
+			h := make([]byte, wire.CompactUDPHeader)
+			wire.PutShortUDP(h, 0x123, 0x123456)
+			seal, _ := noise.NewDatagramSealer(r.Suite, r.Send)
+			s.add("udp/ip", seal.Seal(h, 0x123456, h, plain))
+			h = make([]byte, wire.SyncUDPHeader)
+			wire.PutSyncUDP(h, 0x123, 0x100000001)
+			s.add("udp/sync", seal.Seal(h, 0x100000001, h, wire.AppendPing(nil, 1, 0)))
+		}
+	}
+	s.check(t, "compact.txt")
+}

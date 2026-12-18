@@ -38,6 +38,7 @@ type initKey struct {
 // punching; a NAT mapping must never be discovered on a different socket
 // than the one carrying peer traffic.
 type UDP struct {
+	short        map[uint16]*Datagram
 	sockets      []*net.UDPConn
 	batchSockets map[*net.UDPConn]*udpBatchSocket
 	mu           sync.Mutex
@@ -56,13 +57,15 @@ type UDP struct {
 // Datagram is one Link's frames on the UDP socket, received under its own
 // index.
 type Datagram struct {
+	short         uint16
 	mtu           mtuCounter
 	replyControl  []byte
 	batchSend     *udpBatchSend
 	hub           *UDP
 	index         uint32
 	remote        netip.AddrPort // guarded by hub.mu
-	roaming       map[uint32]netip.AddrPort
+	roaming       map[[wire.TagSize]byte]netip.AddrPort
+	roamPending   atomic.Bool
 	init          *initKey
 	incoming      *packetbuf.Queue
 	done          chan struct{}
@@ -138,6 +141,7 @@ func (h *UDP) stop() {
 			peer.closeOnce.Do(func() { close(peer.done); peer.incoming.Close() })
 		}
 		clear(h.peers)
+		clear(h.short)
 		clear(h.inits)
 		h.pending = 0
 	})
@@ -273,10 +277,20 @@ func (h *UDP) receivePackets(socket *net.UDPConn, packets []udpPacket) {
 				if raw[0] != wire.UDPData {
 					continue
 				}
-				peer.roamLocked(wire.UDPCounterLow(raw), remote)
+				peer.roamLocked(raw, remote)
 			}
 		default:
-			continue
+			i, _, header := wire.CompactDatagram(raw)
+			if header == 0 {
+				continue
+			}
+			peer = h.short[i]
+			if peer == nil {
+				continue
+			}
+			if remote != peer.remote {
+				peer.roamLocked(raw, remote)
+			}
 		}
 		if peer != previous || count == len(pending) {
 			flush()
@@ -314,28 +328,32 @@ func (h *UDP) initPeerLocked(raw []byte, remote netip.AddrPort, p udpPacket) *Da
 	}
 }
 
-// roamLocked remembers that the Data frame with counterLow came from remote.
-func (d *Datagram) roamLocked(counterLow uint32, remote netip.AddrPort) {
+// Match an address change to the exact authenticated tag. Truncated
+// counters can repeat or collide with a forged packet from another address.
+func (d *Datagram) roamLocked(raw []byte, remote netip.AddrPort) {
 	if d.roaming == nil {
-		d.roaming = map[uint32]netip.AddrPort{}
+		d.roaming = map[[wire.TagSize]byte]netip.AddrPort{}
 	}
 	if len(d.roaming) >= maxRoaming {
 		clear(d.roaming)
 	}
-	d.roaming[counterLow] = remote
+	d.roaming[[wire.TagSize]byte(raw[len(raw)-wire.TagSize:])] = remote
+	d.roamPending.Store(true)
 }
 
-// Roamed tells the Datagram that the Data frame with counterLow
-// authenticated with the highest counter yet: replies go to its source from
-// now on.
-func (d *Datagram) Roamed(counterLow uint32) {
+// Roamed is called only after authenticating a new highest counter.
+func (d *Datagram) Roamed(tag [wire.TagSize]byte) {
+	if !d.roamPending.Load() {
+		return
+	}
 	d.hub.mu.Lock()
 	defer d.hub.mu.Unlock()
-	remote, ok := d.roaming[counterLow]
+	remote, ok := d.roaming[tag]
 	if !ok {
 		return
 	}
 	clear(d.roaming)
+	d.roamPending.Store(false)
 	// The batch sender is rebuilt for the new address on the next send.
 	d.remote, d.replyControl, d.batchSend = remote, nil, nil
 }
@@ -420,6 +438,9 @@ func (d *Datagram) closeLocked() {
 		d.incoming.Close()
 		if d.hub.peers[d.index] == d {
 			delete(d.hub.peers, d.index)
+			if d.short != 0 {
+				delete(d.hub.short, d.short)
+			}
 			if !d.authenticated.Load() {
 				d.hub.pending--
 			}

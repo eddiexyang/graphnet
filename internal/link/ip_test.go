@@ -294,3 +294,13 @@ func TestClosedLinkReleasesEveryBuffer(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestCompactIPPrefixRoundTrip(t *testing.T) {
+	for _, hop := range []byte{1, 32, 127} {
+		b := []byte{0, 0, 0, 0, 0, 0, wire.CompactIP | hop, 0x45, 1}
+		plain, err := restoreIP(b, b[6:], 6)
+		if err != nil || !bytes.Equal(plain, []byte{wire.MsgIP, hop, 0x45, 1}) || &plain[2] != &b[7] {
+			t.Fatalf("hop %d: %x %v", hop, plain, err)
+		}
+	}
+}

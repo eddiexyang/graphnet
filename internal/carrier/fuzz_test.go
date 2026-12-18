@@ -84,3 +84,18 @@ func FuzzUDPReceive(f *testing.F) {
 		}
 	})
 }
+
+func FuzzCompactHeader(f *testing.F) {
+	f.Add([]byte{0x80, 0, 1, 0, 0})
+	f.Add([]byte{0, 0, 0})
+	f.Fuzz(func(t *testing.T, b []byte) {
+		wire.CompactDatagram(b)
+		if i, n, err := wire.ParseShortTCP(b); err == nil {
+			var h [3]byte
+			wire.PutShortTCP(h[:], i, n)
+			if !bytes.Equal(h[:], b[:3]) {
+				t.Fatalf("%x", b)
+			}
+		}
+	})
+}

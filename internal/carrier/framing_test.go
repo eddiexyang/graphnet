@@ -299,3 +299,48 @@ func TestDirectStreamHalfClosePreservesReverseDirection(t *testing.T) {
 		t.Fatalf("la expected io.EOF, got %v", err)
 	}
 }
+
+func TestCompactTransitionAndExtendedFrames(t *testing.T) {
+	a, b := net.Pipe()
+	s, r := NewStream(a, true), NewStream(b, true)
+	defer s.Close()
+	defer r.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	from, _ := s.Open(1)
+	to, _ := r.Open(1)
+	if from.ReserveCompact() != 1 || !from.EnableCompact(1) || !to.EnableCompact(1) {
+		t.Fatal("alias")
+	}
+	short := make([]byte, 3+17)
+	wire.PutShortTCP(short, 1, 17)
+	go func() {
+		for range 3 {
+			if err := from.SendCompact(ctx, short); err != nil {
+				return
+			}
+			if err := from.Send(ctx, frame(2, []byte("handshake"))); err != nil {
+				return
+			}
+		}
+	}()
+	extra, err := r.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []*StreamLink{to, extra} {
+		for count := 0; count < 3; {
+			batch, err := l.ReceiveOwnedBatch(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, b := range batch {
+				if l == to && len(b.Data) != 6+17 || l == extra && !bytes.Equal(b.Data, frame(2, []byte("handshake"))) {
+					t.Fatalf("%x", b.Data)
+				}
+				b.Release()
+				count++
+			}
+		}
+	}
+}

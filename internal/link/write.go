@@ -145,6 +145,8 @@ func (l *Link) writeLoop() {
 		limit = len(messages)
 	}
 	// Alternate stream frames and packets when both are waiting.
+	channel, _ := l.channel.(*NoiseChannel)
+	compact := channel != nil && channel.short != 0
 	preferStreams := false
 	defer l.wg.Done()
 	defer func() {
@@ -197,6 +199,11 @@ func (l *Link) writeLoop() {
 						data.buffer.Release()
 						continue
 					}
+					// This buffer is exclusively owned until the write completes.
+					if compact && wire.CanCompactIP(data.raw) {
+						data.raw = data.raw[1:]
+						data.raw[0] |= wire.CompactIP
+					}
 					messages[count], owners[count] = data.raw, data.buffer
 					count++
 				}
@@ -225,6 +232,8 @@ func (l *Link) writeLoop() {
 			switch {
 			case raw[0] == wire.MsgData, raw[0] == wire.MsgStream:
 				l.tx.Add(uint64(len(raw) - 1))
+			case compact && raw[0] >= wire.CompactIP:
+				l.tx.Add(uint64(len(raw) - 1 + wire.OverlayHeaderSize))
 			case raw[0] == wire.MsgIP:
 				l.tx.Add(uint64(len(raw) - 2 + wire.OverlayHeaderSize))
 			}

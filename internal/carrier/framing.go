@@ -2,7 +2,9 @@ package carrier
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -15,12 +17,17 @@ import (
 )
 
 // Stream is a reliable byte stream, such as a TCP connection, that carries
-// Links as frames [index 4][length 2][body]. A direct connection carries one
+// Links in legacy or negotiated compact frames. A direct connection carries one
 // Link and reads only when that Link reads, so a slow reader slows the peer
 // through the kernel's TCP window. A shared connection (a hole-punched one)
 // carries several Links; a reader goroutine hands each frame to its Link's
 // queue and never blocks, and the Links bound what they send with credit.
 type Stream struct {
+	aliases      [1024]uint32
+	negotiated   chan struct{}
+	enabled      bool // protected by mu
+	readCompact  bool // protected by the single reader
+	writeCompact bool // protected by sendMu
 	conn         net.Conn
 	shared       atomic.Bool
 	reader       *bufio.Reader
@@ -57,7 +64,7 @@ var ErrCreditOverrun = errors.New("peer sent past its credit")
 // NewStream carries Links over conn; shared is for a connection that several
 // Links share.
 func NewStream(conn net.Conn, shared bool) *Stream {
-	s := &Stream{conn: conn, reader: bufio.NewReaderSize(conn, 64<<10), links: map[uint32]*StreamLink{}, retired: map[uint32]bool{}, accept: make(chan *StreamLink, 16), done: make(chan struct{})}
+	s := &Stream{negotiated: make(chan struct{}), conn: conn, reader: bufio.NewReaderSize(conn, 64<<10), links: map[uint32]*StreamLink{}, retired: map[uint32]bool{}, accept: make(chan *StreamLink, 16), done: make(chan struct{})}
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		s.writeBuffers = func(parts net.Buffers) (int64, error) { return parts.WriteTo(tcp) }
 	} else if writer, ok := conn.(buffersWriter); ok {
@@ -178,7 +185,7 @@ func (s *Stream) dispatch() {
 }
 
 func (s *Stream) deliver(frame *packetbuf.Buffer) {
-	index, _, _ := wire.ParseStreamHeader(frame.Data)
+	index := binary.BigEndian.Uint32(frame.Data)
 	s.mu.Lock()
 	l := s.links[index]
 	if l == nil {
@@ -233,29 +240,23 @@ func (s *Stream) readFrames(ctx context.Context, limit int) (out []*packetbuf.Bu
 		}
 	}()
 	for len(out) < limit {
-		if len(out) > 0 && s.reader.Buffered() < wire.StreamHeaderSize {
-			break
-		}
-		header, peekErr := s.reader.Peek(wire.StreamHeaderSize)
+		header, alias, size, peekErr := s.peekFrame(ctx, len(out) > 0)
 		if peekErr != nil {
 			err = ctxError(ctx, peekErr)
-			if len(out) == 0 && len(header) == 0 && errors.Is(err, io.EOF) && !s.shared.Load() {
-				cleanEOF = true
-			}
+			cleanEOF = errors.Is(err, io.EOF) && !s.shared.Load()
 			return out, err
 		}
-		_, size, err := wire.ParseStreamHeader(header)
-		if err != nil {
-			return out, err
+		if header < 0 {
+			continue
 		}
-		if len(out) > 0 && s.reader.Buffered() < wire.StreamHeaderSize+size {
+		if header == 0 || len(out) > 0 && s.reader.Buffered() < header+size {
 			break
 		}
-		frame := packetbuf.Get(wire.StreamHeaderSize + size)
-		out = append(out, frame)
-		if _, err := io.ReadFull(s.reader, frame.Data); err != nil {
-			return out, ctxError(ctx, err)
+		frame, readErr := s.readFrame(header, alias, size)
+		if readErr != nil {
+			return out, ctxError(ctx, readErr)
 		}
+		out = append(out, frame)
 	}
 	return out, nil
 }
@@ -263,6 +264,10 @@ func (s *Stream) readFrames(ctx context.Context, limit int) (out []*packetbuf.Bu
 // write sends whole frames under the stream's write lock; a failed write
 // fails the connection, since a partial frame cannot be resumed.
 func (s *Stream) write(ctx context.Context, frames []byte) error {
+	return s.writeMode(ctx, frames, false)
+}
+
+func (s *Stream) writeMode(ctx context.Context, frames []byte, compact bool) error {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	cleanup, err := deadline(ctx, s.conn.SetWriteDeadline)
@@ -270,7 +275,7 @@ func (s *Stream) write(ctx context.Context, frames []byte) error {
 		return err
 	}
 	defer cleanup()
-	if err := ctxError(ctx, writeFull(s.conn, frames)); err != nil {
+	if err := ctxError(ctx, s.writeLocked(frames, compact)); err != nil {
 		s.Close()
 		return err
 	}
@@ -290,6 +295,14 @@ func (s *Stream) writeParts(ctx context.Context, parts [][]byte) error {
 	size := 0
 	for _, part := range parts {
 		size += len(part)
+	}
+	if s.writeCompact {
+		// Gather the fallback frames before inserting their escape prefixes.
+		if err := s.writeLocked(bytes.Join(parts, nil), false); err != nil {
+			s.Close()
+			return err
+		}
+		return nil
 	}
 	if s.writeBuffers != nil {
 		n, err := s.writeBuffers(net.Buffers(parts))
@@ -422,7 +435,7 @@ func (l *StreamLink) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buffer
 		return nil, err
 	}
 	for _, frame := range frames {
-		if index, _, _ := wire.ParseStreamHeader(frame.Data); index != l.index {
+		if index := binary.BigEndian.Uint32(frame.Data); index != l.index {
 			packetbuf.ReleaseAll(frames)
 			l.stream.Close()
 			return nil, errors.New("frame for another Link on a direct stream")

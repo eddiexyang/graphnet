@@ -13,6 +13,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/noise"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 // Hot-path benchmarks, compared across changes with benchstat: allocs/op
@@ -159,6 +160,39 @@ func BenchmarkChannelBatch(b *testing.B) {
 					}
 					got += len(bufs)
 					packetbuf.ReleaseAll(bufs)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkWireHeader(b *testing.B) {
+	for _, profile := range []string{"tcp", "tcp-short", "udp", "udp-short"} {
+		b.Run(profile, func(b *testing.B) {
+			var h [64]byte
+			b.ReportAllocs()
+			for i := uint64(0); b.Loop(); i++ {
+				switch profile {
+				case "tcp":
+					wire.PutStreamHeader(h[:], 1, 1418)
+					if _, n, err := wire.ParseStreamHeader(h[:]); n != 1418 || err != nil {
+						b.Fatal(err)
+					}
+				case "tcp-short":
+					wire.PutShortTCP(h[:], 1, 1417)
+					if _, n, err := wire.ParseShortTCP(h[:]); n != 1417 || err != nil {
+						b.Fatal(err)
+					}
+				case "udp":
+					wire.PutUDPDataHeader(h[:], 1, uint32(i))
+					if id, ok := wire.UDPReceiver(h[:]); !ok || id != 1 || wire.UDPCounterLow(h[:]) != uint32(i) {
+						b.Fatal("counter")
+					}
+				case "udp-short":
+					wire.PutShortUDP(h[:], 1, i)
+					if id, n, size := wire.CompactDatagram(h[:]); id != 1 || n != i&0xffffff || size != wire.CompactUDPHeader {
+						b.Fatal("short header")
+					}
 				}
 			}
 		})

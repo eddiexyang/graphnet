@@ -496,8 +496,8 @@ func TestReceiveOwnedBatchDeliversDataBeforeMsgClose(t *testing.T) {
 // datagramFrom seals message as c would and sends it from conn.
 func datagramFrom(t *testing.T, c *NoiseChannel, n uint64, conn *net.UDPConn, to net.Addr, message []byte) {
 	t.Helper()
-	header := make([]byte, wire.UDPDataHeaderSize)
-	wire.PutUDPDataHeader(header, c.remoteIndex, uint32(n))
+	header := make([]byte, wire.CompactUDPHeader)
+	wire.PutShortUDP(header, c.short, n)
 	if _, err := conn.WriteTo(c.dgramSeal.Seal(header, n, header, message), to); err != nil {
 		t.Fatal(err)
 	}
@@ -533,8 +533,8 @@ func TestUDPRoaming(t *testing.T) {
 
 	// A forged message from a new address does not move the Link.
 	forger := socket()
-	header := make([]byte, wire.UDPDataHeaderSize)
-	wire.PutUDPDataHeader(header, p.dialer.remoteIndex, uint32(newer+1))
+	header := make([]byte, wire.CompactUDPHeader)
+	wire.PutShortUDP(header, p.dialer.short, newer+1)
 	forger.WriteTo(append(header, make([]byte, 32)...), listener)
 
 	moved := socket()
@@ -559,7 +559,7 @@ func TestMessageSizeLimit(t *testing.T) {
 	for _, kind := range []noise.Carrier{noise.UDP, noise.TCP, noise.WS} {
 		p := channels(t, kind, noise.AES128GCM, noise.X25519)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		largest := bytes.Repeat([]byte{wire.MsgIP}, wire.MaxPlaintext)
+		largest := bytes.Repeat([]byte{wire.MsgStream}, wire.MaxPlaintext)
 		roundTrip(t, p.dialer, p.acceptor, [][]byte{largest})
 		if err := p.dialer.Send(ctx, append(largest, 0)); err == nil {
 			t.Errorf("%d: sent a %d-byte message", kind, wire.MaxPlaintext+1)
@@ -569,17 +569,17 @@ func TestMessageSizeLimit(t *testing.T) {
 			continue
 		}
 		recorded := p.wire()
-		found := false
-		for i := 0; i+wire.StreamHeaderSize <= len(recorded); {
-			_, size, err := wire.ParseStreamHeader(recorded[i : i+wire.StreamHeaderSize])
-			if err != nil {
-				t.Fatal(err)
-			}
-			found = found || size == 9099
-			i += wire.StreamHeaderSize + size
+		_, n, err := wire.ParseStreamHeader(recorded)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !found {
-			t.Error("no 9099-byte frame for the largest message")
+		rest := recorded[wire.StreamHeaderSize+n:]
+		if len(rest) != 4+3+9099 || !bytes.Equal(rest[:4], make([]byte, 4)) {
+			t.Fatalf("missing switch or wrong length %d", len(rest))
+		}
+		i, size, err := wire.ParseShortTCP(rest[4:])
+		if err != nil || i != p.dialer.short || size != 9099 {
+			t.Fatalf("short frame %d/%d: %v", i, size, err)
 		}
 	}
 }
@@ -674,8 +674,8 @@ func TestUDPDropsForgedDatagrams(t *testing.T) {
 	listener := p.dialer.RemoteAddr()
 	next := p.dialer.dgramSeal.Next()
 	for i := range packetbuf.BatchSize + 12 {
-		forged := make([]byte, wire.UDPDataHeaderSize, wire.UDPDataHeaderSize+64)
-		wire.PutUDPDataHeader(forged, p.dialer.remoteIndex, uint32(next+1+uint64(i)))
+		forged := make([]byte, wire.CompactUDPHeader, wire.CompactUDPHeader+64)
+		wire.PutShortUDP(forged, p.dialer.short, next+1+uint64(i))
 		forged = append(forged, bytes.Repeat([]byte{0xaa}, 64)...)
 		if _, err := conn.WriteTo(forged, listener); err != nil {
 			t.Fatal(err)
@@ -956,5 +956,59 @@ func TestCreditEndsOnAFrameBoundary(t *testing.T) {
 	}
 	if err := <-next; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCompactCounterRecovery(t *testing.T) {
+	p := channels(t, noise.UDP, noise.AES128GCM, noise.X25519)
+	if p.dialer.short == 0 || p.acceptor.short == 0 {
+		t.Fatal("no compact UDP")
+	}
+	const base = uint64(1<<36 + 33)
+	seal := func(n uint64, full bool) []byte {
+		h := make([]byte, wire.SyncUDPHeader)
+		msg := wire.AppendPing(nil, 1, 0)
+		if full {
+			wire.PutSyncUDP(h, p.dialer.short, n)
+		} else {
+			h = h[:wire.CompactUDPHeader]
+			wire.PutShortUDP(h, p.dialer.short, n)
+			msg = []byte{0xa0, 0x45}
+		}
+		return p.dialer.dgramSeal.Seal(h, n, h, msg)
+	}
+	open := func(raw []byte) []byte {
+		plain, err := p.acceptor.open(context.Background(), raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plain
+	}
+	if open(seal(base, false)) != nil {
+		t.Fatal("accepted wrong counter")
+	}
+	forged := seal(base, true)
+	forged[4] ^= 1
+	if open(forged) != nil {
+		t.Fatal("forged sync")
+	}
+	if open(seal(base, true)) == nil || open(seal(base, true)) != nil {
+		t.Fatal("sync/replay")
+	}
+	if !bytes.Equal(open(seal(base+1, false)), []byte{wire.MsgIP, 32, 0x45}) {
+		t.Fatal("failed to resume")
+	}
+}
+
+func TestCompactCredit(t *testing.T) {
+	c := newCredit(nil, nil)
+	c.compact = true
+	data := []byte{wire.MsgIP, 32, 0x45}
+	if _, err := c.take(context.Background(), [][]byte{data}); err != nil {
+		t.Fatal(err)
+	}
+	c.consumed(data)
+	if c.taken != 18 || c.sent != 18 {
+		t.Fatal(c.taken, c.sent)
 	}
 }

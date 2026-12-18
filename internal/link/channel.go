@@ -66,6 +66,7 @@ type NoiseChannel struct {
 	created     time.Time
 	localIndex  uint32
 	remoteIndex uint32
+	short       uint16 // peer UDP alias or shared TCP alias, zero on legacy Links
 
 	sendMu     sync.Mutex
 	streamSeal *noise.StreamSealer
@@ -201,7 +202,8 @@ func DialChannel(parent context.Context, conn carrier.Conn, cfg DialConfig) (cha
 	}
 	ctx, cancel := context.WithTimeout(parent, handshakeTimeout)
 	defer cancel()
-	initiator, err := noise.NewInitiator(noise.InitiatorConfig{Identity: cfg.Identity, Peer: cfg.Peer, Suite: cfg.Suite, KEX: cfg.KEX, Carrier: cfg.Carrier, Index: index})
+	offer := compactOffer(conn)
+	initiator, err := noise.NewInitiator(noise.InitiatorConfig{Parameters: offer, Identity: cfg.Identity, Peer: cfg.Peer, Suite: cfg.Suite, KEX: cfg.KEX, Carrier: cfg.Carrier, Index: index})
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +232,15 @@ func DialChannel(parent context.Context, conn carrier.Conn, cfg DialConfig) (cha
 	} else if keys.PeerIndex != index {
 		return nil, errors.New("handshake index differs from the frame's")
 	}
-	return newChannel(conn, f, keys, cfg.Peer, index, remote)
+	short, err := confirmCompact(conn, offer, keys.PeerParameters)
+	if err != nil {
+		return nil, err
+	}
+	c, err := newChannel(conn, f, keys, cfg.Peer, index, remote)
+	if err == nil {
+		c.setCompact(short)
+	}
+	return c, err
 }
 
 // awaitResp sends init and returns the peer's message 2, sending init again
@@ -336,6 +346,7 @@ func AcceptChannel(parent context.Context, conn carrier.Conn, kind noise.Carrier
 		suite, msg1 = body[0], body[1:]
 	}
 	var peer ed25519.PublicKey
+	var short uint16
 	msg2, keys, err := noise.Respond(identity, noise.Suite(suite), kind, msg1, replay, func(in noise.Initiation) (noise.Response, error) {
 		var err error
 		if peer, err = authorize(in); err != nil {
@@ -347,7 +358,9 @@ func AcceptChannel(parent context.Context, conn carrier.Conn, kind noise.Carrier
 				return noise.Response{}, errors.New("invalid Link index")
 			}
 		}
-		return noise.Response{Index: index}, nil
+		var params []byte
+		params, short = answerCompact(conn, in.Parameters)
+		return noise.Response{Index: index, Parameters: params}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -370,6 +383,7 @@ func AcceptChannel(parent context.Context, conn carrier.Conn, kind noise.Carrier
 	if f == udpFraming {
 		c.resend = resp
 	}
+	c.setCompact(short)
 	return c, nil
 }
 
@@ -395,6 +409,13 @@ func newChannel(conn carrier.Conn, f framing, keys noise.Result, peer ed25519.Pu
 	return c, nil
 }
 
+func (c *NoiseChannel) setCompact(i uint16) {
+	c.short = i
+	if c.credit != nil {
+		c.credit.compact = i != 0
+	}
+}
+
 func newStreamCredit(s *carrier.StreamLink) *credit {
 	return newCredit(func() uint64 {
 		win, ok := s.ReceiveWindow()
@@ -417,6 +438,7 @@ func (c *NoiseChannel) Share() bool {
 	}
 	s.Stream().Share()
 	c.credit = newStreamCredit(s)
+	c.credit.compact = c.short != 0
 	return true
 }
 
@@ -459,10 +481,9 @@ func (c *NoiseChannel) sendExempt(ctx context.Context, payload []byte) error {
 func (c *NoiseChannel) send(ctx context.Context, payloads [][]byte) error {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
-	header := c.framing.header()
 	needed := 0
 	for _, payload := range payloads {
-		needed += header + len(payload) + noise.TagSize
+		needed += c.headerSize(payload) + len(payload) + noise.TagSize
 	}
 	if cap(c.sendBuffer) < needed {
 		c.sendBuffer = make([]byte, 0, needed)
@@ -472,21 +493,44 @@ func (c *NoiseChannel) send(ctx context.Context, payloads [][]byte) error {
 	defer clear(frames)
 	for i, payload := range payloads {
 		start := len(out)
+		header := c.headerSize(payload)
 		out = out[:start+header]
 		h := out[start:]
+		// Public Send accepts immutable messages. The owned Link writer already
+		// packed IP in place, so only external callers need the staging copy.
+		if c.short != 0 && wire.CanCompactIP(payload) {
+			packed := out[len(out) : len(out)+len(payload)-1]
+			packed[0] = wire.CompactIP | payload[1]
+			copy(packed[1:], payload[2:])
+			payload = packed
+		}
 		switch c.framing {
 		case udpFraming:
 			n := c.dgramSeal.Next()
-			wire.PutUDPDataHeader(h, c.remoteIndex, uint32(n))
+			switch header {
+			case wire.CompactUDPHeader:
+				wire.PutShortUDP(h, c.short, n)
+			case wire.SyncUDPHeader:
+				wire.PutSyncUDP(h, c.short, n)
+			default:
+				wire.PutUDPDataHeader(h, c.remoteIndex, uint32(n))
+			}
 			out = c.dgramSeal.Seal(out, n, h, payload)
 		case streamFraming:
-			wire.PutStreamHeader(h, c.remoteIndex, len(payload)+noise.TagSize)
+			if c.short != 0 {
+				wire.PutShortTCP(h, c.short, len(payload)+noise.TagSize)
+			} else {
+				wire.PutStreamHeader(h, c.remoteIndex, len(payload)+noise.TagSize)
+			}
 			out = c.streamSeal.Seal(out, h, payload)
 		case wsFraming:
 			binary.BigEndian.PutUint32(h, c.remoteIndex)
 			out = c.streamSeal.Seal(out, h, payload)
 		}
 		frames[i] = out[start:]
+	}
+	if c.short != 0 && c.framing == streamFraming {
+		return c.conn.(*carrier.StreamLink).SendCompact(ctx, out)
 	}
 	if writer, ok := c.conn.(carrier.FrameWriter); ok {
 		return writer.SendFrames(ctx, out)
@@ -584,36 +628,74 @@ func (c *NoiseChannel) ReceiveOwnedBatch(ctx context.Context) ([]*packetbuf.Buff
 // CREDIT, which it applies.
 func (c *NoiseChannel) open(ctx context.Context, frame []byte) ([]byte, error) {
 	var plain []byte
-	switch c.framing {
-	case udpFraming:
-		switch frame[0] {
-		case wire.UDPInit:
+	if len(frame) == 0 {
+		return nil, nil
+	}
+	header := c.framing.header()
+	if c.framing == udpFraming {
+		if frame[0] == wire.UDPInit {
 			if c.resend != nil {
 				c.conn.Send(ctx, c.resend)
 			}
 			return nil, nil
-		case wire.UDPData:
-			low := wire.UDPCounterLow(frame)
-			opened, highest, err := c.dgramOpen.Open(c.dgramOpen.Counter(low), frame[:wire.UDPDataHeaderSize], frame[wire.UDPDataHeaderSize:])
-			if err != nil {
+		}
+		var n uint64
+		var low uint32
+		if c.short != 0 {
+			_, counter, size := wire.CompactDatagram(frame)
+			if size == 0 {
 				return nil, nil
 			}
-			if highest {
-				if d, ok := c.conn.(*carrier.Datagram); ok {
-					d.Roamed(low)
-				}
+			low = uint32(counter)
+			header = size
+			n = counter
+			if size == wire.CompactUDPHeader {
+				n = c.dgramOpen.Counter24(low)
 			}
-			plain = opened
-		default:
+		} else {
+			if frame[0] != wire.UDPData || len(frame) <= header+noise.TagSize {
+				return nil, nil
+			}
+			low = wire.UDPCounterLow(frame)
+			n = c.dgramOpen.Counter(low)
+		}
+		tag := [wire.TagSize]byte(frame[len(frame)-wire.TagSize:])
+		opened, highest, err := c.dgramOpen.Open(n, frame[:header], frame[header:])
+		if err != nil {
 			return nil, nil
 		}
-	default:
-		header := c.framing.header()
-		opened, err := c.streamOpen.Open(frame[:header], frame[header:])
+		if highest {
+			if d, ok := c.conn.(*carrier.Datagram); ok {
+				d.Roamed(tag)
+			}
+		}
+		plain = opened
+	} else {
+		if len(frame) <= header+noise.TagSize {
+			return nil, errors.New("short encrypted frame")
+		}
+		aad := frame[:header]
+		if c.framing == streamFraming {
+			if (frame[4]&0x80 != 0) != (c.short != 0) {
+				return nil, errors.New("unexpected stream framing")
+			}
+			if c.short != 0 {
+				aad = frame[header-wire.CompactTCPHeader : header]
+				wire.PutShortTCP(aad, c.short, len(frame)-header)
+			}
+		}
+		opened, err := c.streamOpen.Open(aad, frame[header:])
 		if err != nil {
 			return nil, err
 		}
 		plain = opened
+	}
+	if c.short != 0 {
+		var err error
+		plain, err = restoreIP(frame, plain, header)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if c.credit != nil && len(plain) > 0 {
 		switch plain[0] {

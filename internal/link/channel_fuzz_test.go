@@ -12,6 +12,8 @@ import (
 func FuzzChannelOpen(f *testing.F) {
 	f.Add([]byte{wire.UDPData, 0, 0, 0, 1, 0, 0, 0, 0})
 	f.Add(make([]byte, 40))
+	f.Add(append([]byte{0x80, 1, 0, 0, 1}, make([]byte, 17)...))
+	f.Add(append([]byte{wire.SyncUDP, 0, 1}, make([]byte, 25)...))
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		for _, kind := range []noise.Carrier{noise.UDP, noise.TCP} {
 			p := channels(t, kind, noise.ChaChaPoly, noise.X25519)
