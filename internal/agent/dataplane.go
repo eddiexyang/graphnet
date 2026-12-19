@@ -568,6 +568,11 @@ func (r *DataPlane) readTunnelPackets(network model.ID, device *runtimeTunnel, b
 		// otherwise it is forwarded as packets. Consecutive datagrams stay
 		// batched.
 		start := 0
+		// A read that queued more than one packet for the writers is an
+		// input quantum: a datagram batch, or one TCP segmentation offload
+		// packet split into its segments. Owned TCP reads return one packet
+		// at a time, so the batch size alone never sees them.
+		quantum := n > 1
 		for i, raw := range packets[:n] {
 			if !ippkt.IsTCP(raw) {
 				continue
@@ -594,13 +599,14 @@ func (r *DataPlane) readTunnelPackets(network model.ID, device *runtimeTunnel, b
 			}
 			// Owned reads may keep the kernel's partial checksum.
 			r.forwardTCP(state, network, raw, segmentSizes[i], segmentSizes[i] == 0 && owners[i] == nil)
+			quantum = quantum || segmentSizes[i] > 0
 		}
 		if start < n {
 			state.router.FromTunnelBatch(r.ctx, network, packets[start:n])
 		}
 		clear(packets[:n])
 		releaseOwners()
-		if n > 1 {
+		if quantum {
 			// A nonblocking TUN can supply consecutive bursts indefinitely.
 			// Let notified packet writers drain before another input quantum,
 			// especially when the Agent has only one runnable processor. One
