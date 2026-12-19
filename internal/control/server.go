@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -46,8 +47,11 @@ type Server struct {
 	streamWG     sync.WaitGroup
 	streams      map[model.ID]*websocket.Conn
 	watchers     map[chan struct{}]bool
-	statuses     map[model.ID]model.AgentStatus
-	db           *store.Store
+	statuses       map[model.ID]model.AgentStatus
+	metricsEnabled bool
+	meters         map[model.ID]*agentMeter
+	reportErrors   atomic.Uint64
+	db             *store.Store
 	auth         *auth
 	ca           *pki.Authority
 	log            *slog.Logger
@@ -68,6 +72,8 @@ type Options struct {
 	// AgentAssetDirectory holds the Agent binaries served at
 	// /assets/agent/<version>/<os>-<arch>. Empty serves none.
 	AgentAssetDirectory string
+	// Metrics enables in-memory metering for Prometheus scraping.
+	Metrics bool
 }
 
 func New(db *store.Store, options Options) (*Server, error) {
@@ -93,7 +99,8 @@ func New(db *store.Store, options Options) (*Server, error) {
 		mux: http.NewServeMux(), tunnelMux: http.NewServeMux(),
 		done: make(chan struct{}), eventClients: map[[32]byte]int{},
 		streams: map[model.ID]*websocket.Conn{}, watchers: map[chan struct{}]bool{},
-		statuses: map[model.ID]model.AgentStatus{}, usedChallenges: map[[16]byte]time.Time{},
+		statuses: map[model.ID]model.AgentStatus{}, metricsEnabled: options.Metrics,
+		meters: map[model.ID]*agentMeter{}, usedChallenges: map[[16]byte]time.Time{},
 	}
 	if _, err := rand.Read(s.challengeKey[:]); err != nil {
 		return nil, err

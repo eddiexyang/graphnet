@@ -39,7 +39,7 @@ const model = "internal/model"
 
 // Control-plane packages, and the data-plane packages they may use.
 var controlPlane = []string{
-	"internal/controlcarrier", "internal/control", "internal/cluster", "internal/store", "internal/pki",
+	"internal/controlcarrier", "internal/control", "internal/controlmetrics", "internal/cluster", "internal/store", "internal/pki",
 	"internal/update", "internal/geoip", "internal/webui", "internal/resources", "internal/wintunsetup",
 	"internal/boltcompat",
 }

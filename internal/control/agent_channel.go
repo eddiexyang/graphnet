@@ -289,14 +289,17 @@ func (s *Server) readAgent(ctx context.Context, conn *websocket.Conn, id model.I
 				message.Report.Links = links
 			}
 			if err := validateReport(snapshot, *message.Report); err != nil {
+				s.reportErrors.Add(1)
 				return err
 			}
 			s.mu.Lock()
 			if s.streams[id] == conn {
+				now := time.Now()
 				status := s.statuses[id]
-				status.Connected, status.LastSeen = true, time.Now()
+				status.Connected, status.LastSeen = true, now
 				if fullReport {
-					status.ReportedAt = status.LastSeen
+					status.ReportedAt = now
+					s.recordMetricsLocked(id, *message.Report, now)
 				}
 				message.Report.LinkState = keepRoutes(status.LinkState, message.Report.LinkState)
 				events := retainEvents(status.Events, message.Report.Events)

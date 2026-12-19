@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/cluster"
 	"github.com/eddiexyang/graphnet/internal/control"
 	"github.com/eddiexyang/graphnet/internal/controlcarrier"
+	"github.com/eddiexyang/graphnet/internal/controlmetrics"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/store"
 )
@@ -103,6 +105,7 @@ func runServerContext(parent context.Context, args []string) error {
 	data := fs.String("data-dir", "./graphnet-data", "private persistent state directory")
 	hosts := fs.String("tls-hosts", "localhost,127.0.0.1,::1", "comma-separated TLS hostnames/IPs")
 	insecure := fs.Bool("http", false, "serve plaintext HTTP on loopback for local development")
+	metricsListen := fs.String("metrics-listen", "", "Prometheus metrics HTTP listen address (disabled when empty)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -126,7 +129,7 @@ func runServerContext(parent context.Context, args []string) error {
 		return err
 	}
 	for ctx.Err() == nil {
-		reload, err := serveController(ctx, *listen, *data, *hosts, *insecure, updater)
+		reload, err := serveController(ctx, *listen, *data, *hosts, *insecure, *metricsListen, updater)
 		if err != nil {
 			return err
 		}
@@ -137,7 +140,7 @@ func runServerContext(parent context.Context, args []string) error {
 	return nil
 }
 
-func serveController(ctx context.Context, listen, data, hosts string, insecure bool, updater agentcontrolsync.Updater) (bool, error) {
+func serveController(ctx context.Context, listen, data, hosts string, insecure bool, metricsListen string, updater agentcontrolsync.Updater) (bool, error) {
 	db, err := store.Open(filepath.Join(data, "controller.db"))
 	if err != nil {
 		return false, err
@@ -155,6 +158,7 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 		// Agent binaries ship beside the web UI, as assets/agent/<version>/
 		// under the working directory (the image's /usr/local/share/graphnet).
 		AgentAssetDirectory: agentAssetDirectory(),
+		Metrics:             metricsListen != "",
 	})
 	if err != nil {
 		return false, err
@@ -206,6 +210,39 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 			}
 		}()
 	}
+	var metricsErr chan error
+	stopMetrics := func() {}
+	if metricsListen != "" {
+		metricsListener, err := net.Listen("tcp", metricsListen)
+		if err != nil {
+			return false, err
+		}
+		metricsServer := &http.Server{
+			Handler:           controlmetrics.Handler(app),
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      30 * time.Second,
+		}
+		metricsErr = make(chan error, 1)
+		metricsClosed := make(chan struct{})
+		go func() {
+			defer close(metricsClosed)
+			if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				metricsErr <- err
+			}
+		}()
+		var stopOnce sync.Once
+		stopMetrics = func() {
+			stopOnce.Do(func() {
+				shutdown, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				defer cancel()
+				if err := metricsServer.Shutdown(shutdown); err != nil {
+					metricsServer.Close()
+				}
+				<-metricsClosed
+			})
+		}
+		defer stopMetrics()
+	}
 	done := make(chan error, 1)
 	go func() {
 		if insecure {
@@ -214,7 +251,7 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 			done <- carriers.Serve()
 		}
 	}()
-	slog.Info("GraphNet controller starting", "listen", listen, "tls", !insecure, "ca", filepath.Join(data, "ca.pem"))
+	slog.Info("GraphNet controller starting", "listen", listen, "tls", !insecure, "metrics_listen", metricsListen, "ca", filepath.Join(data, "ca.pem"))
 	reload := false
 	select {
 	case err := <-done:
@@ -222,10 +259,13 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 			return false, nil
 		}
 		return false, err
+	case err := <-metricsErr:
+		return false, err
 	case <-ctx.Done():
 	case <-app.Reload():
 		reload = true
 	}
+	stopMetrics()
 	app.Close()
 	if runtime != nil {
 		runtime.Close()
