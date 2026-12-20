@@ -56,6 +56,7 @@ type Info struct {
 	Transport                 model.Transport
 }
 type Options struct {
+	Track func(*Link) func()
 	// Heartbeat probes every Link at a fixed cadence: Link failure drives
 	// route convergence, so idle Links fail as quickly as busy ones.
 	Heartbeat, Timeout, WriteTimeout, RenewAfter time.Duration
@@ -152,19 +153,22 @@ type Link struct {
 	up       atomic.Pointer[func()]
 	// keep, set by its Edge, lets a selected Link keep probing and carrying
 	// traffic after missed health checks until a replacement takes over.
-	keep         atomic.Pointer[func() bool]
-	held         bool
-	control      chan []byte
-	ownedPackets *packetbuf.Queue
-	queueMu      sync.Mutex
-	mu           sync.Mutex
-	pending      map[uint64]time.Time
-	nextPing     uint64
-	lastPong     time.Time
-	lastPing     time.Time
-	probeSince   time.Time
-	started      time.Time
-	peerPing     time.Time
+	keep           atomic.Pointer[func() bool]
+	held           bool
+	control        chan []byte
+	ownedPackets   *packetbuf.Queue
+	queueMu        sync.Mutex
+	mu             sync.Mutex
+	pending        map[uint64]time.Time
+	selectedProbes map[uint64]bool
+	probes         [2]model.ProbeCounters
+	recent         []probeOutcome
+	nextPing       uint64
+	lastPong       time.Time
+	lastPing       time.Time
+	probeSince     time.Time
+	started        time.Time
+	peerPing       time.Time
 	// A ping carries the nonce of the last pong its sender received. When
 	// that grows, the peer has received a newer message from this side:
 	// confirmed is the largest such nonce, peerHeard when it last grew, and
@@ -230,6 +234,10 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 		cancel()
 		return nil, err
 	}
+	var finish func()
+	if options.Track != nil {
+		finish = options.Track(l)
+	}
 	l.wg.Add(3)
 	go l.readLoop()
 	go l.writeLoop()
@@ -243,6 +251,9 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	go func() {
 		l.wg.Wait()
 		l.ownedPackets.Close()
+		if finish != nil {
+			finish()
+		}
 		close(l.done)
 	}()
 	return l, nil
@@ -371,6 +382,15 @@ func (l *Link) Stats() model.LinkStatus {
 		status.Received = time.Unix(0, at)
 	}
 	status.Accepted = l.options.Accepted
+	status.ProbeWindow = true
+	l.pruneOutcomes(time.Now())
+	for _, o := range l.recent {
+		if o.timeout {
+			status.RecentTimeout++
+		} else {
+			status.RecentSuccess++
+		}
+	}
 	return status
 }
 
@@ -402,4 +422,14 @@ func (l *Link) mtuErrors() model.MTUErrors {
 	}
 	m := r.MTUErrors()
 	return model.MTUErrors{MessageSize: m.MessageSize, Last: m.Last}
+}
+
+// Counters returns a consistent probe snapshot independently of selector state.
+func (l *Link) Counters() model.LinkCounters {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return model.LinkCounters{
+		CounterKey: model.CounterKey{NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, Transport: l.info.Transport, Accepted: l.options.Accepted},
+		RX:         l.rx.Load(), TX: l.tx.Load(), Dropped: l.dropped.Load(), MTUErrors: l.mtuErrors().Total(), Probes: l.probes,
+	}
 }

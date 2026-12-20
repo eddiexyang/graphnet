@@ -76,6 +76,11 @@ func (r *Reconciler) Report(version string) model.AgentReport {
 	r.mu.Unlock()
 	report.Resources = r.resources.Sample()
 	report.Links = r.runtime.Report()
+	if source, ok := r.runtime.(interface {
+		Telemetry() *model.ProcessTelemetry
+	}); ok {
+		report.Telemetry = source.Telemetry()
+	}
 	report.LinkState = r.runtime.LinkStateReport()
 	report.Counters = r.runtime.Counters()
 	if err := r.runtime.Health(); err != nil {

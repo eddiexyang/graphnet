@@ -80,6 +80,7 @@ type Manager struct {
 
 // Options configures transport and mux receive windows for a Manager.
 type Options struct {
+	Track        func(*link.Link) func()
 	StreamWindow uint64
 	// Record takes the Agent's events: Link transitions, MTU errors and
 	// handshake failures. It must not block.
@@ -90,7 +91,7 @@ func New(parent context.Context, identity ed25519.PrivateKey, host string, port 
 	if len(identity) != ed25519.PrivateKeySize || receive == nil || headers == nil {
 		return nil, errors.New("edge manager requires identity, packet receiver and headers")
 	}
-	m := &Manager{sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, record: opts.Record}
+	m := &Manager{linkOptions: link.Options{Track: opts.Track}, sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), receive: receive, headers: headers, edges: map[key]*Edge{}, slots: make(chan struct{}, 8), punchSlots: make(chan struct{}, 16), acceptSlots: make(chan struct{}, 64), punchNotify: make(chan struct{}), streamWindow: opts.StreamWindow, record: opts.Record}
 	listener, udp, err := listenTransports(parent, host, port, carrier.ListenTCP)
 	if err != nil {
 		return nil, err

@@ -287,6 +287,16 @@ func (s *Server) readAgent(ctx context.Context, conn *websocket.Conn, id model.I
 					}
 				}
 				message.Report.Links = links
+				if old := message.Report.Telemetry; old != nil {
+					filtered := *old
+					filtered.Links = nil
+					for _, v := range old.Links {
+						if e, ok := allowed[[2]model.ID{v.NetworkID, v.EdgeID}]; ok && slices.Contains(e.Transports, v.Transport) {
+							filtered.Links = append(filtered.Links, v)
+						}
+					}
+					message.Report.Telemetry = &filtered
+				}
 			}
 			if err := validateReport(snapshot, *message.Report); err != nil {
 				s.reportErrors.Add(1)
@@ -359,6 +369,9 @@ func validateReport(snapshot model.Snapshot, report model.AgentReport) error {
 		for _, peer := range n.Peers {
 			edges[[2]model.ID{n.ID, peer.Edge.ID}] = peer.Edge
 		}
+	}
+	if err := validateTelemetry(report.Telemetry, edges); err != nil {
+		return err
 	}
 	active := map[[2]model.ID]bool{}
 	links := map[string]bool{}
@@ -609,4 +622,39 @@ func retainEvents(kept, reported []model.AgentEvent) []model.AgentEvent {
 		out = out[len(out)-model.MaxRetainedEvents:]
 	}
 	return out
+}
+
+func validateTelemetry(t *model.ProcessTelemetry, edges map[[2]model.ID]model.Edge) error {
+	if t == nil {
+		return nil
+	}
+	if len(t.Links) > 4096 || len(t.Events) != len(model.EventKinds) {
+		return errors.New("invalid telemetry size")
+	}
+	for _, kind := range model.EventKinds {
+		if _, ok := t.Events[kind]; !ok {
+			return errors.New("missing event counter")
+		}
+	}
+	seen := make(map[model.CounterKey]bool)
+	for _, v := range t.Links {
+		edge, ok := edges[[2]model.ID{v.NetworkID, v.EdgeID}]
+		if !ok || !slices.Contains(edge.Transports, v.Transport) || seen[v.CounterKey] {
+			return errors.New("invalid telemetry key")
+		}
+		seen[v.CounterKey] = true
+		for _, p := range v.Probes {
+			left := p.Sent
+			for _, value := range [...]uint64{p.Success, p.Timeout, p.Cancelled, p.Pending} {
+				if value > left {
+					return errors.New("invalid probe outcome")
+				}
+				left -= value
+			}
+			if left != 0 || p.SumSeconds < 0 || math.IsNaN(p.SumSeconds) || math.IsInf(p.SumSeconds, 0) || !slices.IsSorted(p.Buckets[:]) || p.Buckets[len(p.Buckets)-1] > p.Success {
+				return errors.New("invalid probe totals")
+			}
+		}
+	}
+	return nil
 }

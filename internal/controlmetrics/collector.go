@@ -132,6 +132,12 @@ func NewCollector(source Source) *Collector {
 
 // Describe sends all metric descriptors to ch.
 func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- processCPU
+	ch <- linkDown
+	ch <- probeRTT
+	for _, d := range probeMetrics {
+		ch <- d
+	}
 	ch <- c.buildInfo
 	ch <- c.sourceUp
 	ch <- c.controllerLeader
@@ -222,6 +228,9 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.agentRuntimeError, prometheus.GaugeValue, boolFloat(st.RuntimeError != ""), aid)
 			ch <- prometheus.MustNewConstMetric(c.agentSessionRetained, prometheus.GaugeValue, float64(st.Counters["session_retained_bytes"]), aid)
 			if res := st.Resources; res != nil {
+				if res.ProcessCPUSeconds != nil {
+					ch <- prometheus.MustNewConstMetric(processCPU, prometheus.CounterValue, *res.ProcessCPUSeconds, aid)
+				}
 				if res.CPUPercent != nil {
 					ch <- prometheus.MustNewConstMetric(c.agentCPUPercent, prometheus.GaugeValue, *res.CPUPercent, aid)
 				}
@@ -275,6 +284,9 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			}
 		}
 
+		if st.Telemetry != nil {
+			collectProbes(ch, aid, st.Telemetry)
+		}
 		// Monotonic link counters.
 		for lk, totals := range am.LinkTotals {
 			nid, eid, tr := string(lk.NetworkID), string(lk.EdgeID), string(lk.Transport)
@@ -410,4 +422,48 @@ func Handler(source Source) http.Handler {
 		ErrorHandling:       promhttp.ContinueOnError,
 	}))
 	return mux
+}
+
+var processCPU = prometheus.NewDesc("graphnet_agent_process_cpu_seconds_total", "Process CPU time in seconds across all cores.", []string{"agent_id"}, nil)
+var linkDown = prometheus.NewDesc("graphnet_agent_link_down_total", "Previously up links closed by reason. Closed includes unclassified exits.", []string{"agent_id", "reason"}, nil)
+
+func probeDesc(name, help string) *prometheus.Desc {
+	return prometheus.NewDesc("graphnet_link_"+name, help, []string{"agent_id", "network_id", "edge_id", "transport", "role", "selected"}, nil)
+}
+
+var probeRTT = probeDesc("probe_rtt_seconds", "Round trip time of successful probes by selection at enqueue.")
+var probeMetrics = [...]*prometheus.Desc{
+	probeDesc("probes_sent_total", "Heartbeat probes queued for transmission."),
+	probeDesc("probes_success_total", "Queued probes answered in time."),
+	probeDesc("probes_timeout_total", "Queued probes expired without a response."),
+	probeDesc("probes_cancelled_total", "Probes pending when the link closed."),
+	probeDesc("probes_rejected_total", "Probe enqueue attempts rejected by a full queue."),
+	probeDesc("probes_pending", "Outstanding probes."),
+}
+
+func collectProbes(ch chan<- prometheus.Metric, aid string, t *model.ProcessTelemetry) {
+	for i, k := range model.DownReasons {
+		ch <- prometheus.MustNewConstMetric(linkDown, prometheus.CounterValue, float64(t.Down[i]), aid, k)
+	}
+	for _, v := range t.Links {
+		role := "dialer"
+		if v.Accepted {
+			role = "acceptor"
+		}
+		for i, p := range v.Probes {
+			labels := []string{aid, string(v.NetworkID), string(v.EdgeID), string(v.Transport), role, []string{"false", "true"}[i]}
+			for j, value := range [...]uint64{p.Sent, p.Success, p.Timeout, p.Cancelled, p.Rejected, p.Pending} {
+				typ := prometheus.CounterValue
+				if j == len(probeMetrics)-1 {
+					typ = prometheus.GaugeValue
+				}
+				ch <- prometheus.MustNewConstMetric(probeMetrics[j], typ, float64(value), labels...)
+			}
+			buckets := make(map[float64]uint64, len(model.RTTBounds))
+			for j, b := range model.RTTBounds {
+				buckets[b] = p.Buckets[j]
+			}
+			ch <- prometheus.MustNewConstHistogram(probeRTT, p.Success, p.SumSeconds, buckets, labels...)
+		}
+	}
 }

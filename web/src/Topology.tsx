@@ -59,6 +59,7 @@ import {
   type Edge,
   nodeState,
   latencyLabel,
+  probeLabel,
   edgeView,
   createEdge,
   newID,
@@ -1885,7 +1886,7 @@ export default function Topology({
                         <>
                           <div className="link-metrics">
                             <span>{latencyLabel(end.report)} RTT</span>
-                            <span>{(end.report.loss * 100).toFixed(1)}% loss</span>
+                            <span>{probeLabel(end.report)}</span>
                             <span>↓ {bytes(end.report.rx_bytes)}</span>
                             <span>↑ {bytes(end.report.tx_bytes)}</span>
                           </div>

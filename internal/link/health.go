@@ -280,7 +280,7 @@ func (l *Link) recordPong(nonce uint64, now time.Time) {
 		l.rtt = (l.rtt*4 + sample) / 5
 	}
 	l.lastPong, l.probeSince = now, time.Time{}
-	delete(l.pending, nonce)
+	l.completeProbe(nonce, now, false)
 	recovered := l.recoverLocked(now)
 	l.mu.Unlock()
 	if recovered {
@@ -371,7 +371,7 @@ func (l *Link) heartbeat(now time.Time) bool {
 	timeout := l.timeoutLocked()
 	for seq, sent := range l.pending {
 		if now.Sub(sent) >= timeout {
-			delete(l.pending, seq)
+			l.completeProbe(seq, now, true)
 			l.lost++
 		}
 	}
@@ -410,6 +410,10 @@ func (l *Link) heartbeat(now time.Time) bool {
 		return true
 	}
 	l.nextPing++
+	idx := 0
+	if l.loggedActive.Load() {
+		idx = 1
+	}
 	raw := wire.AppendPing(make([]byte, 0, wire.PingSize), l.nextPing, l.lastPongNonce)
 	select {
 	case l.control <- raw:
@@ -419,7 +423,56 @@ func (l *Link) heartbeat(now time.Time) bool {
 			l.probeSince = now
 		}
 		l.sent++
+		l.probes[idx].Sent++
+		l.probes[idx].Pending++
+		if idx == 1 {
+			if l.selectedProbes == nil {
+				l.selectedProbes = make(map[uint64]bool)
+			}
+			l.selectedProbes[l.nextPing] = true
+		}
 	default:
+		l.probes[idx].Rejected++
 	}
 	return true
+}
+
+type probeOutcome struct {
+	at      time.Time
+	timeout bool
+}
+
+func (l *Link) pruneOutcomes(now time.Time) {
+	for len(l.recent) > 0 && now.Sub(l.recent[0].at) >= 2*time.Minute {
+		l.recent = l.recent[1:]
+	}
+}
+
+// Caller holds mu. Attribute completions to the original selection even if
+// this link has since become a standby.
+func (l *Link) completeProbe(seq uint64, now time.Time, timeout bool) {
+	idx := 0
+	if l.selectedProbes[seq] {
+		idx = 1
+	}
+	delete(l.selectedProbes, seq)
+	elapsed := max(0, now.Sub(l.pending[seq]).Seconds())
+	delete(l.pending, seq)
+	p := &l.probes[idx]
+	if p.Pending > 0 {
+		p.Pending--
+	}
+	if timeout {
+		p.Timeout++
+	} else {
+		p.Success++
+		p.SumSeconds += elapsed
+		for i, upper := range model.RTTBounds {
+			if elapsed <= upper {
+				p.Buckets[i]++
+			}
+		}
+	}
+	l.pruneOutcomes(now)
+	l.recent = append(l.recent, probeOutcome{now, timeout})
 }

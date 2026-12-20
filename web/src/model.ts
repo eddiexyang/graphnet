@@ -104,6 +104,9 @@ export type Link = {
   active: boolean
   rtt_ms: number
   loss: number
+  probe_window?: boolean
+  recent_success?: number
+  recent_timeout?: number
   rx_bytes: number
   tx_bytes: number
   // state is where the Link stands in its Edge, since since; reason says why
@@ -143,6 +146,14 @@ export function linkRTT(link: Link | undefined): number | undefined {
   if (!link || !Number.isFinite(link.rtt_ms) || link.rtt_ms <= 0) return undefined
   return link.rtt_ms
 }
+export function probeLabel(link: Link) {
+  if (!link.probe_window) return `${(link.loss * 100).toFixed(1)}% lifetime timeouts`
+  const lost = link.recent_timeout ?? 0
+  const completed = lost + (link.recent_success ?? 0)
+  if (!completed) return '— probe timeouts (2m)'
+  return `${((lost * 100) / completed).toFixed(1)}% probe timeouts (2m · ${lost}/${completed})`
+}
+
 export function latencyLabel(link: Link | undefined) {
   const rtt = linkRTT(link)
   return rtt === undefined ? 'RTT unknown' : `${rtt.toFixed(1)} ms`

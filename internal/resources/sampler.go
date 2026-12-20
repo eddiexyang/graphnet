@@ -42,6 +42,9 @@ func (s *Sampler) Sample() *model.ResourceUsage {
 			GoMemoryBytes: values[0].Value.Uint64() - values[1].Value.Uint64(), HeapBytes: values[2].Value.Uint64(), Goroutines: values[3].Value.Uint64()}
 		cpu, err := s.cpu()
 		valid := err == nil && cpu >= 0 && !math.IsNaN(cpu) && !math.IsInf(cpu, 0)
+		if valid {
+			next.ProcessCPUSeconds = &cpu
+		}
 		if valid && s.cpuValid && cpu >= s.lastCPU && !s.last.IsZero() {
 			percent := 100 * (cpu - s.lastCPU) / now.Sub(s.last).Seconds()
 			if !math.IsNaN(percent) && !math.IsInf(percent, 0) && percent <= model.MaxCPUPercent {

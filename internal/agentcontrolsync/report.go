@@ -59,6 +59,7 @@ func routedReport(report model.AgentReport, routes map[model.ID][]model.Route, s
 }
 
 func idleLinkMetrics(link *model.LinkStatus) {
+	link.RecentSuccess, link.RecentTimeout = 0, 0
 	link.RTTMillis, link.Loss = 0, 0
 	link.RXBytes, link.TXBytes = 0, 0
 	link.Received = time.Time{}

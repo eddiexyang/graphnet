@@ -54,6 +54,7 @@ type runtimeState struct {
 }
 
 type DataPlane struct {
+	totals linkRegistry
 	// forwarding fires when configuration or routes change.
 	forwarding    changeSignal
 	gateway       gateway.Manager
@@ -206,6 +207,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 			port = 0
 		}
 		next.edges, err = edge.New(r.ctx, r.identity, r.options.BindHost, port, r.receiveBatch, headers{r}, edge.Options{
+			Track:        r.totals.track,
 			Record:       r.events.Add,
 			StreamWindow: r.options.StreamReceiveWindow,
 		})

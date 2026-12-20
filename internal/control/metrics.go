@@ -165,6 +165,12 @@ func (s *Server) recordMetricsLocked(id model.ID, report model.AgentReport, now 
 	if !s.metricsEnabled {
 		return
 	}
+	if report.Telemetry != nil {
+		// The process owns these totals. Re-baselining them here loses the
+		// first interval after every controller restart.
+		delete(s.meters, id)
+		return
+	}
 	m := s.meters[id]
 	if m == nil {
 		m = newAgentMeter()
@@ -344,7 +350,13 @@ func (s *Server) Metrics() (MetricsSnapshot, error) {
 			ls.Counters = maps.Clone(st.LinkState.Counters)
 			am.Status.LinkState = &ls
 		}
-		if m := s.meters[st.AgentID]; m != nil {
+		if st.Telemetry != nil {
+			if st.Connected && time.Since(st.ReportedAt) < 45*time.Second {
+				loadProcessMetrics(&am, allowedLinks[st.AgentID])
+			} else {
+				am.Status.Telemetry = nil
+			}
+		} else if m := s.meters[st.AgentID]; m != nil {
 			if len(m.linkTotals) > 0 {
 				allowed := allowedLinks[st.AgentID]
 				totals := make(map[LinkMetricKey]LinkTotals, len(m.linkTotals))
@@ -376,4 +388,41 @@ func (s *Server) Metrics() (MetricsSnapshot, error) {
 	})
 	snap.Agents = agents
 	return snap, nil
+}
+
+func loadProcessMetrics(am *AgentMetrics, allowed map[LinkMetricKey]bool) {
+	st := &am.Status
+	t := *st.Telemetry
+	t.Links = nil
+	am.LinkTotals = make(map[LinkMetricKey]LinkTotals)
+	for _, v := range st.Telemetry.Links {
+		k := LinkMetricKey{NetworkID: v.NetworkID, EdgeID: v.EdgeID, Transport: v.Transport}
+		if !allowed[k] {
+			continue
+		}
+		t.Links = append(t.Links, v)
+		a := am.LinkTotals[k]
+		a.RXBytes += v.RX
+		a.TXBytes += v.TX
+		a.Dropped += v.Dropped
+		a.MTUErrors += v.MTUErrors
+		am.LinkTotals[k] = a
+	}
+	t.Events = maps.Clone(t.Events)
+	am.Events = t.Events
+	st.Telemetry = &t
+	am.Counters = make(map[string]uint64)
+	for k := range meteredAgentCounters {
+		if v, ok := st.Counters[k]; ok {
+			am.Counters[k] = v
+		}
+	}
+	if st.LinkState != nil {
+		am.LinkStateCounters = make(map[string]uint64)
+		for k := range meteredLinkStateCounters {
+			if v, ok := st.LinkState.Counters[k]; ok {
+				am.LinkStateCounters[k] = v
+			}
+		}
+	}
 }

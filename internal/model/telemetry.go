@@ -3,6 +3,9 @@ package model
 import "time"
 
 type LinkStatus struct {
+	RecentSuccess uint64    `json:"recent_success"`
+	RecentTimeout uint64    `json:"recent_timeout"`
+	ProbeWindow   bool      `json:"probe_window,omitempty"`
 	NetworkID     ID        `json:"network_id"`
 	EdgeID        ID        `json:"edge_id"`
 	LinkID        string    `json:"link_id"`
@@ -135,14 +138,15 @@ const (
 )
 
 type AgentReport struct {
-	Update          *UpdateStatus  `json:"update,omitempty"`
-	Resources       *ResourceUsage `json:"resources,omitempty"`
-	Version         string         `json:"version"`
-	AppliedRevision uint64         `json:"applied_revision"`
-	RoutingHash     string         `json:"routing_hash,omitempty"`
-	ConfigError     string         `json:"config_error,omitempty"`
-	RuntimeError    string         `json:"runtime_error,omitempty"`
-	Links           []LinkStatus   `json:"links"`
+	Telemetry       *ProcessTelemetry `json:"telemetry,omitempty"`
+	Update          *UpdateStatus     `json:"update,omitempty"`
+	Resources       *ResourceUsage    `json:"resources,omitempty"`
+	Version         string            `json:"version"`
+	AppliedRevision uint64            `json:"applied_revision"`
+	RoutingHash     string            `json:"routing_hash,omitempty"`
+	ConfigError     string            `json:"config_error,omitempty"`
+	RuntimeError    string            `json:"runtime_error,omitempty"`
+	Links           []LinkStatus      `json:"links"`
 	// LinkState summarises the Agent's routing view; the controller only
 	// observes it, for example to show Agents whose view differs.
 	LinkState *LinkStateReport `json:"link_state,omitempty"`
@@ -195,3 +199,60 @@ type ControlMessage struct {
 	// tick rather than every idle report interval. Older Agents ignore it.
 	Live bool `json:"live,omitempty"`
 }
+
+// ProcessTelemetry is cumulative across link and manager replacements.
+// Absence identifies agents using the legacy per-link reporting protocol.
+type ProcessTelemetry struct {
+	Links  []LinkCounters           `json:"links"`
+	Down   [len(DownReasons)]uint64 `json:"down"`
+	Events map[string]uint64        `json:"events"`
+}
+
+type CounterKey struct {
+	NetworkID ID        `json:"network_id"`
+	EdgeID    ID        `json:"edge_id"`
+	Transport Transport `json:"transport"`
+	Accepted  bool      `json:"accepted"`
+}
+
+type LinkCounters struct {
+	CounterKey
+	RX, TX, Dropped, MTUErrors uint64
+	// Index 1 means selected at enqueue, even if selection changed before completion.
+	Probes [2]ProbeCounters
+}
+
+var RTTBounds = [...]float64{.001, .005, .01, .025, .05, .1, .2, .3, .5, 1, 2, 5}
+
+type ProbeCounters struct {
+	Sent, Success, Timeout, Cancelled, Rejected, Pending uint64
+	SumSeconds                                           float64
+	Buckets                                              [len(RTTBounds)]uint64
+}
+
+func (c *LinkCounters) Add(v LinkCounters) {
+	c.CounterKey = v.CounterKey
+	c.RX += v.RX
+	c.TX += v.TX
+	c.Dropped += v.Dropped
+	c.MTUErrors += v.MTUErrors
+	for i, b := range v.Probes {
+		a := &c.Probes[i]
+		a.Sent += b.Sent
+		a.Success += b.Success
+		a.Timeout += b.Timeout
+		a.Cancelled += b.Cancelled
+		a.Rejected += b.Rejected
+		a.Pending += b.Pending
+		a.SumSeconds += b.SumSeconds
+		for j, n := range b.Buckets {
+			a.Buckets[j] += n
+		}
+	}
+}
+
+// EventKinds is a finite vocabulary. A zero sample before the first event
+// lets Prometheus observe the first increment for each kind.
+var EventKinds = [...]string{EventLinkUp, EventLinkDown, EventLinkSelected, EventLinkDeselected, EventLinkHeld, EventLinkRecovered, EventEdgeDamped, EventMTUError, EventHandshakeFailed, EventRoutes, "other"}
+
+var DownReasons = [...]string{"timeout", "probe", "replaced", "rekey", "closed", "other"}

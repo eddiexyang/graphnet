@@ -622,7 +622,7 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 }
 
 // idleReportInterval bounds controller traffic for unchanged Agents.
-const idleReportInterval = 30 * time.Second
+const idleReportInterval = 10 * time.Second
 
 func (c *Client) sendEndpoints(ctx context.Context, conn *websocket.Conn) error {
 	c.mu.Lock()

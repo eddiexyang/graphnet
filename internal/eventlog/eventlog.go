@@ -1,6 +1,7 @@
 package eventlog
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -12,6 +13,8 @@ const Size = model.MaxReportedEvents
 
 // Log is a ring of numbered events. A nil Log records nothing.
 type Log struct {
+	counts [len(model.EventKinds)]uint64
+	down   [len(model.DownReasons)]uint64
 	mu     sync.Mutex
 	events []model.AgentEvent
 	next   int
@@ -28,6 +31,18 @@ func (l *Log) Add(e model.AgentEvent) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	kind := slices.Index(model.EventKinds[:], e.Kind)
+	if kind < 0 {
+		kind = len(l.counts) - 1
+	}
+	l.counts[kind]++
+	if e.Kind == model.EventLinkDown {
+		reason := slices.Index(model.DownReasons[:], e.Reason)
+		if reason < 0 {
+			reason = len(l.down) - 1
+		}
+		l.down[reason]++
+	}
 	l.seq++
 	e.Seq, e.At = l.seq, l.now()
 	if len(l.events) < Size {
@@ -53,4 +68,14 @@ func (l *Log) Since(seq uint64) []model.AgentEvent {
 		}
 	}
 	return out
+}
+
+func (l *Log) Totals() (map[string]uint64, [len(model.DownReasons)]uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	events := make(map[string]uint64, len(model.EventKinds))
+	for i, k := range model.EventKinds {
+		events[k] = l.counts[i]
+	}
+	return events, l.down
 }
