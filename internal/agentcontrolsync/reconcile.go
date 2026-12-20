@@ -36,6 +36,10 @@ type ApplyError struct{ Err error }
 func (e *ApplyError) Error() string { return "apply configuration: " + e.Err.Error() }
 func (e *ApplyError) Unwrap() error { return e.Err }
 
+type telemetrySource interface {
+	Telemetry() *model.ProcessTelemetry
+}
+
 type Reconciler struct {
 	cache       *Cache
 	resources   *resources.Sampler
@@ -76,9 +80,7 @@ func (r *Reconciler) Report(version string) model.AgentReport {
 	r.mu.Unlock()
 	report.Resources = r.resources.Sample()
 	report.Links = r.runtime.Report()
-	if source, ok := r.runtime.(interface {
-		Telemetry() *model.ProcessTelemetry
-	}); ok {
+	if source, ok := r.runtime.(telemetrySource); ok {
 		report.Telemetry = source.Telemetry()
 	}
 	report.LinkState = r.runtime.LinkStateReport()
