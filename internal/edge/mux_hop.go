@@ -3,7 +3,6 @@ package edge
 import (
 	"context"
 	"io"
-	"math"
 	"net"
 	"os"
 	"sync"
@@ -49,15 +48,21 @@ type muxStream struct {
 	// on it, or this side sent it a data frame. An acknowledgement before
 	// then would reach a peer without the stream and be lost.
 	peerKnows bool
-	// The receive window; see mux.shareLocked. A stream consuming has its
-	// share; window is that of a stream that stopped, idle. Acknowledgements
-	// state consumed, and the peer's state peerConsumed.
-	window       uint64
-	idle         bool
-	committed    uint64    // credit an idle stream holds, as shareLocked counted it
-	fresh        bool      // not yet counted by shareLocked
-	lastConsumed uint64    // consumed when shareLocked last saw it change
-	consuming    time.Time // then
+	// The receive window; see windowLocked. hold is what this hop's end
+	// holds of the connection from earlier hops. relay is the stream a relay
+	// sends what this one receives on, and upstream the stream relaying to
+	// this one, which credit, peerLimit-sendNext, lets send.
+	hold     uint64
+	recvMark uint64 // consumed when it became an end's: the chain handshake
+	// pending is set on a stream the peer opened until it is an end's
+	// (DeliverLocal) or a relay's (Pass): only then is it known how much it
+	// may hold, so until then it lets its sender send the initial window.
+	pending  bool
+	relay    *muxStream
+	upstream *muxStream
+	credit   atomic.Uint64
+	// Acknowledgements state taken, and the peer's state peerConsumed; see
+	// takenLocked.
 	peerConsumed uint64
 	finRecv      bool
 	finAt        uint64
@@ -98,18 +103,60 @@ type muxStream struct {
 // is acknowledged even when it opens no window.
 func (s *muxStream) reportDueLocked() bool {
 	if s.local {
-		return s.consumed != s.ackConsumed
+		return s.takenLocked() != s.ackConsumed
 	}
 	return s.delivered != s.ackDelivered
 }
 
-// windowLocked is the bytes past what the stream consumed that it lets the
-// sender send.
+// windowLocked is the bytes past what s consumed that it lets its sender
+// send: the mux's window, less what its end still holds from earlier hops,
+// so an end holds one window of the connection at most. At a relay it is
+// what the next hop lets the relay send on, so a relay holds only what is in
+// flight and the window is the far end's.
 func (s *muxStream) windowLocked() uint64 {
-	if s.idle {
-		return min(s.window, s.m.minShare)
+	switch {
+	case s.relay != nil:
+		return s.relay.credit.Load()
+	case s.pending:
+		return muxInitialWindow
 	}
-	return s.m.consumingWindowLocked(s)
+	return s.m.window - min(s.m.window, s.hold)
+}
+
+// takenLocked is the offset up to which the far end may drop what it keeps
+// of this stream: an end's hop reports what it received, which the end owns
+// from then on (see DeliverLocal); any other stream what its reader consumed.
+func (s *muxStream) takenLocked() uint64 {
+	if s.session && s.local {
+		return s.received
+	}
+	return s.consumed
+}
+
+// creditLocked publishes what the peer lets s send, for a stream relaying to
+// it.
+func (s *muxStream) creditLocked() {
+	s.credit.Store(s.peerLimit - min(s.peerLimit, s.sendNext))
+}
+
+// bufferedLocked counts n more received bytes waiting to be read.
+func (s *muxStream) bufferedLocked(n int) {
+	s.recvBytes += n
+	if g := s.m.g; g != nil && g.manager != nil {
+		g.manager.muxBuffered.Add(int64(n))
+	}
+}
+
+// windowOpenedLocked asks for an acknowledgement when s's window opened past
+// what it announced by enough to be worth one, and returns the Link to wake.
+func (s *muxStream) windowOpenedLocked() *link.Link {
+	window := s.windowLocked()
+	if s.err != nil || s.consumed+window <= s.advertised || s.consumed+window-s.advertised < min(muxAckThreshold, max(1, window/4)) {
+		return nil
+	}
+	s.ackDue = true
+	s.m.enqueueLocked(s)
+	return s.m.current
 }
 
 func (s *muxStream) ackFrameLocked() []byte {
@@ -119,13 +166,14 @@ func (s *muxStream) ackFrameLocked() []byte {
 		received++
 	}
 	limit := max(s.advertised, s.consumed+s.windowLocked())
-	raw := wire.AppendMuxAck(make([]byte, 0, wire.MuxSessionAckSize), s.id, wire.MuxAckFields{Received: received, Limit: limit, Consumed: s.consumed, Delivered: s.delivered, Relay: relay})
+	taken := s.takenLocked()
+	raw := wire.AppendMuxAck(make([]byte, 0, wire.MuxSessionAckSize), s.id, wire.MuxAckFields{Received: received, Limit: limit, Consumed: taken, Delivered: s.delivered, Relay: relay})
 	if relay {
 		s.ackDelivered = s.delivered
 	}
 	s.advertised = max(s.advertised, limit)
 	s.ackReceived = s.received
-	s.ackConsumed = s.consumed
+	s.ackConsumed = taken
 	s.ackDue = false
 	return raw
 }
@@ -133,7 +181,8 @@ func (s *muxStream) ackFrameLocked() []byte {
 // frameBuilder lays out data frames in pooled buffers as bytes arrive, as
 // peer.Stream's record builder does, taking a buffer only for bytes it holds.
 // Each frame's buffer has one owner per holder: the stream until the frame is
-// acknowledged, a session end's keep until delivery, and a Link while it
+// acknowledged, a session end's keep until the far end received it, and a
+// Link while it
 // sends the frame.
 type frameBuilder struct {
 	id     uint64
@@ -347,9 +396,10 @@ func (s *muxStream) publish(b *frameBuilder) error {
 	}
 	s.frames = append(s.frames, frames...)
 	s.sendNext += uint64(b.bytes)
+	s.creditLocked()
 	if s.keep != nil {
 		// Frames are immutable; the session end keeps their payloads until the
-		// far end delivered them. Under the lock, a reset of this hop either
+		// far end took them. Under the lock, a reset of this hop either
 		// follows the bytes into the keep or fails this publish.
 		for _, frame := range frames {
 			s.keep.Add(frame.raw[wire.MuxDataHeader:], frame.buf, frame.at+wire.MuxDataHeader)
@@ -436,15 +486,10 @@ func (s *muxStream) Write(p []byte) (int, error) {
 	defer s.writeMu.Unlock()
 	written := 0
 	for len(p) > 0 {
-		room, err := s.waitKeep(1)
-		if err != nil {
-			return written, s.errOr(err)
-		}
 		start, limit, err := s.reserve()
 		if err != nil {
 			return written, err
 		}
-		limit = min(limit, room)
 		b := s.newBuilder(start, min(len(p), limit))
 		b.Write(p[:b.limit])
 		if err := s.publish(b); err != nil {
@@ -470,15 +515,10 @@ func (s *muxStream) ReadFrom(src io.Reader) (int64, error) {
 	defer s.writeMu.Unlock()
 	var total int64
 	for {
-		room, err := s.waitKeep(1)
-		if err != nil {
-			return total, s.errOr(err)
-		}
 		start, limit, err := s.reserve()
 		if err != nil {
 			return total, err
 		}
-		limit = min(limit, room)
 		b := s.newBuilder(start, limit)
 		n, readErr := reader.ReadInto(b)
 		if n > 0 {
@@ -539,6 +579,63 @@ func (s *muxStream) Buffered() int {
 	return s.recvBytes
 }
 
+// Received reports how many bytes of the connection the stream received:
+// what it received past the chain handshake its end read before it took it.
+func (s *muxStream) Received() uint64 {
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	return s.received - min(s.received, s.recvMark)
+}
+
+// Hold sets what the stream's end still holds of the connection from
+// earlier hops, which the window leaves room for: as the end reads it, the
+// window opens.
+func (s *muxStream) Hold(n uint64) {
+	m := s.m
+	m.mu.Lock()
+	s.hold = n
+	l := s.windowOpenedLocked()
+	if l == nil && n == 0 && s.err == nil && s.consumed+s.windowLocked() > s.advertised {
+		// The last of it was read: the whole window opens at once.
+		s.ackDue = true
+		m.enqueueLocked(s)
+		l = m.current
+	}
+	m.mu.Unlock()
+	if l != nil {
+		l.WakeStreams()
+	}
+}
+
+// DropUnread drops what a failed stream received and was not read.
+func (s *muxStream) DropUnread() {
+	s.m.mu.Lock()
+	if s.err != nil {
+		s.dropUnreadLocked()
+	}
+	s.m.mu.Unlock()
+}
+
+func (s *muxStream) dropUnreadLocked() {
+	for _, chunk := range s.recv {
+		chunk.owner.Release()
+	}
+	s.recv = nil
+	s.bufferedLocked(-s.recvBytes)
+}
+
+// relayCreditGrew tells a relay's stream that the hop it relays to may send
+// more, which it passes on to its own sender.
+func (s *muxStream) relayCreditGrew() {
+	m := s.m
+	m.mu.Lock()
+	l := s.windowOpenedLocked()
+	m.mu.Unlock()
+	if l != nil {
+		l.WakeStreams()
+	}
+}
+
 // ReadWindow reports bytes that Read can return without waiting.
 func (s *muxStream) ReadWindow() (int, error) {
 	m := s.m
@@ -592,7 +689,7 @@ func (s *muxStream) Read(p []byte) (int, error) {
 			s.recv[0].data = s.recv[0].data[c:]
 		}
 	}
-	s.recvBytes -= n
+	s.bufferedLocked(-n)
 	m.mu.Unlock()
 	s.consume(n)
 	return n, nil
@@ -603,17 +700,14 @@ func (s *muxStream) consume(n int) {
 	m := s.m
 	m.mu.Lock()
 	s.consumed += uint64(n)
-	if s.idle && m.boundedLocked() && s.window < m.share {
-		s.window = min(m.share, max(uint64(muxInitialWindow), s.consumed*2))
-	}
 	var l *link.Link
 	// A session hop that read up to its FIN acknowledges at once, whether or
 	// not that opens its window: the far end finishes the session only when
 	// it learns that everything was delivered.
 	window := s.windowLocked()
-	if (s.consumed+window > s.advertised && s.consumed+window-s.advertised >= min(muxAckThreshold, window/4) ||
+	if (s.consumed+window > s.advertised && s.consumed+window-s.advertised >= min(muxAckThreshold, max(1, window/4)) ||
 		s.recvBytes == 0 && (s.received != s.ackReceived || s.session && s.reportDueLocked()) ||
-		s.session && s.finRecv && s.consumed == s.finAt && s.consumed != s.ackConsumed) && s.err == nil {
+		s.session && s.finRecv && s.consumed == s.finAt && s.takenLocked() != s.ackConsumed) && s.err == nil {
 		s.ackDue = true
 		m.enqueueLocked(s)
 		l = m.current
@@ -639,7 +733,7 @@ func (s *muxStream) TakeChunk() ([]byte, *packetbuf.Buffer, error) {
 	c := s.recv[0]
 	s.recv[0] = recvChunk{}
 	s.recv = s.recv[1:]
-	s.recvBytes -= len(c.data)
+	s.bufferedLocked(-len(c.data))
 	m.mu.Unlock()
 	s.consume(len(c.data))
 	return c.data, c.owner, nil
@@ -671,7 +765,7 @@ func (s *muxStream) RelayTo(hop hop.Hop) (int64, error) {
 			c := s.recv[0]
 			s.recv[0] = recvChunk{}
 			s.recv = s.recv[1:]
-			s.recvBytes -= len(c.data)
+			s.bufferedLocked(-len(c.data))
 			m.mu.Unlock()
 			if len(c.data) == 0 {
 				c.owner.Release()
@@ -689,6 +783,7 @@ func (s *muxStream) RelayTo(hop hop.Hop) (int64, error) {
 			total += int64(len(c.data))
 		}
 	}
+	s.Pass(to)
 	to.writeMu.Lock()
 	defer to.writeMu.Unlock()
 	m := s.m
@@ -709,7 +804,7 @@ func (s *muxStream) RelayTo(hop hop.Hop) (int64, error) {
 		c := s.recv[0]
 		s.recv[0] = recvChunk{}
 		s.recv = s.recv[1:]
-		s.recvBytes -= len(c.data)
+		s.bufferedLocked(-len(c.data))
 		m.mu.Unlock()
 		if err := to.forward(c.data, c.owner); err != nil {
 			return total, err
@@ -763,57 +858,6 @@ func (s *muxStream) forward(data []byte, owner *packetbuf.Buffer) error {
 		m.g.manager.relayForwarded.Add(uint64(len(data)))
 	}
 	return nil
-}
-
-// waitKeep holds a session end's writes while its send buffer lacks need
-// bytes of room, and returns how many bytes it may write.
-func (s *muxStream) waitKeep(need int) (int, error) {
-	s.m.mu.Lock()
-	keep := s.keep
-	s.m.mu.Unlock()
-	if keep == nil {
-		return math.MaxInt, nil
-	}
-	for {
-		exp, chg := s.writeDeadlineChans()
-		if exp == nil {
-			return keep.Wait(s.ctx, need)
-		}
-		select {
-		case <-exp:
-			return 0, os.ErrDeadlineExceeded
-		default:
-		}
-		waitCtx, cancel := context.WithCancel(s.ctx)
-		var expired atomic.Bool
-		var changed atomic.Bool
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			select {
-			case <-exp:
-				expired.Store(true)
-				cancel()
-			case <-chg:
-				changed.Store(true)
-				cancel()
-			case <-waitCtx.Done():
-			}
-		}()
-		n, err := keep.Wait(waitCtx, need)
-		cancel()
-		<-done
-		if err == nil {
-			return n, nil
-		}
-		if expired.Load() {
-			return 0, os.ErrDeadlineExceeded
-		}
-		if changed.Load() && s.ctx.Err() == nil {
-			continue
-		}
-		return 0, err
-	}
 }
 
 // bufferOffset reports where data starts in owner.Data, if data is a view of
@@ -888,16 +932,13 @@ func (s *muxStream) failLocked(err error) {
 	for _, frame := range s.frames {
 		frame.buf.Release()
 	}
-	for _, chunk := range s.recv {
-		chunk.owner.Release()
+	s.frames = nil
+	if !(s.session && s.local) {
+		s.dropUnreadLocked()
 	}
-	s.frames, s.recv, s.recvBytes = nil, nil, 0
+	// An end's hop keeps what it received: the far end was told it may drop
+	// it, so the end reads it still, or drops it with DropUnread.
 	s.ackDue = false
-	if s.idle {
-		s.m.stalled -= s.committed
-	} else {
-		s.m.consuming--
-	}
 	delete(s.m.streams, s.id)
 	s.m.endedLocked(s.id)
 	s.cancel()
@@ -937,9 +978,39 @@ func (s *muxStream) Begin(send uint64) {
 // DeliverLocal makes acknowledgements imply the delivered offset: this end's
 // reader delivers what it consumes, which they already report.
 func (s *muxStream) DeliverLocal() {
-	s.m.mu.Lock()
-	s.local = true
-	s.m.mu.Unlock()
+	m := s.m
+	m.mu.Lock()
+	if !s.local {
+		s.local, s.recvMark = true, s.consumed
+	}
+	s.pending = false
+	l := s.windowOpenedLocked()
+	m.mu.Unlock()
+	if l != nil {
+		l.WakeStreams()
+	}
+}
+
+// Pass makes s a relay's: what it may receive is what dst may send on, so
+// the relay holds only what is in flight and the far end's window is the
+// chain's.
+func (s *muxStream) Pass(dst hop.Hop) {
+	to, ok := dst.(*muxStream)
+	if !ok {
+		return
+	}
+	to.m.mu.Lock()
+	to.upstream = s
+	to.creditLocked()
+	to.m.mu.Unlock()
+	m := s.m
+	m.mu.Lock()
+	s.relay, s.pending = to, false
+	l := s.windowOpenedLocked()
+	m.mu.Unlock()
+	if l != nil {
+		l.WakeStreams()
+	}
 }
 
 // SetDelivered sets the offset this relay's acknowledgements report.

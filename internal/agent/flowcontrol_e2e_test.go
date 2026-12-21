@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,107 +120,10 @@ func (p *delayTCPProxy) pipe(dst, src net.Conn) {
 
 func (p *delayTCPProxy) addr() string { return p.ln.Addr().String() }
 
-// TestE2EKeepMultiStreamScalesBeyondSingleSocket proves multiple concurrent
-// sessions over an 80ms TCP Link scale retained bytes and throughput beyond a
-// single socket's tcp_wmem cap.
-func TestE2EKeepMultiStreamScalesBeyondSingleSocket(t *testing.T) {
-	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 2, 1)
-	address := state.Networks[0].Nodes[1].Address
-	ln, err := gonet.ListenTCP(devices[1].stack, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(address.As4()), Port: 9201}, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	srvStop := make(chan struct{})
-	defer close(srvStop)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				// Drain 512 KiB so mux opens the stream's window, then pause reading
-				// so Keep retains in-flight bytes regardless of Link SO_RCVBUF size.
-				_, _ = io.ReadFull(c, make([]byte, 512<<10))
-				<-srvStop
-			}(c)
-		}
-	}()
-
-	var totalBytes atomic.Int64
-	var peakRetained atomic.Uint64
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	startWave := func(n int) {
-		for range n {
-			c, err := devices[0].dialTCP(context.Background(), tcpip.AddrFrom4(address.As4()), 9201, ipv4.ProtocolNumber)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wg.Add(1)
-			go func(c net.Conn) {
-				defer wg.Done()
-				defer c.Close()
-				buf := make([]byte, 64<<10)
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					_ = c.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-					n, err := c.Write(buf)
-					totalBytes.Add(int64(n))
-					if err != nil {
-						if ne, ok := err.(net.Error); ok && ne.Timeout() {
-							continue
-						}
-						return
-					}
-				}
-			}(c)
-		}
-	}
-	sample := func(d time.Duration) bool {
-		end := time.Now().Add(d)
-		for time.Now().Before(end) {
-			if r := agents[0].Counters()["session_retained_bytes"]; r > peakRetained.Load() {
-				peakRetained.Store(r)
-			}
-			if peakRetained.Load() > hop.SendBuffer() {
-				return true
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		return peakRetained.Load() > hop.SendBuffer()
-	}
-	start := time.Now()
-	// Launch up to 6 muxIdle-staggered waves so even a 1 MiB single-Link
-	// SO_RCVBUF on 2-core CI accumulates retained bytes past single-socket SendBuffer.
-	for range 6 {
-		startWave(2)
-		if sample(1300 * time.Millisecond) {
-			break
-		}
-	}
-	elapsed := time.Since(start)
-	close(stop)
-	wg.Wait()
-	mbps := float64(totalBytes.Load()) * 8 / elapsed.Seconds() / 1e6
-	t.Logf("E2E_KEEP_4STREAMS_80MS mbps=%.1f peak_retained=%.2fMB single_socket=%.2fMB",
-		mbps, float64(peakRetained.Load())/1e6, float64(hop.SendBuffer())/1e6)
-	if runtime.GOOS == "linux" && hop.BudgetLimit() > hop.SendBuffer() && peakRetained.Load() <= hop.SendBuffer() {
-		t.Fatalf("peak_retained %d did not exceed single-socket tcp_wmem %d across 4 streams", peakRetained.Load(), hop.SendBuffer())
-	}
-}
-
 // TestE2EKeepFairnessWithIdleAndStalled proves 25 idle connections plus 2
 // stalled bulk connections do not starve a new interactive SSH-like connection.
 func TestE2EKeepFairnessWithIdleAndStalled(t *testing.T) {
 	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 2, 1)
-	agents[0].sessions.counters.SetRetainedLimit(1 << 20)
 	address := state.Networks[0].Nodes[1].Address
 	ln, err := gonet.ListenTCP(devices[1].stack, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(address.As4()), Port: 9202}, ipv4.ProtocolNumber)
 	if err != nil {
@@ -941,166 +843,11 @@ func TestE2EMuxFullFrameConsumeImmediateAck(t *testing.T) {
 	}
 }
 
-// TestE2EKeepCeilingEqualShareAndMemLimit verifies hop.Keep enforces a hard
-// ceiling Cap when active*SendBuffer > Cap, shares Cap fairly across active
-// streams, and is not degraded by idle connections.
-func TestE2EKeepCeilingEqualShareAndMemLimit(t *testing.T) {
-	const capBytes = 2 << 20
-	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 2, 1)
-	agents[0].sessions.counters.SetRetainedLimit(capBytes)
-	address := state.Networks[0].Nodes[1].Address
-	ln, err := gonet.ListenTCP(devices[1].stack, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(address.As4()), Port: 9211}, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
-	// Server accepts connections; first 4 stay idle, next 8 pace reads at ~1 MB/s each
-	// so sender Keeps fill and compete under the 2 MiB hard ceiling.
-	var accepted atomic.Int32
-	srvStop := make(chan struct{})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			idx := accepted.Add(1)
-			go func(c net.Conn, idx int32) {
-				defer c.Close()
-				if idx <= 4 {
-					<-srvStop
-					return
-				}
-				buf := make([]byte, 32<<10)
-				for {
-					select {
-					case <-srvStop:
-						return
-					default:
-					}
-					n, err := c.Read(buf)
-					if err != nil {
-						return
-					}
-					if n > 0 {
-						time.Sleep(8 * time.Millisecond)
-					}
-				}
-			}(c, idx)
-		}
-	}()
-	defer close(srvStop)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// Open 4 idle connections (exchange 1 byte to establish sessions, then stay idle).
-	idle := make([]net.Conn, 4)
-	for i := range idle {
-		c, err := devices[0].dialTCP(ctx, tcpip.AddrFrom4(address.As4()), 9211, ipv4.ProtocolNumber)
-		if err != nil {
-			t.Fatal(err)
-		}
-		idle[i] = c
-		defer c.Close()
-	}
-
-	const nActive = 8
-	active := make([]net.Conn, nActive)
-	for i := range active {
-		c, err := devices[0].dialTCP(ctx, tcpip.AddrFrom4(address.As4()), 9211, ipv4.ProtocolNumber)
-		if err != nil {
-			t.Fatal(err)
-		}
-		active[i] = c
-		defer c.Close()
-	}
-
-	var sent [nActive]atomic.Int64
-	var peakRetained atomic.Uint64
-	done := make(chan struct{})
-	go func() {
-		tick := time.NewTicker(10 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-tick.C:
-				r := agents[0].Counters()["session_retained_bytes"]
-				for cur := peakRetained.Load(); r > cur && !peakRetained.CompareAndSwap(cur, r); cur = peakRetained.Load() {
-				}
-			}
-		}
-	}()
-
-	var wg sync.WaitGroup
-	for i := range nActive {
-		idx := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			chunk := make([]byte, 32<<10)
-			for {
-				select {
-				case <-done:
-					return
-				default:
-				}
-				_ = active[idx].SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-				n, err := active[idx].Write(chunk)
-				sent[idx].Add(int64(n))
-				if err != nil {
-					if ne, ok := err.(net.Error); ok && ne.Timeout() {
-						continue
-					}
-					return
-				}
-			}
-		}()
-	}
-	time.Sleep(2 * time.Second)
-	close(done)
-	for _, c := range active {
-		c.Close()
-	}
-	wg.Wait()
-
-	var minSent, maxSent, sumSent int64
-	for i := range nActive {
-		v := sent[i].Load()
-		sumSent += v
-		if i == 0 || v < minSent {
-			minSent = v
-		}
-		if v > maxSent {
-			maxSent = v
-		}
-	}
-	peak := peakRetained.Load()
-	t.Logf("E2E_KEEP_CEILING cap=%.2fMB peak_retained=%.2fMB min_stream=%.2fMB max_stream=%.2fMB sum=%.2fMB",
-		float64(capBytes)/(1<<20), float64(peak)/(1<<20), float64(minSent)/(1<<20), float64(maxSent)/(1<<20), float64(sumSent)/(1<<20))
-	// Allow one chunk headroom per active stream above hard Cap.
-	if peak > uint64(capBytes+nActive*(64<<10)) {
-		t.Fatalf("peak retained = %d exceeds ceiling %d + headroom", peak, capBytes)
-	}
-	if minSent < 1<<20 {
-		t.Fatalf("active stream starved under ceiling: min=%.2fMB max=%.2fMB", float64(minSent)/(1<<20), float64(maxSent)/(1<<20))
-	}
-}
-
-// TestE2EMuxDefaultModeHostCapDeduction verifies default-mode splitLocked
-// bounds new credit against hop.BudgetLimit() when stalled streams accumulate
-// under a configured GOMEMLIMIT, while keeping new interactive streams alive.
-func TestE2EMuxDefaultModeHostCapDeduction(t *testing.T) {
-	prevLimit := debug.SetMemoryLimit(8 << 20)
-	defer debug.SetMemoryLimit(prevLimit)
-
-	if got := hop.BudgetLimit(); got > 8<<20 {
-		t.Fatalf("hop.BudgetLimit() = %d, expected <= 8 MiB under GOMEMLIMIT=8MiB", got)
-	}
-
+// TestE2EMuxStalledStreamsLeaveInteractiveAlone verifies that streams whose
+// receivers stopped reading hold only their own windows: a new interactive
+// stream over the same Link still completes, and what the session ends keep
+// stays within their budget.
+func TestE2EMuxStalledStreamsLeaveInteractiveAlone(t *testing.T) {
 	// Default mode (StreamReceiveWindow == 0).
 	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 2, 1)
 	address := state.Networks[0].Nodes[1].Address
@@ -1167,7 +914,7 @@ func TestE2EMuxDefaultModeHostCapDeduction(t *testing.T) {
 		}(c)
 	}
 
-	// Wait > muxIdle (1s) so stalled streams are accounted into m.stalled / stalledBytes.
+	// Let the stalled streams fill their windows.
 	time.Sleep(1500 * time.Millisecond)
 
 	retained := agents[0].Counters()["session_retained_bytes"]
@@ -1187,16 +934,13 @@ func TestE2EMuxDefaultModeHostCapDeduction(t *testing.T) {
 	}
 	got := make([]byte, len(payload))
 	if _, err := io.ReadFull(probe, got); err != nil {
-		t.Fatalf("interactive stream failed under default-mode hostCap pressure: %v", err)
+		t.Fatalf("interactive stream failed beside stalled streams: %v", err)
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal("interactive payload mismatch")
 	}
-	t.Logf("E2E_DEFAULT_HOSTCAP retained=%.2fMB budget_limit=%.2fMB probe_ms=%.1f",
-		float64(retained)/(1<<20), float64(hop.BudgetLimit())/(1<<20), float64(time.Since(t0))/float64(time.Millisecond))
-	if retained > hop.BudgetLimit()+(2<<20) {
-		t.Fatalf("retained = %d exceeded host BudgetLimit %d + headroom", retained, hop.BudgetLimit())
-	}
+	t.Logf("E2E_STALLED_INTERACTIVE retained=%.2fMB probe_ms=%.1f",
+		float64(retained)/(1<<20), float64(time.Since(t0))/float64(time.Millisecond))
 }
 
 // TestE2ERebuildAttemptTimeout3s verifies resumable.End abandons a blackholed

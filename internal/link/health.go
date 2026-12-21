@@ -409,6 +409,12 @@ func (l *Link) heartbeat(now time.Time) bool {
 	if !l.lastPing.IsZero() && now.Sub(l.lastPing) < interval {
 		return true
 	}
+	l.pingLocked(now)
+	return true
+}
+
+// pingLocked queues a ping, unless the writer is behind.
+func (l *Link) pingLocked(now time.Time) bool {
 	l.nextPing++
 	idx := 0
 	if l.loggedActive.Load() {
@@ -431,10 +437,11 @@ func (l *Link) heartbeat(now time.Time) bool {
 			}
 			l.selectedProbes[l.nextPing] = true
 		}
+		return true
 	default:
 		l.probes[idx].Rejected++
+		return false
 	}
-	return true
 }
 
 type probeOutcome struct {

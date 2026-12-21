@@ -20,7 +20,7 @@ const module = "github.com/eddiexyang/graphnet/"
 // Data-plane layers: a package imports only packages of lower layers, or of
 // its own layer when sameLayer allows it.
 var layer = map[string]int{
-	"internal/packetbuf": 0, "internal/sockets": 0, "internal/ippkt": 0, "internal/wire": 0,
+	"internal/packetbuf": 0, "internal/sockets": 0, "internal/ippkt": 0, "internal/wire": 0, "internal/stackmtu": 0,
 	"internal/noise":   1,
 	"internal/carrier": 2,
 	"internal/link":    3, "internal/hop": 3, "internal/eventlog": 3,

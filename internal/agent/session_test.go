@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
@@ -362,17 +361,18 @@ func TestTCPSessionStalledConnectionsDoNotBlockOthers(t *testing.T) {
 		conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
 		go conn.Write(payload)
 	}
-	// They stop once each end keeps its send buffer.
+	// They stop once each receiving end holds its window; the sending end
+	// keeps only what is in flight.
 	var held uint64
 	waitFor(t, 30*time.Second, "the stalled connections to stop", func() bool {
+		time.Sleep(time.Second)
 		now := agents[0].Counters()["session_retained_bytes"]
-		stopped := now > 0 && now == held
+		stopped := now == held
 		held = now
-		time.Sleep(200 * time.Millisecond)
 		return stopped
 	})
-	if limit := 2 * hop.SendBuffer(); held > limit {
-		t.Fatalf("the stalled connections keep %d bytes, more than their send buffers' %d", held, limit)
+	if limit := uint64(2 * 32 << 20); held > limit {
+		t.Fatalf("the stalled connections keep %d bytes, more than their windows' %d", held, limit)
 	}
 
 	active := listen(8092)

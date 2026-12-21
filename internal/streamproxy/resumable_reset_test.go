@@ -21,6 +21,10 @@ type replacementResetHop struct {
 }
 
 func (h *replacementResetHop) Done() <-chan struct{} { return h.done }
+func (h *replacementResetHop) Received() uint64      { return 0 }
+func (h *replacementResetHop) Hold(uint64)           {}
+func (h *replacementResetHop) DropUnread()           {}
+func (h *replacementResetHop) Pass(hop.Hop)          {}
 
 type receivedResetHop struct {
 	*replacementResetHop

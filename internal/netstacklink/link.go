@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -22,6 +23,9 @@ type Endpoint struct {
 	*channel.Endpoint
 	mu       sync.Mutex
 	verified atomic.Bool
+
+	// A packet is done when the reader that took it comes back for the next.
+	queued, taken, done atomic.Uint64
 }
 
 // New returns an Endpoint queueing up to queue outbound packets.
@@ -47,9 +51,39 @@ func (e *Endpoint) inject(protocol tcpip.NetworkProtocolNumber, packet *stack.Pa
 	e.mu.Unlock()
 }
 
+// WritePackets implements stack.LinkEndpoint.
+func (e *Endpoint) WritePackets(packets stack.PacketBufferList) (int, tcpip.Error) {
+	n, err := e.Endpoint.WritePackets(packets)
+	e.queued.Add(uint64(n))
+	return n, err
+}
+
+// Next returns the next packet for the reader, of which there is one.
+func (e *Endpoint) Next(ctx context.Context) *stack.PacketBuffer {
+	e.done.Store(e.taken.Load())
+	packet := e.ReadContext(ctx)
+	if packet != nil {
+		e.taken.Add(1)
+	}
+	return packet
+}
+
+// Flush waits until the reader is done with every packet the stack sent
+// before the call.
+func (e *Endpoint) Flush(ctx context.Context) error {
+	for sent := e.queued.Load(); e.done.Load() < sent; {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	return nil
+}
+
 // Read copies the next packet the stack sends into p.
 func (e *Endpoint) Read(ctx context.Context, p []byte) (int, error) {
-	packet := e.ReadContext(ctx)
+	packet := e.Next(ctx)
 	if packet == nil {
 		return 0, net.ErrClosed
 	}
@@ -61,7 +95,7 @@ func (e *Endpoint) Read(ctx context.Context, p []byte) (int, error) {
 // segment with host GSO it also hands over the original packet in owners, so
 // the access stack takes its payload without a copy.
 func (e *Endpoint) ReadOwnedOffloadBatch(ctx context.Context, buffers [][]byte, sizes, segmentSizes []int, owners []*stack.PacketBuffer) (int, error) {
-	packet := e.ReadContext(ctx)
+	packet := e.Next(ctx)
 	if packet == nil {
 		return 0, net.ErrClosed
 	}

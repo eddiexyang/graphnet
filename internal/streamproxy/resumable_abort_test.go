@@ -28,6 +28,10 @@ func newAbortTestHop(peerAborted bool) *abortTestHop {
 }
 
 func (h *abortTestHop) Done() <-chan struct{} { return h.done }
+func (h *abortTestHop) Received() uint64      { return 0 }
+func (h *abortTestHop) Hold(uint64)           {}
+func (h *abortTestHop) DropUnread()           {}
+func (h *abortTestHop) Pass(hop.Hop)          {}
 func (h *abortTestHop) Aborted() bool         { return h.peerAborted }
 func (h *abortTestHop) Abort()                { h.stop(false) }
 func (h *abortTestHop) AbortSession()         { h.stop(true) }

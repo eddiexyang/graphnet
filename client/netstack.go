@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/netstacklink"
+	"github.com/eddiexyang/graphnet/internal/stackmtu"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -27,6 +28,7 @@ import (
 // connections live in this user-space stack at the node's overlay address;
 // its packets go to the data plane exactly as a TUN's would.
 type netstack struct {
+	configMu sync.Mutex
 	config   tunnel.Config
 	stack    *stack.Stack
 	link     *netstacklink.Endpoint
@@ -38,6 +40,10 @@ type netstack struct {
 	ports    map[uint16]struct{}
 	nextPort uint16
 	rawIP    atomic.Pointer[func([]byte) bool]
+	// session sees every packet for the overlay address first; it consumes
+	// those of the client's packet sessions.
+	session    atomic.Pointer[func([]byte) bool]
+	tcpSession atomic.Pointer[func(*stack.PacketBuffer) bool]
 }
 
 const (
@@ -82,14 +88,40 @@ func newNetstackWithBudget(config tunnel.Config, budget uint64) (*netstack, erro
 		n.Close()
 		return nil, errors.New(err.String())
 	}
+	// Ephemeral ports stay below allocPort's range, which packet sessions
+	// and dialed connections share.
+	if err := n.stack.SetPortRange(16384, 32767); err != nil {
+		n.Close()
+		return nil, errors.New(err.String())
+	}
 	// Every destination goes to the data plane, which owns routing.
 	n.stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
 	return n, nil
 }
 
-func (n *netstack) Name() string                 { return "netstack" }
-func (n *netstack) Configuration() tunnel.Config { return n.config }
-func (n *netstack) address() netip.Addr          { return n.config.Address.Addr() }
+func (n *netstack) Name() string { return "netstack" }
+func (n *netstack) Configuration() tunnel.Config {
+	n.configMu.Lock()
+	defer n.configMu.Unlock()
+	return n.config
+}
+
+// SetMTU implements tunnel.MTUSetter. The stack keeps its connections: their
+// segments and packets follow the new MTU at once.
+func (n *netstack) SetMTU(mtu int) error {
+	n.configMu.Lock()
+	defer n.configMu.Unlock()
+	next := n.config
+	next.MTU = mtu
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	stackmtu.Set(n.stack, n.link, uint32(mtu))
+	// Only the MTU changes: address() reads the address without the lock.
+	n.config.MTU = mtu
+	return nil
+}
+func (n *netstack) address() netip.Addr { return n.config.Address.Addr() }
 func (n *netstack) protocol() tcpip.NetworkProtocolNumber {
 	if n.address().Is6() {
 		return ipv6.ProtocolNumber
@@ -234,6 +266,9 @@ func (n *netstack) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if fn := n.session.Load(); fn != nil && (*fn)(p) {
+		return len(p), nil
+	}
 	if proto, ok := ipUpperProtocol(p); ok && proto != 6 && proto != 17 {
 		if fn := n.rawIP.Load(); fn != nil && (*fn)(p) {
 			return len(p), nil
@@ -249,8 +284,25 @@ func (n *netstack) WriteTCPPacket(packet *stack.PacketBuffer) error {
 	if n.ctx.Err() != nil {
 		return tunnel.ErrUnavailable
 	}
+	if fn := n.tcpSession.Load(); fn != nil && (*fn)(packet) {
+		return nil
+	}
 	n.link.WriteTCPPacket(packet)
 	return nil
+}
+
+// resetConnections aborts every connection of the stack and waits until the
+// resets are sent. The far ends would keep the connections otherwise: once the
+// data plane is gone, nothing answers for this address.
+func (n *netstack) resetConnections(ctx context.Context) {
+	endpoints := n.stack.RegisteredEndpoints()
+	for i, endpoint := range endpoints {
+		if i%(netstackQueue/2) == 0 && n.link.Flush(ctx) != nil { // the link drops what its queue cannot hold
+			return
+		}
+		endpoint.Abort()
+	}
+	_ = n.link.Flush(ctx)
 }
 
 func (n *netstack) Close() error {

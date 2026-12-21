@@ -136,6 +136,7 @@ type Link struct {
 	dataHead, dataCount int
 	dataBytes           int
 	dataReady           chan struct{}
+	writes              atomic.Uint64 // rounds the writer began
 	retime              chan struct{} // SetTiming wakes the health loop
 	selection           chan Selection
 	retirements         chan Retirement
@@ -250,7 +251,8 @@ func New(parent context.Context, channel Channel, info Info, headers Headers, op
 	}
 	go func() {
 		l.wg.Wait()
-		l.ownedPackets.Close()
+		// What the peer sent before it ended the Link is still delivered.
+		l.ownedPackets.End()
 		if finish != nil {
 			finish()
 		}
@@ -331,6 +333,68 @@ func (l *Link) SendLinkState(payload []byte) bool {
 	}
 }
 
+// wait polls ready until it holds, the Link ended or the caller gave up.
+func (l *Link) wait(ctx context.Context, ready func() bool) error {
+	for !ready() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-l.ctx.Done():
+			return net.ErrClosed
+		case <-time.After(time.Millisecond):
+		}
+	}
+	return nil
+}
+
+// Flush waits until the writer has written the packets queued before the call,
+// and the stream frames it pulled before.
+func (l *Link) Flush(ctx context.Context) error {
+	if err := l.wait(ctx, func() bool {
+		l.queueMu.Lock()
+		defer l.queueMu.Unlock()
+		return l.dataCount == 0
+	}); err != nil {
+		return err
+	}
+	// What the writer took last is written when it begins the next round.
+	round := l.writes.Load()
+	return l.wait(ctx, func() bool {
+		l.WakeStreams()
+		return l.writes.Load() > round
+	})
+}
+
+// confirmEvery is how often Confirm asks again: a UDP Link may lose the
+// question or its answer.
+const confirmEvery = 200 * time.Millisecond
+
+// Confirm waits until the peer has received what Flush wrote. Written is not
+// received: closing a TCP connection that holds unread bytes makes the kernel
+// reset it and discard what it has not sent. A Link that is not healthy cannot
+// confirm anything.
+func (l *Link) Confirm(ctx context.Context) error {
+	if !l.Healthy() {
+		return nil
+	}
+	var first uint64
+	var asked time.Time
+	return l.wait(ctx, func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if first != 0 && l.lastPongNonce >= first {
+			return true
+		}
+		if now := time.Now(); now.Sub(asked) >= confirmEvery && l.pingLocked(now) {
+			asked = now
+			if first == 0 {
+				first = l.nextPing
+			}
+		}
+		return false
+	})
+}
+
 // WakeStreams asks the writer to pull stream frames. It never blocks.
 func (l *Link) WakeStreams() {
 	select {
@@ -347,9 +411,12 @@ func (l *Link) RenewalDue() bool {
 func (l *Link) stop() {
 	l.stopOnce.Do(func() { l.queueMu.Lock(); l.cancel(); l.queueMu.Unlock(); l.channel.Close() })
 }
+
+// Close ends the Link and drops the packets nobody has read from it.
 func (l *Link) Close() error {
 	l.stop()
 	<-l.done
+	l.ownedPackets.Close()
 	return nil
 }
 

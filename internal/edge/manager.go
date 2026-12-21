@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -38,44 +39,45 @@ type policy struct {
 }
 type Manager struct {
 	// muxResent counts stream frames sent again after a Link change.
-	muxResent         atomic.Uint64
-	relayForwarded    atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
-	relayCopied       atomic.Uint64 // bytes a relay copied instead
-	streamHandler     atomic.Pointer[StreamHandler]
-	linkState         atomic.Pointer[LinkStateHandler]
-	headers           link.Headers
-	extensionMu       sync.Mutex
-	extensionNext     time.Time
-	extensionSlots    chan struct{}
-	dns               *endpointDNS
-	identity          ed25519.PrivateKey
-	replay            noise.ReplayFilter
-	ctx               context.Context
-	cancel            context.CancelFunc
-	listener          net.Listener
-	tcp               *carrier.TCP
-	punches           map[punchKey]*punched
-	punchDials        map[punchKey]*punchDial
-	punchNotify       chan struct{}
-	webListener       *connIngress
-	webServer         *http.Server
-	sniffSlots        chan struct{}
-	pending           map[net.Conn]bool
-	udp               *carrier.UDP
-	receive           Receive
-	mu                sync.Mutex
-	edges             map[key]*Edge
-	slots             chan struct{}
-	punchSlots        chan struct{}
-	acceptSlots       chan struct{}
-	wg                sync.WaitGroup
-	closed            bool
-	linkOptions       link.Options
-	streamWindow      uint64
+	muxResent      atomic.Uint64
+	relayForwarded atomic.Uint64 // bytes a relay forwarded in the buffers they arrived in
+	relayCopied    atomic.Uint64 // bytes a relay copied instead
+	streamHandler  atomic.Pointer[StreamHandler]
+	linkState      atomic.Pointer[LinkStateHandler]
+	headers        link.Headers
+	extensionMu    sync.Mutex
+	extensionNext  time.Time
+	extensionSlots chan struct{}
+	dns            *endpointDNS
+	identity       ed25519.PrivateKey
+	replay         noise.ReplayFilter
+	ctx            context.Context
+	cancel         context.CancelFunc
+	listener       net.Listener
+	tcp            *carrier.TCP
+	punches        map[punchKey]*punched
+	punchDials     map[punchKey]*punchDial
+	punchNotify    chan struct{}
+	webListener    *connIngress
+	webServer      *http.Server
+	sniffSlots     chan struct{}
+	pending        map[net.Conn]bool
+	udp            *carrier.UDP
+	receive        Receive
+	mu             sync.Mutex
+	edges          map[key]*Edge
+	slots          chan struct{}
+	punchSlots     chan struct{}
+	acceptSlots    chan struct{}
+	wg             sync.WaitGroup
+	closed         bool
+	linkOptions    link.Options
+	streamWindow   uint64
+	// muxBuffered is the bytes streams received and their readers have not
+	// read yet, failed end hops' included.
+	muxBuffered       atomic.Int64
 	record            func(model.AgentEvent)
 	handshakeFailures handshakeFailures
-	consumingStreams  atomic.Int64
-	stalledBytes      atomic.Int64
 }
 
 // Options configures transport and mux receive windows for a Manager.
@@ -120,6 +122,16 @@ func (m *Manager) STUNBinding(ctx context.Context, kind model.Transport, server 
 	}
 	return m.udp.STUNBinding(ctx, server)
 }
+
+// Flush waits until everything queued on the Edges is written to their Links
+// and, with confirm, until the peers have it.
+func (m *Manager) Flush(ctx context.Context, confirm bool) error {
+	m.mu.Lock()
+	edges := slices.Collect(maps.Values(m.edges))
+	m.mu.Unlock()
+	return each(edges, func(g *Edge) error { return g.flush(ctx, confirm) })
+}
+
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	if m.closed {
@@ -293,7 +305,7 @@ func (m *Manager) Report() []model.LinkStatus {
 
 // Counters reports data-plane event totals for the Agent's report.
 func (m *Manager) Counters() map[string]uint64 {
-	counters := map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load()}
+	counters := map[string]uint64{"mux_resent_frames": m.muxResent.Load(), "relay_forwarded_bytes": m.relayForwarded.Load(), "relay_copied_bytes": m.relayCopied.Load(), "mux_buffered_bytes": uint64(max(0, m.muxBuffered.Load()))}
 	m.handshakeFailures.add(counters)
 	return counters
 }

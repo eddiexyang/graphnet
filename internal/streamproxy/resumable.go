@@ -104,19 +104,12 @@ type Counters struct {
 	HopFailures    atomic.Uint64 // chains an end saw fail or reset
 	Rebuilds       atomic.Uint64 // chains the ingress opened after one failed
 	ReplayRequests atomic.Uint64 // replay requests the egress sent
-	retained       hop.Budget    // bytes the ends keep
+	Resent         atomic.Uint64 // kept bytes sent again on a new chain
+	retained       hop.Total     // bytes the ends keep
 }
 
 // Retained reports the bytes the Agent's ends keep now.
-func (c *Counters) Retained() uint64 { return c.retained.Total() }
-
-// SetRetainedLimit bounds the total bytes retained across all session ends.
-func (c *Counters) SetRetainedLimit(limit uint64) {
-	if c == nil || limit == 0 {
-		return
-	}
-	c.retained.SetLimit(limit)
-}
+func (c *Counters) Retained() uint64 { return c.retained.Bytes() }
 
 // OpenChain opens a chain of generation gen whose downstream bytes start at
 // down and upstream bytes at up.
@@ -161,8 +154,9 @@ func WatchOpeningUpstream(up, down hop.Hop) func() {
 }
 
 // End is a session's ingress or egress: the connection Relay copies with the
-// local one. Its writes go to the current chain and are kept until delivered;
-// its reads come from the current chain, without what was already delivered.
+// local one. Its writes go to the current chain and are kept until the other
+// end received them; its reads come from the chains it holds received bytes
+// on, then the current one, without what was already delivered.
 type End struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -185,6 +179,10 @@ type End struct {
 	in          uint64 // session offset where the hop's received bytes start
 	inRead      uint64 // received bytes read from the hop
 	read        uint64 // received bytes delivered to the local connection
+	// held are earlier read-side chains, oldest first, with bytes this end
+	// received and has not read: the far end dropped them once told, so they
+	// are this end's only copy, read before the current chain's.
+	held []heldHop
 	// reading counts reads from inHop under way outside the lock: bytes
 	// they take from a chain being replaced still reach the connection.
 	reading  int
@@ -238,13 +236,20 @@ func (e *End) DebugState() string {
 		e.debug, e.gen, e.done, e.err, e.eof, e.ended, e.read, e.hop != nil, e.inHop != nil, e.replacement != nil, e.busy, e.closed, e.orphan.Format(time.RFC3339Nano))
 }
 
+// heldHop is a read-side chain that failed or was replaced with bytes still
+// to read: its received bytes start at in, and inRead of them were read.
+type heldHop struct {
+	hop        hop.Hop
+	in, inRead uint64
+}
+
 func newEnd(parent context.Context, counters *Counters) *End {
 	ctx, cancel := context.WithCancel(parent)
-	var budget *hop.Budget
+	var total *hop.Total
 	if counters != nil {
-		budget = &counters.retained
+		total = &counters.retained
 	}
-	e := &End{ctx: ctx, cancel: cancel, keep: hop.NewKeep(budget), counters: counters, retry: make(chan struct{}, 1)}
+	e := &End{ctx: ctx, cancel: cancel, keep: hop.NewKeep(total), counters: counters, retry: make(chan struct{}, 1)}
 	e.cond = sync.NewCond(&e.mu)
 	return e
 }
@@ -274,6 +279,58 @@ func NewEgress(parent context.Context, hop hop.Hop, askReplay func(gen uint32), 
 	return e
 }
 
+// receivedLocked is the session offset up to which this end received what
+// the far end sends: it delivered it or holds it, on a held chain or the
+// current one. A new chain carries the bytes from there.
+func (e *End) receivedLocked() uint64 {
+	received := e.read
+	for _, h := range e.held {
+		received = max(received, h.in+h.hop.Received())
+	}
+	if e.inHop != nil {
+		received = max(received, e.in+e.inHop.Received())
+	}
+	return received
+}
+
+// retireReadLocked stops reading h, the read-side chain, which failed or is
+// replaced and was aborted: what it received and this end did not read yet,
+// or its end, is read before the next chain's bytes.
+func (e *End) retireReadLocked(h hop.Hop) {
+	if h == nil || h != e.inHop {
+		return
+	}
+	e.inHop = nil
+	if h.Buffered() > 0 || h.Ended() {
+		e.held = append(e.held, heldHop{h, e.in, e.inRead})
+		return
+	}
+	h.DropUnread()
+}
+
+// holdLocked tells the read-side chain how much of the connection this end
+// still holds on earlier chains, which its window leaves room for.
+func (e *End) holdLocked() {
+	if e.inHop == nil {
+		return
+	}
+	held := uint64(0)
+	for _, h := range e.held {
+		held = max(held, h.in+h.hop.Received())
+	}
+	e.inHop.Hold(held - min(held, e.read))
+}
+
+// advanceLocked counts n bytes read from h.
+func (e *End) advanceLocked(h hop.Hop, n uint64) {
+	switch {
+	case h == e.inHop:
+		e.inRead += n
+	case len(e.held) > 0 && h == e.held[0].hop:
+		e.held[0].inRead += n
+	}
+}
+
 // useReadLocked installs hop as the session's read-side chain starting at in
 // and begins outgoing accounting at out before any kept bytes are resent.
 func (e *End) useReadLocked(hop hop.Hop, out, in uint64) {
@@ -287,6 +344,7 @@ func (e *End) useReadLocked(hop hop.Hop, out, in uint64) {
 		e.mu.Unlock()
 	})
 	e.inHop, e.in, e.inRead = hop, in, 0
+	e.holdLocked()
 	e.orphan = time.Time{}
 	if e.orphanTimer != nil {
 		e.orphanTimer.Stop()
@@ -333,6 +391,9 @@ func (e *End) resend(h hop.Hop, out uint64) error {
 	}()
 	// A hop that can sends the kept buffers themselves instead of copies.
 	for _, chunk := range chunks {
+		if e.counters != nil {
+			e.counters.Resent.Add(uint64(len(chunk.Data)))
+		}
 		sent, err := h.WriteKept(chunk)
 		if err != nil {
 			return err
@@ -374,7 +435,8 @@ func (e *End) Accept(hop hop.Hop, gen uint32, down, up uint64, at bool, answer f
 	if old := e.replacement; old != nil && old != e.inHop && old != e.hop {
 		old.Abort()
 	}
-	e.hop, e.inHop, e.gen = nil, nil, gen
+	e.retireReadLocked(e.inHop)
+	e.hop, e.gen = nil, gen
 	e.replacement = hop
 	e.markOrphanLocked()
 	// A read under way on the replaced chain, now aborted, may still
@@ -384,7 +446,7 @@ func (e *End) Accept(hop hop.Hop, gen uint32, down, up uint64, at bool, answer f
 		e.cond.Wait()
 	}
 	if at {
-		down = max(down, e.read)
+		down = max(down, e.receivedLocked())
 	}
 	e.mu.Unlock()
 	err := answer(down)
@@ -422,7 +484,8 @@ func (e *End) Accept(hop hop.Hop, gen uint32, down, up uint64, at bool, answer f
 	e.replacement = nil
 	if err != nil {
 		if e.inHop == hop {
-			e.inHop = nil
+			hop.Abort()
+			e.retireReadLocked(hop)
 		}
 		e.markOrphanLocked()
 		e.cond.Broadcast()
@@ -534,9 +597,7 @@ func (e *End) failLocked(hop hop.Hop) {
 	if e.hop == hop {
 		e.hop = nil
 	}
-	if e.inHop == hop {
-		e.inHop = nil
-	}
+	e.retireReadLocked(hop)
 	if e.hop == nil && e.inHop == nil {
 		e.markOrphanLocked()
 	}
@@ -564,7 +625,7 @@ func (e *End) rebuild() {
 		e.nextGen = max(e.nextGen, e.gen) + 1
 		gen := e.nextGen
 		down, _ := e.keep.Bounds()
-		up := e.read
+		up := e.receivedLocked()
 		e.mu.Unlock()
 		ctx, cancel := context.WithTimeout(e.ctx, rebuildAttemptTimeout)
 		e.mu.Lock()
@@ -606,7 +667,7 @@ func (e *End) rebuild() {
 			if oldRead := e.inHop; oldRead != nil && oldRead != oldWrite {
 				oldRead.Abort()
 			}
-			e.inHop = nil
+			e.retireReadLocked(e.inHop)
 			e.gen = gen
 			e.useReadLocked(hop, from, up)
 		} else {
@@ -644,7 +705,8 @@ func (e *End) rebuild() {
 				return
 			}
 			if e.inHop == hop {
-				e.inHop = nil
+				hop.Abort()
+				e.retireReadLocked(hop)
 			}
 			if e.hop == nil && e.inHop == nil {
 				e.markOrphanLocked()
@@ -653,11 +715,13 @@ func (e *End) rebuild() {
 			hop.Abort()
 		}
 		if errors.Is(err, ErrSessionEnded) {
-			// Everything was delivered both ways, the egress's end included,
-			// which this end took from the old chain: only the news of it was
-			// lost with the chain. What this end holds is still read, then the
-			// end.
-			e.ended = true
+			// Everything was taken both ways, the egress's end included, which
+			// this end took from the old chain: only the news of it was lost
+			// with the chain. What this end holds is still read, then the end,
+			// which is on the last held chain if any.
+			if len(e.held) == 0 {
+				e.ended = true
+			}
 			e.finishLocked(nil)
 			e.busy = false
 			e.mu.Unlock()
@@ -739,7 +803,11 @@ func (e *End) OnDone(fn func()) {
 func (e *End) HasUnread() bool {
 	e.mu.Lock()
 	hop := e.inHop
+	held := len(e.held) > 0
 	e.mu.Unlock()
+	if held {
+		return true
+	}
 	if hop == nil {
 		return false
 	}
@@ -827,6 +895,15 @@ func (e *End) finishLocked(err error) {
 	}
 	if e.replacement != nil && e.replacement != e.inHop && e.replacement != e.hop && err != nil {
 		e.replacement.AbortSession()
+	}
+	if err != nil {
+		// Nothing reads what this end held any more.
+		e.dropHeldLocked()
+		for _, h := range []hop.Hop{e.hop, e.inHop, e.replacement} {
+			if h != nil {
+				h.DropUnread()
+			}
+		}
 	}
 	e.keep.Close()
 	if e.orphanTimer != nil {
@@ -938,24 +1015,37 @@ func (e *End) CloseWrite() error {
 func (e *End) input() (hop.Hop, uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for !e.done && !e.ended && e.inHop == nil {
+	for {
+		// What earlier chains brought is read first, even once the session
+		// finished cleanly: this end holds the only copy of it.
+		if len(e.held) > 0 && !e.ended && e.err == nil {
+			h := e.held[0]
+			skip := uint64(0)
+			if position := h.in + h.inRead; e.read > position {
+				skip = e.read - position
+			}
+			e.reading++
+			return h.hop, skip, nil
+		}
+		if e.ended {
+			return nil, 0, io.EOF
+		}
+		if e.done {
+			return nil, 0, e.errLocked()
+		}
+		if e.inHop != nil {
+			skip := uint64(0)
+			if position := e.in + e.inRead; e.read > position {
+				skip = e.read - position
+			}
+			e.reading++
+			return e.inHop, skip, nil
+		}
 		if !e.readDL.IsZero() && !time.Now().Before(e.readDL) {
 			return nil, 0, os.ErrDeadlineExceeded
 		}
 		e.cond.Wait()
 	}
-	if e.ended {
-		return nil, 0, io.EOF
-	}
-	if e.done {
-		return nil, 0, e.errLocked()
-	}
-	skip := uint64(0)
-	if position := e.in + e.inRead; e.read > position {
-		skip = e.read - position
-	}
-	e.reading++
-	return e.inHop, skip, nil
 }
 
 // doneReading ends a read input began.
@@ -1026,9 +1116,7 @@ func (e *End) discard(hop hop.Hop, n uint64) error {
 		read, err := hop.Read(buf[:min(n, uint64(len(buf)))])
 		n -= uint64(read)
 		e.mu.Lock()
-		if hop == e.inHop {
-			e.inRead += uint64(read)
-		}
+		e.advanceLocked(hop, uint64(read))
 		e.mu.Unlock()
 		if err != nil {
 			e.received(hop, 0, err)
@@ -1045,22 +1133,45 @@ func (e *End) received(hop hop.Hop, n int, err error) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// Bytes of a chain that was just replaced still reached the caller.
-	if hop == e.inHop {
-		e.inRead += uint64(n)
-	}
+	e.advanceLocked(hop, uint64(n))
 	e.read += uint64(n)
+	held := len(e.held) > 0 && hop == e.held[0].hop
+	if held && n > 0 {
+		e.holdLocked()
+	}
 	switch {
 	case err == nil:
 		return nil
 	case err == io.EOF && hop.Ended():
 		e.ended = true
+		if held {
+			e.dropHeldLocked()
+		}
 		return io.EOF
 	case hop.Aborted():
 		e.finishLocked(errAborted)
 		return errAborted
 	}
+	if held {
+		// All it held was read: the next held chain, or the current one,
+		// follows.
+		hop.DropUnread()
+		e.held = e.held[1:]
+		e.holdLocked()
+		e.cond.Broadcast()
+		return nil
+	}
 	e.failLocked(hop)
 	return nil
+}
+
+// dropHeldLocked drops the held chains and what they hold.
+func (e *End) dropHeldLocked() {
+	for _, h := range e.held {
+		h.hop.DropUnread()
+	}
+	e.held = nil
+	e.holdLocked()
 }
 
 // Close ends the session once the other end delivered all this end sent;

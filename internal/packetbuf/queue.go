@@ -15,6 +15,7 @@ type Queue struct {
 	ready       chan struct{}
 	packets     []*Buffer
 	head, count int
+	ended       bool // takes no more packets; the consumer drains the rest
 	closed      bool
 }
 
@@ -36,7 +37,7 @@ func (q *Queue) Put(buffers []*Buffer) int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	accepted := 0
-	if !q.closed {
+	if !q.closed && !q.ended {
 		accepted = min(len(buffers), len(q.packets)-q.count)
 		for _, b := range buffers[:accepted] {
 			q.packets[(q.head+q.count)%len(q.packets)] = b
@@ -73,15 +74,32 @@ func (q *Queue) Read(ctx context.Context, dst []*Buffer) (int, error) {
 			q.head = (q.head + 1) % len(q.packets)
 		}
 		q.count -= count
-		if q.count > 0 {
+		ended := q.ended
+		if q.count > 0 && !ended {
 			q.notify()
 		}
 		q.mu.Unlock()
 		if count > 0 {
 			return count, nil
 		}
+		if ended {
+			return 0, net.ErrClosed
+		}
 	}
 }
+
+// End takes no more packets. Read returns those already queued, then
+// net.ErrClosed.
+func (q *Queue) End() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.closed && !q.ended {
+		q.ended = true
+		close(q.ready)
+	}
+}
+
+// Close ends the queue and releases what it holds.
 func (q *Queue) Close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -94,5 +112,7 @@ func (q *Queue) Close() {
 		q.packets[i] = nil
 	}
 	q.count = 0
-	close(q.ready)
+	if !q.ended {
+		close(q.ready)
+	}
 }

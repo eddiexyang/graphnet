@@ -37,7 +37,8 @@ type DataPlaneOptions struct {
 	// host gateway rules and listens on an ephemeral port instead of the
 	// configured one.
 	Embedded bool
-	// StreamReceiveWindow caps a mux stream fallback receive window (0 = 32 MiB).
+	// StreamReceiveWindow is every mux stream's receive window (0 = 32 MiB,
+	// or the Link's kernel receive buffer when larger).
 	StreamReceiveWindow uint64
 }
 type runtimeState struct {
@@ -56,7 +57,11 @@ type runtimeState struct {
 type DataPlane struct {
 	totals linkRegistry
 	// forwarding fires when configuration or routes change.
-	forwarding    changeSignal
+	forwarding changeSignal
+	// networkMTU is the smallest MTU of the committed Networks, 0 for none.
+	// mtuChanged fires when it changes.
+	networkMTU    atomic.Int64
+	mtuChanged    changeSignal
 	gateway       gateway.Manager
 	identity      ed25519.PrivateKey
 	options       DataPlaneOptions
@@ -95,9 +100,6 @@ func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options D
 	runtime := &DataPlane{identity: append(ed25519.PrivateKey{}, identity...), options: options, ctx: ctx, cancel: cancel, discoveryWake: make(chan struct{}, 1), repairWake: make(chan struct{}, 1), events: eventlog.New()}
 	runtime.linkState = runtime.newLinkState()
 	runtime.sessions.init()
-	if options.StreamReceiveWindow > 0 {
-		runtime.sessions.counters.SetRetainedLimit(options.StreamReceiveWindow)
-	}
 	runtime.wg.Add(3)
 	go runtime.rerouteLoop()
 	go runtime.repairLoop()
@@ -291,6 +293,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	default:
 	}
 	committed = true
+	r.setNetworkMTU(snapshot.Networks)
 	r.routesChanged()
 	r.options.Logger.Info("configuration applied", "revision", snapshot.Revision, "networks", len(snapshot.Networks), "listen_port", snapshot.ListenPort)
 	for id, device := range next.devices {
@@ -368,6 +371,17 @@ func (r *DataPlane) SendIP(ctx context.Context, network model.ID, raw []byte) er
 		return ErrNotConfigured
 	}
 	return state.router.FromTunnel(ctx, network, raw)
+}
+
+// SendAccessIP forwards a packet an embedding application sends from this
+// node's overlay address in network, as a packet read from a TUN device is
+// forwarded: a Network with the TCP proxy carries its TCP in streams.
+func (r *DataPlane) SendAccessIP(ctx context.Context, network model.ID, raw []byte) error {
+	state := r.state.Load()
+	if state == nil {
+		return ErrNotConfigured
+	}
+	return r.accessPacket(state, ctx, network, raw)
 }
 
 func (r *DataPlane) Report() []model.LinkStatus {

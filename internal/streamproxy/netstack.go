@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/stackmtu"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -379,7 +380,7 @@ func synID(p *stack.PacketBuffer) (stack.TransportEndpointID, tcpip.NetworkProto
 	id.RemotePort, id.LocalPort = binary.BigEndian.Uint16(segment[0:2]), binary.BigEndian.Uint16(segment[2:4])
 	return id, protocol, true
 }
-func (e *Engine) SetMTU(mtu int) { e.link.SetMTU(uint32(mtu)) }
+func (e *Engine) SetMTU(mtu int) { stackmtu.Set(e.stack, e.link, uint32(mtu)) }
 
 // Dial preserves the access TCP tuple, including for subnet destinations. Endpoint cleanup covers cancellation, bind and connect failures.
 func (e *Engine) Dial(ctx context.Context, from, to netip.AddrPort) (Conn, error) {

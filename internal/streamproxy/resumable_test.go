@@ -44,7 +44,7 @@ func TestPeerResetWhileWritingReleasesKeep(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("write did not return after the peer reset")
 	}
-	if got := counters.retained.Total(); got != 0 {
+	if got := counters.retained.Bytes(); got != 0 {
 		t.Fatalf("reset left %d bytes retained", got)
 	}
 }
@@ -114,6 +114,10 @@ func (h *chunkHop) PeerDelivered() uint64               { return 0 }
 func (h *chunkHop) OnDelivered(func())                  {}
 func (h *chunkHop) PeerEnded() bool                     { return false }
 func (h *chunkHop) Done() <-chan struct{}               { return h.done }
+func (h *chunkHop) Received() uint64                    { return 0 }
+func (h *chunkHop) Hold(uint64)                         {}
+func (h *chunkHop) DropUnread()                         {}
+func (h *chunkHop) Pass(hop.Hop)                        {}
 func (h *chunkHop) SetRetention(*hop.Keep)              {}
 func (h *chunkHop) Leftover() []byte                    { return nil }
 func (h *chunkHop) Ended() bool                         { return false }

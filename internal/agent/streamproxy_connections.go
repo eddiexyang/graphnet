@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -156,6 +157,34 @@ func (r *DataPlane) rerouteSessions() {
 	}
 }
 
+// resetBatch keeps the resets of one flush below what an Edge queues.
+const resetBatch = 512
+
+// ResetSessions resets the TCP sessions that entered the network here and
+// returns once the peers have the resets and the packets sent before the call. A far end that is not told keeps its connection until the
+// session's chains time out.
+func (r *DataPlane) ResetSessions(ctx context.Context) error {
+	state := r.state.Load()
+	if state == nil {
+		return nil
+	}
+	r.sessions.mu.Lock()
+	var ends []*streamproxy.End
+	for _, s := range r.sessions.ingress {
+		ends = append(ends, s.end)
+	}
+	r.sessions.mu.Unlock()
+	for batch := range slices.Chunk(ends, resetBatch) {
+		for _, end := range batch {
+			end.Abort()
+		}
+		if err := state.edges.Flush(ctx, false); err != nil {
+			return err
+		}
+	}
+	return state.edges.Flush(ctx, true)
+}
+
 // startSession opens an access connection as a resumable connection to its
 // egress, or delivers it here when this node is the egress.
 func (r *DataPlane) startSession(ctx context.Context, request streamproxy.Request) (streamproxy.Conn, error) {
@@ -244,6 +273,11 @@ func (r *DataPlane) openChain(ctx context.Context, request streamproxy.Request, 
 	}
 	if upstreamHop != nil {
 		defer streamproxy.WatchOpeningUpstream(upstreamHop, h)()
+		// A relay: each hop may receive what the other may send on, from
+		// before the chain carries a byte, so the relay holds only what is in
+		// flight.
+		h.Pass(upstreamHop)
+		upstreamHop.Pass(h)
 	}
 	request.Hops--
 	from := request.Down
@@ -530,5 +564,6 @@ func (r *DataPlane) sessionCounters() map[string]uint64 {
 		"session_route_resets":    resets,
 		"session_exit_resets":     exits,
 		"session_retained_bytes":  c.Retained(),
+		"session_resent_bytes":    c.Resent.Load(),
 	}
 }

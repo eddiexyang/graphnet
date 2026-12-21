@@ -27,8 +27,10 @@ func sessionPair(t *testing.T, p *muxPair) (*muxStream, *muxStream) {
 		t.Fatal(err)
 	}
 	s.Begin(100)
-	peer.Begin(200)
+	// As the egress does: an acknowledgement between the two would announce
+	// a relay.
 	peer.DeliverLocal()
+	peer.Begin(200)
 	return s, peer
 }
 
@@ -137,13 +139,11 @@ func TestMuxSessionAcknowledgesTheEndAtOnce(t *testing.T) {
 	}
 }
 
-// shrinkShare lowers b's share to the least, as many streams opening there
-// do, so reading opens no window past what b already announced.
-func shrinkShare(p *muxPair) {
-	p.b.mu.Lock()
-	p.b.receiveWindow = func() (int, bool) { return wire.MuxMaxData, true }
-	p.b.shareLocked()
-	p.b.mu.Unlock()
+// shrinkWindow lowers b's window to the least, as a Link with a smaller
+// buffer than the last does, so reading opens no window past what b already
+// announced.
+func shrinkWindow(p *muxPair) {
+	p.b.configure(wire.MuxMaxData)
 }
 
 // The end that delivers what it reads reports reading up to the FIN at once
@@ -162,7 +162,7 @@ func TestMuxSessionAcknowledgesTheEndInAShrunkWindow(t *testing.T) {
 		defer p.b.mu.Unlock()
 		return peer.finRecv
 	})
-	shrinkShare(p)
+	shrinkWindow(p)
 	if raw, err := io.ReadAll(peer); err != nil || !bytes.Equal(raw, payload) {
 		t.Fatal("bytes changed", err)
 	}
@@ -186,7 +186,7 @@ func TestMuxSessionReportsReadingInAShrunkWindow(t *testing.T) {
 	}
 	waitFor(t, "the bytes", func() bool { return peer.Buffered() == len(payload) })
 	p.b.maintain() // acknowledges receipt
-	shrinkShare(p)
+	shrinkWindow(p)
 	if _, err := io.ReadFull(peer, make([]byte, len(payload))); err != nil {
 		t.Fatal(err)
 	}

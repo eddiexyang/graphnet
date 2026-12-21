@@ -1,8 +1,6 @@
 package edge
 
 import (
-	"bytes"
-	"crypto/rand"
 	"io"
 	"testing"
 	"time"
@@ -21,6 +19,14 @@ func bufferedPair(t *testing.T, budget int) *muxPair {
 	return p
 }
 
+// configure sets the window an Agent configures, as Options.StreamWindow does.
+func (m *mux) configure(window uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.configured = window
+	m.refreshWindowLocked()
+}
+
 // openStream opens a stream as Open does, without its first
 // acknowledgement.
 func (p *muxPair) openStream() *muxStream {
@@ -29,131 +35,6 @@ func (p *muxPair) openStream() *muxStream {
 	s := p.a.newStreamLocked(p.a.next)
 	p.a.next += 2
 	return s
-}
-
-// held is the credit the receiver gave s's sender beyond what it consumed.
-func (p *muxPair) held(s *muxStream) uint64 {
-	p.b.mu.Lock()
-	defer p.b.mu.Unlock()
-	return s.advertised - s.consumed
-}
-
-func (p *muxPair) consumed(s *muxStream) uint64 {
-	p.b.mu.Lock()
-	defer p.b.mu.Unlock()
-	return s.consumed
-}
-
-// Streams consuming split the Link's buffer: together they are given no more
-// credit than it, and the sender learns what each consumed.
-func TestMuxStreamsSplitTheLinkBuffer(t *testing.T) {
-	const budget = 4 << 20
-	p := bufferedPair(t, budget)
-	var senders, receivers [2]*muxStream
-	payloads := [2][]byte{make([]byte, 24<<20), make([]byte, 24<<20)}
-	for i := range senders {
-		rand.Read(payloads[i])
-		senders[i] = p.openStream()
-		go func() {
-			senders[i].Write(payloads[i])
-			senders[i].CloseWrite()
-		}()
-		receivers[i] = p.accept(t)
-	}
-	got := [2]chan []byte{make(chan []byte, 1), make(chan []byte, 1)}
-	for i, r := range receivers {
-		go func() {
-			raw, _ := io.ReadAll(r)
-			got[i] <- raw
-		}()
-	}
-	deadline := time.Now().Add(20 * time.Second)
-	var most uint64
-	for done := 0; done < 2; {
-		select {
-		case raw := <-got[0]:
-			if !bytes.Equal(raw, payloads[0]) {
-				t.Fatal("the first stream's bytes changed")
-			}
-			got[0], done = nil, done+1
-		case raw := <-got[1]:
-			if !bytes.Equal(raw, payloads[1]) {
-				t.Fatal("the second stream's bytes changed")
-			}
-			got[1], done = nil, done+1
-		case <-time.After(time.Millisecond):
-			// Credit given before the second stream started is not taken
-			// back, as a TCP window never shrinks; it is used up once each
-			// stream consumed the Link's buffer.
-			if done == 0 && p.consumed(receivers[0]) > budget && p.consumed(receivers[1]) > budget {
-				most = max(most, p.held(receivers[0])+p.held(receivers[1]))
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the streams did not finish")
-		}
-	}
-	if most > budget {
-		t.Fatalf("the streams were given %d bytes of credit together, more than the Link's %d", most, budget)
-	}
-	p.a.mu.Lock()
-	consumed := senders[0].peerConsumed
-	p.a.mu.Unlock()
-	if consumed != uint64(len(payloads[0])) {
-		t.Fatalf("the sender learned %d bytes consumed, not %d", consumed, len(payloads[0]))
-	}
-}
-
-// A stream whose reader stops keeps only the credit it had, as a connection
-// keeps its own buffer, and another stream on the Link gets the whole buffer.
-func TestMuxStalledStreamKeepsItsShare(t *testing.T) {
-	const budget = 4 << 20
-	p := bufferedPair(t, budget)
-	stalled := p.openStream()
-	go stalled.Write(make([]byte, 64<<20))
-	idle := p.accept(t)
-	if _, err := io.ReadFull(idle, make([]byte, 2<<20)); err != nil {
-		t.Fatal(err)
-	}
-	// It stops reading: the sender stops once the credit it had is used.
-	var last uint64
-	waitFor(t, "the stalled stream's sender to stop", func() bool {
-		p.a.mu.Lock()
-		sent := stalled.sendNext
-		p.a.mu.Unlock()
-		stopped := sent == last && sent > 2<<20
-		last = sent
-		time.Sleep(50 * time.Millisecond)
-		return stopped
-	})
-	held := p.held(idle)
-	if held > budget+muxInitialWindow {
-		t.Fatalf("the stalled stream holds %d bytes of credit, more than its share of %d", held, budget)
-	}
-	// Once it has consumed nothing for muxIdle, it no longer shares the
-	// Link's buffer.
-	time.Sleep(muxIdle)
-	other := p.openStream()
-	payload := make([]byte, 32<<20)
-	rand.Read(payload)
-	go func() {
-		other.Write(payload)
-		other.CloseWrite()
-	}()
-	r := p.accept(t)
-	raw, err := io.ReadAll(r)
-	if err != nil || !bytes.Equal(raw, payload) {
-		t.Fatal("the other stream was held up", err)
-	}
-	p.b.mu.Lock()
-	window := r.windowLocked()
-	p.b.mu.Unlock()
-	if window != budget {
-		t.Fatalf("the other stream had %d bytes of window, not the Link's %d", window, budget)
-	}
-	if now := p.held(idle); now > held {
-		t.Fatalf("the stalled stream was given %d more bytes while it consumed none", now-held)
-	}
 }
 
 // One stream may have as much in flight as the Link's buffer allows, past the
@@ -172,4 +53,36 @@ func TestMuxStreamUsesTheWholeBuffer(t *testing.T) {
 		defer p.a.mu.Unlock()
 		return s.sendNext > 1<<20+muxWindow
 	})
+}
+
+// A relay is set up while the next hop's acknowledgements already arrive:
+// neither order loses the credit, and (under -race) they share no unlocked
+// state.
+func TestMuxPassWhileCreditGrows(t *testing.T) {
+	up, down := newMuxPair(t), newMuxPair(t)
+	up.connect(t, true)
+	down.connect(t, true)
+	waitFor(t, "streams", func() bool { return up.a.Available() && down.a.Available() })
+	for _, ackFirst := range []bool{true, false} {
+		from, to := up.openStream(), down.openStream()
+		const limit = 1 << 20
+		delay := func(late bool) {
+			if late {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		// The delays order the two without synchronizing them, so the race
+		// detector sees any access outside the lock.
+		done := make(chan struct{}, 2)
+		go func() { delay(!ackFirst); down.a.receiveAck(to.id, 0, limit, 0, 0, false); done <- struct{}{} }()
+		go func() { delay(ackFirst); from.Pass(to); done <- struct{}{} }()
+		<-done
+		<-done
+		up.a.mu.Lock()
+		window, due := from.windowLocked(), from.ackDue || from.advertised == limit
+		up.a.mu.Unlock()
+		if window != limit || !due {
+			t.Fatalf("ack first %v: the relay's window is %d (announced or due: %v), want %d", ackFirst, window, due, limit)
+		}
+	}
 }

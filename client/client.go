@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -18,11 +20,13 @@ import (
 	"github.com/eddiexyang/graphnet/internal/agent"
 	"github.com/eddiexyang/graphnet/internal/agentcontrolsync"
 	"github.com/eddiexyang/graphnet/internal/forwarding"
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/sockets"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 type Config struct {
@@ -46,8 +50,9 @@ type Config struct {
 	Control func(network, address string, c syscall.RawConn) error
 	Lookup  func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	Logger  *slog.Logger
-	// StreamReceiveWindow caps a stream's receive window. Zero defaults to
-	// 32 MiB.
+	// StreamReceiveWindow is every stream's receive window: what a stream
+	// whose reader stops may leave buffered. Zero defaults to 32 MiB, or the
+	// Link's kernel receive buffer when that is larger.
 	StreamReceiveWindow uint64
 	// StateFile, when set, keeps the last controller configuration in this
 	// file. It is applied only if no controller can be reached when the node
@@ -101,7 +106,11 @@ type Client struct {
 	done         chan struct{}
 	mu           sync.Mutex
 	rawIP        *rawIPRelay
+	nat          *packetNAT
 	streamWindow uint64
+
+	stacksMu sync.Mutex
+	stacks   map[*netstack]struct{} // open ones
 }
 
 // Start connects the client node. It returns once the node is running; the
@@ -140,7 +149,7 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 			return nil, errors.New("graphnet: CA contains no certificates")
 		}
 	}
-	c := &Client{rawIP: newRawIPRelay(), done: make(chan struct{}), streamWindow: cfg.StreamReceiveWindow}
+	c := &Client{rawIP: newRawIPRelay(), nat: newPacketNAT(), done: make(chan struct{}), streamWindow: cfg.StreamReceiveWindow}
 	if cfg.StateFile != "" {
 		// State is keyed by the whole configuration: a file written under any
 		// other server, carrier, CA or key is a cache miss, never a fallback.
@@ -186,6 +195,7 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, err
 	}
 	c.control = control
+	go c.sweepSessions()
 	go func() {
 		defer close(c.done)
 		// An Agent process exits on a registration error and its service
@@ -210,13 +220,101 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	return c, nil
 }
 
+func (c *Client) resetConnections() {
+	c.stacksMu.Lock()
+	stacks := slices.Collect(maps.Keys(c.stacks))
+	c.stacksMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), closeResets)
+	defer cancel()
+	for _, n := range stacks {
+		n.resetConnections(ctx)
+	}
+	_ = c.runtime.ResetSessions(ctx)
+}
+
 func (c *Client) newStack(config tunnel.Config) (tunnel.Device, error) {
 	n, err := newNetstackWithBudget(config, c.streamWindow)
 	if err != nil {
 		return nil, err
 	}
 	n.setRawIPHandler(func(raw []byte) bool { return c.rawIP.deliver(config.Address.Addr(), raw) })
+	session := func(raw []byte) bool { return c.deliverSession(n, raw) }
+	n.session.Store(&session)
+	tcpSession := func(packet *stack.PacketBuffer) bool {
+		if c.nat.tcp.Load() == 0 {
+			return false
+		}
+		return c.deliverSessionTCP(n, packet)
+	}
+	n.tcpSession.Store(&tcpSession)
+	c.stacksMu.Lock()
+	if c.stacks == nil {
+		c.stacks = map[*netstack]struct{}{}
+	}
+	c.stacks[n] = struct{}{}
+	c.stacksMu.Unlock()
+	go func() {
+		<-n.ctx.Done()
+		c.stacksMu.Lock()
+		delete(c.stacks, n)
+		c.stacksMu.Unlock()
+		c.nat.close(n)
+	}()
 	return n, nil
+}
+
+func (c *Client) sweepSessions() {
+	ticker := time.NewTicker(natSweep)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case now := <-ticker.C:
+			c.nat.sweep(now)
+		}
+	}
+}
+
+// deliverSession hands a packet of a packet session to the session's reply
+// function, or to the IP handler.
+func (c *Client) deliverSession(n *netstack, raw []byte) bool {
+	out, reply, ok := c.nat.inbound(n, raw, time.Now())
+	if !ok {
+		return false
+	}
+	if out == nil {
+		return true
+	}
+	if reply == nil {
+		if fn := c.rawIP.handler.Load(); fn != nil {
+			reply = *fn
+		}
+	}
+	if reply != nil {
+		reply(out)
+	}
+	return true
+}
+
+// deliverSessionTCP takes the TCP proxy's output for a packet session.
+func (c *Client) deliverSessionTCP(n *netstack, packet *stack.PacketBuffer) bool {
+	raw := flatten(packet)
+	if !c.nat.owns(n, raw) {
+		return false
+	}
+	// The stack leaves the TCP checksum to the device, and may coalesce
+	// segments beyond the MTU: segmenting gives every packet a complete
+	// checksum and a size the application's path carries.
+	header, ok := ippkt.TCPHeaderLength(raw)
+	if !ok {
+		return true
+	}
+	_ = ippkt.SegmentTCP(raw, max(n.Configuration().MTU-header, 1), func(segment []byte) error {
+		c.deliverSession(n, segment)
+		return nil
+	})
+	return true
 }
 
 // route waits for the configuration that routes destination, and returns the
@@ -254,6 +352,32 @@ func (c *Client) route(ctx context.Context, destination netip.Addr) (model.ID, *
 		case <-time.After(delay):
 		}
 		delay = min(2*delay, 250*time.Millisecond)
+	}
+}
+
+// routePacket finds the Network that carries a packet to destination. A
+// packet does not wait for a route as a dial does: a router without one drops
+// the packet and the sender retransmits. It waits only for the node's first
+// configuration.
+func (c *Client) routePacket(ctx context.Context, destination netip.Addr) (model.ID, *netstack, error) {
+	for {
+		changed := c.runtime.ForwardingChanged()
+		network, _, err := c.runtime.NetworkFor(destination.Unmap())
+		if err == nil {
+			if n, ok := c.runtime.Device(network).(*netstack); ok {
+				return network, n, nil
+			}
+		}
+		if err != nil && !errors.Is(err, agent.ErrNotConfigured) {
+			return "", nil, fmt.Errorf("%w: %s: %v", ErrUnreachable, destination, err)
+		}
+		select {
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		case <-c.ctx.Done():
+			return "", nil, net.ErrClosed
+		case <-changed:
+		}
 	}
 }
 
@@ -308,8 +432,25 @@ func (c *Client) ListenUDP(ctx context.Context, destination netip.Addr) (net.Pac
 	return conn, nil
 }
 
-// Close disconnects the node and releases its state.
+// MTU returns the smallest MTU of the Networks this node is in, as of the
+// configuration last committed, or 0 when it is in none. An application that
+// carries packets into the node should not send larger ones.
+func (c *Client) MTU() int {
+	return c.runtime.NetworkMTU()
+}
+
+// MTUChanged returns a channel closed at the next change of MTU. Take it
+// before calling MTU, so a change between the two is not missed.
+func (c *Client) MTUChanged() <-chan struct{} {
+	return c.runtime.NetworkMTUChanged()
+}
+
+// closeResets bounds the wait for the resets of open connections at Close.
+const closeResets = time.Second
+
+// Close resets the node's connections, disconnects it and releases its state.
 func (c *Client) Close() error {
+	c.resetConnections()
 	c.cancel()
 	<-c.done
 	// Release the state file first, so a replacement node can open it while

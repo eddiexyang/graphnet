@@ -126,7 +126,14 @@ func newMuxPair(t testing.TB) *muxPair {
 	t.Cleanup(cancel)
 	p := &muxPair{ctx: ctx, accepted: make(chan *muxStream, 64)}
 	p.a = newMux(&Edge{ctx: ctx}, true, func(s *muxStream) { s.Abort() })
-	p.b = newMux(&Edge{ctx: ctx}, false, func(s *muxStream) { p.accepted <- s })
+	// b takes each stream as an end does, so it lets its sender send the
+	// whole window; see muxStream.pending.
+	p.b = newMux(&Edge{ctx: ctx}, false, func(s *muxStream) {
+		s.m.mu.Lock()
+		s.pending = false
+		s.m.mu.Unlock()
+		p.accepted <- s
+	})
 	return p
 }
 
@@ -323,8 +330,8 @@ func TestMuxStreamSurvivesLinkChange(t *testing.T) {
 // One stream whose reader stops must not hold up another on the same Link.
 func TestMuxFlowControlIsolatesStreams(t *testing.T) {
 	p := newMuxPair(t)
-	window := func() (int, bool) { return 1 << 20, true }
-	p.a.receiveWindow, p.b.receiveWindow = window, window
+	p.a.configure(1 << 20)
+	p.b.configure(1 << 20)
 	p.connect(t, true)
 	waitFor(t, "streams", p.a.Available)
 	p.runSchedulers()
@@ -502,7 +509,7 @@ func TestMuxSparseACKAndCredit(t *testing.T) {
 		if transfer(p.b, p.a) != 1 || len(s.frames) != 0 {
 			t.Fatal("small unread messages were not acknowledged")
 		}
-		if s.peerLimit != r.consumed+r.windowLocked() {
+		if s.peerLimit != r.consumed+p.b.window {
 			t.Fatal("unread bytes granted receive credit")
 		}
 		before := s.peerLimit

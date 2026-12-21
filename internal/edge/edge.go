@@ -2,6 +2,9 @@ package edge
 
 import (
 	"context"
+	"errors"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -62,6 +65,41 @@ func (m *Manager) newEdge(cfg *policy) *Edge {
 	go g.schedule()
 	return g
 }
+
+// flush waits until the packets, stream frames and stream resets queued on the
+// Edge are written to its Links and, with confirm, until the peer has them.
+func (g *Edge) flush(ctx context.Context, confirm bool) error {
+	for !g.mux.idle() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	g.mu.Lock()
+	links := slices.Collect(maps.Values(g.links))
+	g.mu.Unlock()
+	return each(links, func(l *link.Link) error {
+		err := l.Flush(ctx)
+		if err == nil && confirm {
+			err = l.Confirm(ctx)
+		}
+		return err
+	})
+}
+
+// each runs do on every item at once, so that one that does not answer takes
+// no time from the others.
+func each[T any](items []T, do func(T) error) error {
+	errs := make([]error, len(items))
+	var wg sync.WaitGroup
+	for i, item := range items {
+		wg.Go(func() { errs[i] = do(item) })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
 func (g *Edge) close() {
 	g.mux.close()
 	g.cancel()

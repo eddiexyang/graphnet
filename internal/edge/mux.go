@@ -10,7 +10,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/eddiexyang/graphnet/internal/hop"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -21,15 +20,13 @@ import (
 // acknowledges contiguous bytes, and unacknowledged frames are sent again when
 // the Edge moves streams to another Link (failure, renewal or rekey).
 const (
-	// The receive buffer streams share on a Link whose kernel receive buffer
-	// is unknown: one stream at 3 Gbit/s over 80 ms.
+	// Every stream's receive window unless one is configured: one stream at
+	// 3 Gbit/s over 80 ms. A Link whose kernel receive buffer is larger gives
+	// its streams that instead, so one stream can fill it.
 	muxWindow = 32 << 20
 	// A stream's credit before its first acknowledgement.
 	muxInitialWindow = 16 << 10
-	// A stream that consumed nothing this long stopped: it keeps its
-	// credit but no longer shares the Link's buffer.
-	muxIdle         = time.Second
-	muxAckThreshold = 256 << 10
+	muxAckThreshold  = 256 << 10
 	// Frames handed to one Link writer per stream before others get a turn.
 	muxBurst = 16
 	// Streams wait this long for an Edge to regain a stream-capable Link.
@@ -86,19 +83,11 @@ type mux struct {
 	queued  int
 	waiting int
 	drained chan struct{}
-	// share is each stream's part of the current Link's kernel
-	// receive buffer, split between the streams consuming; see shareLocked.
-	// consuming and stalled are what the split counts: the streams consuming
-	// and the credit stopped streams hold. minShare is the lowest share since
-	// shareLocked last applied it to the stopped streams' windows.
-	// receiveWindow replaces the Link's buffer in tests.
-	defaultWindow uint64
-	lastConsuming int64
-	lastStalled   int64
-	consuming     int
-	stalled       uint64
-	share         uint64
-	minShare      uint64
+	// window is every stream's receive window; see refreshWindowLocked.
+	// configured is the window the Agent configured, or zero. receiveWindow
+	// replaces the Link's buffer in tests.
+	configured    uint64
+	window        uint64
 	receiveWindow func() (int, bool)
 }
 
@@ -107,11 +96,11 @@ type mux struct {
 const muxQueue = 2 << 20
 
 func newMux(g *Edge, even bool, handler func(*muxStream)) *mux {
-	defWin := uint64(muxWindow)
+	m := &mux{g: g, even: even, handler: handler, ready: map[*link.Link]bool{}, streams: map[uint64]*muxStream{}, queuedStreams: map[*muxStream]bool{}, ended: map[uint64]time.Time{}, drained: make(chan struct{}), window: muxWindow}
 	if g != nil && g.manager != nil && g.manager.streamWindow > 0 {
-		defWin = max(wire.MuxMaxData, g.manager.streamWindow)
+		m.configured = max(wire.MuxMaxData, g.manager.streamWindow)
+		m.window = m.configured
 	}
-	m := &mux{g: g, even: even, handler: handler, ready: map[*link.Link]bool{}, streams: map[uint64]*muxStream{}, queuedStreams: map[*muxStream]bool{}, ended: map[uint64]time.Time{}, drained: make(chan struct{}), defaultWindow: defWin, share: defWin, minShare: defWin}
 	// The peer's mux can outlive this Agent, retaining live stream IDs and
 	// tombstones across Link reconnections. A fresh random counter origin
 	// avoids deterministic reuse after an Agent restart or Edge recreation.
@@ -179,13 +168,9 @@ func (m *mux) Open(ctx context.Context) (*muxStream, error) {
 func (m *mux) newStreamLocked(id uint64) *muxStream {
 	ctx, cancel := context.WithCancel(m.g.ctx)
 	initial := uint64(muxInitialWindow)
-	s := &muxStream{m: m, id: id, ctx: ctx, cancel: cancel, peerLimit: initial, advertised: initial, window: initial, fresh: true, sendWake: make(chan struct{}, 1), readWake: make(chan struct{}, 1)}
+	s := &muxStream{m: m, id: id, ctx: ctx, cancel: cancel, peerLimit: initial, advertised: initial, pending: m.peerStream(id), sendWake: make(chan struct{}, 1), readWake: make(chan struct{}, 1)}
+	s.creditLocked()
 	m.streams[id] = s
-	// It shares the Link's buffer from its first acknowledgement. Only the
-	// count of streams consuming changes, so the split is redone without
-	// visiting every stream.
-	m.consuming++
-	m.splitLocked()
 	return s
 }
 
@@ -315,6 +300,7 @@ func (m *mux) bestLocked() *link.Link {
 func (m *mux) switchLocked(l *link.Link) {
 	m.current = l
 	m.lostSince = time.Time{}
+	m.refreshWindowLocked()
 	resent := 0
 	for _, s := range m.streams {
 		resent += s.unsent
@@ -371,7 +357,7 @@ func (m *mux) maintain() {
 	for _, s := range failed {
 		s.failLocked(errStreamReset)
 	}
-	m.shareLocked()
+	m.refreshWindowLocked()
 	// ACK receipt independently of application consumption. Small messages
 	// release retransmission storage even when the reader has stopped; only
 	// consumed bytes increase the receive window. A session hop also reports
@@ -389,137 +375,40 @@ func (m *mux) maintain() {
 	}
 }
 
-// shareLocked splits the current Link's kernel receive buffer, which bounds
-// what is in flight on the Link, between the streams consuming. A
-// stream that stopped consuming keeps the credit it was given, as a connection
-// whose reader stopped keeps its own buffer, and gets no more; it holds none
-// of the Link's buffer, whose bytes it already took. On a Link whose buffer is
-// unknown, each stream has muxWindow. It visits every stream, so it runs from
-// maintain; opening and ending streams only change the counts.
-func (m *mux) shareLocked() {
-	m.consuming, m.stalled = 0, 0
-	now := time.Now()
-	for _, s := range m.streams {
-		if s.fresh || s.consumed != s.lastConsumed {
-			s.fresh, s.lastConsumed, s.consuming = false, s.consumed, now
-		}
-		idle := now.Sub(s.consuming) >= muxIdle
-		if idle && !s.idle {
-			// It keeps the window it had while consuming.
-			s.window = m.consumingWindowLocked(s)
-		}
-		s.idle = idle
-		if !idle {
-			m.consuming++
-			continue
-		}
-		committed := uint64(s.recvBytes)
-		if s.advertised > s.consumed {
-			committed = max(committed, s.advertised-s.consumed)
-		}
-		s.committed = committed
-		m.stalled += committed
+// refreshWindowLocked sets every stream's receive window: the configured
+// one, else muxWindow, or the current Link's kernel receive buffer when that
+// is larger, as that Link's TCP tunes it. The window bounds what a stream
+// whose reader stopped leaves buffered here, as a connection's own buffer
+// does; streams do not split it, since what they have in flight together is
+// bounded by the Link's TCP, and the Link writer takes turns between them.
+// A window never shrinks what a stream was already given.
+func (m *mux) refreshWindowLocked() {
+	if m.configured > 0 {
+		m.window = m.configured
+		return
 	}
-	m.splitLocked()
-	for _, s := range m.streams {
-		if s.idle {
-			s.window = min(s.window, m.minShare)
-		}
-	}
-	m.minShare = m.share
-}
-
-// splitLocked sets share from the counts shareLocked keeps.
-func (m *mux) splitLocked() {
 	budget, known := 0, false
 	if m.receiveWindow != nil {
 		budget, known = m.receiveWindow()
 	} else if m.current != nil {
 		budget, known = m.current.ReceiveWindow()
 	}
-	defWin := m.defaultWindow
-	if defWin == 0 {
-		defWin = uint64(muxWindow)
+	m.window = muxWindow
+	if known && budget > muxWindow {
+		m.window = uint64(budget)
 	}
-	eff := defWin
-	if known {
-		eff = uint64(budget)
-		if defWin < uint64(muxWindow) && eff > defWin {
-			eff = defWin
-		}
-	}
-	divisor := int64(max(1, m.consuming))
-	globalDiv := divisor
-	totalStalled := m.stalled
-	if m.g != nil && m.g.manager != nil {
-		manager := m.g.manager
-		delta := int64(m.consuming) - m.lastConsuming
-		m.lastConsuming = int64(m.consuming)
-		muxTotal := manager.consumingStreams.Add(delta)
-		if muxTotal > globalDiv {
-			globalDiv = muxTotal
-		}
-		sdelta := int64(m.stalled) - m.lastStalled
-		m.lastStalled = int64(m.stalled)
-		muxStalled := manager.stalledBytes.Add(sdelta)
-		totalStalled = 0
-		if muxStalled > 0 {
-			totalStalled = uint64(muxStalled)
-		}
-	}
-	var share uint64
-	if defWin < uint64(muxWindow) {
-		avail := eff
-		if totalStalled >= avail {
-			avail = 0
-		} else {
-			avail -= totalStalled
-		}
-		share = max(uint64(muxInitialWindow), avail/uint64(globalDiv))
-	} else {
-		linkShare := max(wire.MuxMaxData, eff/uint64(divisor))
-		hostCap := hop.BudgetLimit()
-		hostAvail := uint64(0)
-		if hostCap > totalStalled {
-			hostAvail = hostCap - totalStalled
-		}
-		hostShare := max(uint64(muxInitialWindow), hostAvail/uint64(globalDiv))
-		share = min(linkShare, hostShare)
-	}
-	m.share = share
-	m.minShare = min(m.minShare, share)
 }
 
-// boundedLocked reports whether the mux runs in memory-bounded mode, where
-// a stream's credit grows only as its reader consumes.
-func (m *mux) boundedLocked() bool {
-	return m.defaultWindow > 0 && m.defaultWindow < uint64(muxWindow)
-}
-
-// consumingWindowLocked is the window of a stream that is consuming: its
-// share, which in memory-bounded mode ramps with what the stream consumed, so
-// newly opened or unread streams stay at muxInitialWindow until read.
-func (m *mux) consumingWindowLocked(s *muxStream) uint64 {
-	if m.boundedLocked() {
-		return min(m.share, max(uint64(muxInitialWindow), s.consumed*2))
-	}
-	return m.share
+// idle reports that no Link writer has anything to pull.
+func (m *mux) idle() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.current == nil || len(m.resets) == 0 && len(m.pending) == 0
 }
 
 func (m *mux) close() {
 	m.mu.Lock()
 	m.closed = true
-	if m.g != nil && m.g.manager != nil {
-		manager := m.g.manager
-		if m.lastConsuming != 0 {
-			manager.consumingStreams.Add(-m.lastConsuming)
-			m.lastConsuming = 0
-		}
-		if m.lastStalled != 0 {
-			manager.stalledBytes.Add(-m.lastStalled)
-			m.lastStalled = 0
-		}
-	}
 	for _, s := range m.streams {
 		s.failLocked(net.ErrClosed)
 	}
@@ -562,6 +451,9 @@ func (m *mux) wake() {
 	}
 }
 
+// muxResets bounds the resets waiting for the Link writer.
+const muxResets = 1024
+
 type muxResetEntry struct {
 	id    uint64
 	abort bool // the reset resets a TCP session's connection
@@ -570,7 +462,7 @@ type muxResetEntry struct {
 func (m *mux) resetLocked(id uint64) { m.resetKindLocked(id, false) }
 
 func (m *mux) resetKindLocked(id uint64, abort bool) {
-	if len(m.resets) < 1024 {
+	if len(m.resets) < muxResets {
 		m.resets = append(m.resets, muxResetEntry{id, abort})
 	}
 }
@@ -723,10 +615,12 @@ func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *pac
 			chunk = append([]byte(nil), chunk...)
 		}
 		s.recv = append(s.recv, recvChunk{chunk, owner})
-		s.recvBytes += len(chunk)
+		s.bufferedLocked(len(chunk))
 		s.received = end
 		s.rx.Add(uint64(len(chunk)))
-		if len(data) < wire.MuxMaxData {
+		// The sender drops what this end reports received, so it learns
+		// promptly even while nothing is read.
+		if len(data) < wire.MuxMaxData || s.received-s.ackReceived >= muxAckThreshold {
 			s.ackDue = true
 			m.enqueueLocked(s)
 		}
@@ -792,8 +686,13 @@ func (m *mux) receiveAck(id, received, limit, consumed, delivered uint64, explic
 		}
 		s.unsent = max(0, s.unsent-drop)
 	}
+	var upstream *muxStream
 	if limit > s.peerLimit {
 		s.peerLimit = limit
+		s.creditLocked()
+		// Under the lock Pass sets it with: a Pass that comes later reads the
+		// credit stored here.
+		upstream = s.upstream
 		signal(s.sendWake)
 	}
 	s.finishLocked()
@@ -802,6 +701,9 @@ func (m *mux) receiveAck(id, received, limit, consumed, delivered uint64, explic
 	m.mu.Unlock()
 	if wake {
 		m.wake()
+	}
+	if upstream != nil {
+		upstream.relayCreditGrew()
 	}
 	if changed && notify != nil {
 		notify()

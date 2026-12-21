@@ -32,6 +32,7 @@ type rawProtoKey struct {
 type rawNATEntry struct {
 	clientSrc netip.Addr
 	updated   time.Time
+	reply     func([]byte) // nil: the client's handler
 }
 
 type rawIPRelay struct {
@@ -40,8 +41,6 @@ type rawIPRelay struct {
 	mu        sync.Mutex
 	icmpMap   map[rawICMPKey]rawNATEntry
 	protoMap  map[rawProtoKey]rawNATEntry
-	lastSrc4  rawNATEntry
-	lastSrc6  rawNATEntry
 	lastPrune time.Time
 }
 
@@ -60,22 +59,17 @@ func (r *rawIPRelay) setHandler(fn func([]byte)) {
 	r.handler.Store(&fn)
 }
 
-func (r *rawIPRelay) recordOutbound(pkt []byte, clientSrc, dst netip.Addr) {
+func (r *rawIPRelay) recordOutbound(pkt []byte, clientSrc, dst netip.Addr, reply func([]byte)) {
 	proto, upperOff, ok := ipUpperInfo(pkt)
 	if !ok {
 		return
 	}
 	now := time.Now()
-	entry := rawNATEntry{clientSrc: clientSrc, updated: now}
+	entry := rawNATEntry{clientSrc: clientSrc, updated: now, reply: reply}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if now.Sub(r.lastPrune) > 15*time.Second || len(r.icmpMap) >= rawIPNATMaxEntries || len(r.protoMap) >= rawIPNATMaxEntries {
 		r.pruneLocked(now)
-	}
-	if clientSrc.Is4() {
-		r.lastSrc4 = entry
-	} else {
-		r.lastSrc6 = entry
 	}
 	if !clientSrc.Is6() && proto == 1 && len(pkt) >= upperOff+8 && pkt[upperOff] == 8 {
 		key := rawICMPKey{
@@ -124,10 +118,10 @@ func (r *rawIPRelay) pruneLocked(now time.Time) {
 	}
 }
 
-func (r *rawIPRelay) lookupInbound(pkt []byte, local netip.Addr) (netip.Addr, bool) {
+func (r *rawIPRelay) lookupInbound(pkt []byte, local netip.Addr) (rawNATEntry, bool) {
 	proto, upperOff, ok := ipUpperInfo(pkt)
 	if !ok {
-		return netip.Addr{}, false
+		return rawNATEntry{}, false
 	}
 	is6 := pkt[0]>>4 == 6
 	now := time.Now()
@@ -143,7 +137,7 @@ func (r *rawIPRelay) lookupInbound(pkt []byte, local netip.Addr) (netip.Addr, bo
 				seq:  binary.BigEndian.Uint16(pkt[upperOff+6 : upperOff+8]),
 			}
 			if e, found := r.icmpMap[key]; found && now.Sub(e.updated) <= rawIPNATTTL {
-				return e.clientSrc, true
+				return e, true
 			}
 		} else if isICMPv4Error(icmpType) {
 			if src, found := r.lookupQuotedV4Locked(pkt[upperOff+8:], now); found {
@@ -160,7 +154,7 @@ func (r *rawIPRelay) lookupInbound(pkt []byte, local netip.Addr) (netip.Addr, bo
 				seq:  binary.BigEndian.Uint16(pkt[upperOff+6 : upperOff+8]),
 			}
 			if e, found := r.icmpMap[key]; found && now.Sub(e.updated) <= rawIPNATTTL {
-				return e.clientSrc, true
+				return e, true
 			}
 		} else if isICMPv6Error(icmpType) {
 			if src, found := r.lookupQuotedV6Locked(pkt[upperOff+8:], now); found {
@@ -170,25 +164,19 @@ func (r *rawIPRelay) lookupInbound(pkt []byte, local netip.Addr) (netip.Addr, bo
 	}
 	if srcIP, _, ok := ipAddresses(pkt); ok {
 		if e, found := r.protoMap[rawProtoKey{proto: proto, remote: srcIP}]; found && now.Sub(e.updated) <= rawIPNATTTL {
-			return e.clientSrc, true
+			return e, true
 		}
 	}
-	if !is6 && r.lastSrc4.clientSrc.Is4() && now.Sub(r.lastSrc4.updated) <= rawIPNATTTL {
-		return r.lastSrc4.clientSrc, true
-	}
-	if is6 && r.lastSrc6.clientSrc.Is6() && now.Sub(r.lastSrc6.updated) <= rawIPNATTTL {
-		return r.lastSrc6.clientSrc, true
-	}
-	return netip.Addr{}, false
+	return rawNATEntry{}, false
 }
 
-func (r *rawIPRelay) lookupQuotedV4Locked(inner []byte, now time.Time) (netip.Addr, bool) {
+func (r *rawIPRelay) lookupQuotedV4Locked(inner []byte, now time.Time) (rawNATEntry, bool) {
 	if len(inner) < 20 || inner[0]>>4 != 4 {
-		return netip.Addr{}, false
+		return rawNATEntry{}, false
 	}
 	ihl := int(inner[0]&0x0f) * 4
 	if ihl < 20 || len(inner) < ihl {
-		return netip.Addr{}, false
+		return rawNATEntry{}, false
 	}
 	proto := inner[9]
 	dst := netip.AddrFrom4([4]byte(inner[16:20]))
@@ -199,22 +187,22 @@ func (r *rawIPRelay) lookupQuotedV4Locked(inner []byte, now time.Time) (netip.Ad
 			seq:  binary.BigEndian.Uint16(inner[ihl+6 : ihl+8]),
 		}
 		if e, found := r.icmpMap[key]; found && now.Sub(e.updated) <= rawIPNATTTL {
-			return e.clientSrc, true
+			return e, true
 		}
 	}
 	if e, found := r.protoMap[rawProtoKey{proto: proto, remote: dst}]; found && now.Sub(e.updated) <= rawIPNATTTL {
-		return e.clientSrc, true
+		return e, true
 	}
-	return netip.Addr{}, false
+	return rawNATEntry{}, false
 }
 
-func (r *rawIPRelay) lookupQuotedV6Locked(inner []byte, now time.Time) (netip.Addr, bool) {
+func (r *rawIPRelay) lookupQuotedV6Locked(inner []byte, now time.Time) (rawNATEntry, bool) {
 	if len(inner) < 40 || inner[0]>>4 != 6 {
-		return netip.Addr{}, false
+		return rawNATEntry{}, false
 	}
 	proto, upperOff, ok := ipUpperInfo(inner)
 	if !ok {
-		return netip.Addr{}, false
+		return rawNATEntry{}, false
 	}
 	dst := netip.AddrFrom16([16]byte(inner[24:40]))
 	if proto == 58 && len(inner) >= upperOff+8 && inner[upperOff] == 128 {
@@ -224,48 +212,62 @@ func (r *rawIPRelay) lookupQuotedV6Locked(inner []byte, now time.Time) (netip.Ad
 			seq:  binary.BigEndian.Uint16(inner[upperOff+6 : upperOff+8]),
 		}
 		if e, found := r.icmpMap[key]; found && now.Sub(e.updated) <= rawIPNATTTL {
-			return e.clientSrc, true
+			return e, true
 		}
 	}
 	if e, found := r.protoMap[rawProtoKey{proto: proto, remote: dst}]; found && now.Sub(e.updated) <= rawIPNATTTL {
-		return e.clientSrc, true
+		return e, true
 	}
-	return netip.Addr{}, false
+	return rawNATEntry{}, false
 }
 
 func (r *rawIPRelay) deliver(local netip.Addr, raw []byte) bool {
-	fnPtr := r.handler.Load()
-	if fnPtr == nil {
-		return false
-	}
-	clientSrc, ok := r.lookupInbound(raw, local)
+	entry, ok := r.lookupInbound(raw, local)
 	if !ok {
 		return false
 	}
+	reply := entry.reply
+	if reply == nil {
+		fnPtr := r.handler.Load()
+		if fnPtr == nil {
+			return false
+		}
+		reply = *fnPtr
+	}
 	out := append([]byte(nil), raw...)
-	if !rewriteInboundPacket(out, local, clientSrc) {
+	if !rewriteInboundPacket(out, local, entry.clientSrc) {
 		return false
 	}
-	(*fnPtr)(out)
+	reply(out)
 	return true
 }
 
-// SetIPHandler registers a callback that receives inbound non-TCP/non-UDP raw
-// IPv4/IPv6 packets (such as ICMP replies, ICMP Time Exceeded, GRE, ESP, etc.)
-// with their destination address restored to the original caller source IP.
+// SetIPHandler registers a callback for replies to packets sent with
+// WriteIP. ForwardIP takes a reply function of its own for each packet.
 func (c *Client) SetIPHandler(handler func(packet []byte)) {
 	c.rawIP.setHandler(handler)
 }
 
-// WriteIP forwards a raw L3 IPv4/IPv6 packet through the GraphNet network that
-// routes its destination. The packet's source IP is rewritten to this client
-// node's overlay address and restored on matching replies passed to SetIPHandler.
+// WriteIP forwards a packet as ForwardIP does; replies go to the handler of
+// SetIPHandler.
 func (c *Client) WriteIP(ctx context.Context, raw []byte) error {
+	return c.ForwardIP(ctx, raw, nil)
+}
+
+// ForwardIP forwards a raw L3 IPv4/IPv6 packet through the GraphNet network
+// that routes its destination. The packet's source IP is rewritten to this
+// client node's overlay address; replies, with their destination restored,
+// go to reply (nil: the handler of SetIPHandler). TCP, UDP and ICMP echo get
+// a session of their own per flow, bound to the Network and to reply, so any
+// number of senders and flows share the address; their TCP is never
+// terminated. A TCP segment of no session, a late packet, returns
+// ErrNoSession.
+func (c *Client) ForwardIP(ctx context.Context, raw []byte, reply func([]byte)) error {
 	src, dst, ok := ipAddresses(raw)
 	if !ok {
 		return errors.New("graphnet: invalid IP packet")
 	}
-	network, n, err := c.route(ctx, dst)
+	network, n, err := c.routePacket(ctx, dst)
 	if err != nil {
 		return err
 	}
@@ -274,11 +276,25 @@ func (c *Client) WriteIP(ctx context.Context, raw []byte) error {
 		return fmt.Errorf("%w: %s is not in the network's address family", ErrUnreachable, dst)
 	}
 	pkt := append([]byte(nil), raw...)
+	if session, err := c.nat.outbound(pkt, n, network, local, reply, time.Now()); session {
+		if err != nil {
+			return err
+		}
+		return c.runtime.SendAccessIP(ctx, network, pkt)
+	}
 	if !rewriteOutboundPacket(pkt, src, local) {
 		return errors.New("graphnet: malformed IP packet")
 	}
-	c.rawIP.recordOutbound(pkt, src, dst)
+	c.rawIP.recordOutbound(pkt, src, dst, reply)
 	return c.runtime.SendIP(ctx, network, pkt)
+}
+
+// ForgetIP ends the packet session of one flow: proto 6 or 17 with source
+// and destination address and port, or 1 or 58 with the ICMP echo
+// identifier as the source port and destination port 0. Late packets of the
+// session are dropped; the next opening packet starts a new session.
+func (c *Client) ForgetIP(proto uint8, source, destination netip.AddrPort) {
+	c.nat.forget(natFlow{proto, source, destination})
 }
 
 func ipUpperProtocol(p []byte) (uint8, bool) {

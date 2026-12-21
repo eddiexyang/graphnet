@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -16,16 +17,26 @@ import (
 )
 
 // A configuration the caller cancels after the data plane created a new
-// stack, for an MTU change, is rolled back: the client keeps routing through
-// the stack the data plane still uses.
+// stack, for an address change, is rolled back: the client keeps routing
+// through the stack the data plane still uses.
 func TestCancelledReconfigurationKeepsTheStack(t *testing.T) {
 	state := testutil.Topology()
 	state.Networks[0].Nodes[3].Client = true
 	_, key, _ := ed25519.GenerateKey(rand.Reader)
 	state.Agents[3].PublicKey = key.Public().(ed25519.PublicKey)
-	snapshot := func(mtu int) model.Snapshot {
+	original := state.Networks[0].Nodes[3].Address
+	moved := original
+	for used := true; used; {
+		moved, used = moved.Next(), false
+		for _, node := range state.Networks[0].Nodes {
+			used = used || node.Address == moved
+		}
+	}
+	snapshot := func(mtu int, self netip.Addr) model.Snapshot {
 		s := state
 		s.Networks = []model.Network{state.Networks[0]}
+		s.Networks[0].Nodes = append([]model.Node(nil), state.Networks[0].Nodes...)
+		s.Networks[0].Nodes[3].Address = self
 		s.Networks[0].MTU = mtu
 		s.Revision++
 		state.Revision = s.Revision
@@ -38,7 +49,7 @@ func TestCancelledReconfigurationKeepsTheStack(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c := &Client{rawIP: newRawIPRelay(), done: make(chan struct{})}
+	c := &Client{rawIP: newRawIPRelay(), nat: newPacketNAT(), done: make(chan struct{})}
 	c.ctx = ctx
 	var cancelApply context.CancelFunc
 	runtime, err := agent.NewDataPlane(ctx, key, agent.DataPlaneOptions{Embedded: true, TunnelFactory: func(cfg tunnel.Config) (tunnel.Device, error) {
@@ -54,7 +65,7 @@ func TestCancelledReconfigurationKeepsTheStack(t *testing.T) {
 	defer runtime.Close()
 	c.runtime = runtime
 
-	if err := runtime.Apply(ctx, snapshot(1400)); err != nil {
+	if err := runtime.Apply(ctx, snapshot(1400, original)); err != nil {
 		t.Fatal(err)
 	}
 	destination := state.Networks[0].Nodes[0].Address
@@ -67,7 +78,7 @@ func TestCancelledReconfigurationKeepsTheStack(t *testing.T) {
 
 	applyCtx, cancelled := context.WithCancel(ctx)
 	cancelApply = cancelled
-	if err := runtime.Apply(applyCtx, snapshot(1300)); !errors.Is(err, context.Canceled) {
+	if err := runtime.Apply(applyCtx, snapshot(1400, moved)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled reconfiguration: %v", err)
 	}
 	cancelApply = nil
@@ -78,8 +89,26 @@ func TestCancelledReconfigurationKeepsTheStack(t *testing.T) {
 	if err != nil {
 		t.Fatal("no stack after the rolled back reconfiguration:", err)
 	}
-	if after != before || after.Configuration().MTU != 1400 {
-		t.Fatalf("route uses another stack: MTU %d", after.Configuration().MTU)
+	if after != before || after.address() != original {
+		t.Fatalf("route uses another stack: address %s", after.address())
+	}
+
+	// An MTU change keeps the stack, its connections and its address, and
+	// takes effect on the link at once.
+	if err := runtime.Apply(ctx, snapshot(1300, original)); err != nil {
+		t.Fatal(err)
+	}
+	routeCtx, stop = context.WithTimeout(ctx, time.Second)
+	defer stop()
+	_, resized, err := c.route(routeCtx, destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resized != before || resized.Configuration().MTU != 1300 || resized.link.MTU() != 1300 {
+		t.Fatalf("MTU change replaced the stack or missed the link: same=%v MTU %d link %d", resized == before, resized.Configuration().MTU, resized.link.MTU())
+	}
+	if c.MTU() != 1300 {
+		t.Fatalf("client MTU %d, want 1300", c.MTU())
 	}
 }
 
@@ -87,7 +116,7 @@ func TestCancelledReconfigurationKeepsTheStack(t *testing.T) {
 // whatever kept the route from appearing.
 func TestRouteReportsTheCallersCancellation(t *testing.T) {
 	_, key, _ := ed25519.GenerateKey(rand.Reader)
-	c := &Client{rawIP: newRawIPRelay(), done: make(chan struct{})}
+	c := &Client{rawIP: newRawIPRelay(), nat: newPacketNAT(), done: make(chan struct{})}
 	c.ctx = t.Context()
 	runtime, err := agent.NewDataPlane(t.Context(), key, agent.DataPlaneOptions{Embedded: true, TunnelFactory: c.newStack})
 	if err != nil {

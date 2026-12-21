@@ -159,6 +159,7 @@ func (l *Link) writeLoop() {
 		}
 	}()
 	for {
+		l.writes.Add(1)
 		count := 0
 		// Control traffic has priority at every bounded batch boundary.
 		select {
