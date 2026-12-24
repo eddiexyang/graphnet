@@ -469,7 +469,7 @@ func DialWebSocketAt(ctx context.Context, u *url.URL, family int, target netip.A
 	if err != nil {
 		return nil, err
 	}
-	dialer := &net.Dialer{}
+	dialer := &net.Dialer{Control: LinkBuffers}
 	socket, err := DialTCP(ctx, dialer, "tcp"+strconv.Itoa(family), dialAddress)
 	if err != nil {
 		return nil, err

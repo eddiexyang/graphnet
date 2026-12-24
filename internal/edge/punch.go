@@ -325,7 +325,7 @@ func (m *Manager) punchLink(ctx context.Context, remote netip.AddrPort, identity
 	m.punchDials[k] = pending
 	m.mu.Unlock()
 	connectCtx, cancelConnect := context.WithTimeout(ctx, tcpPunchConnectTimeout)
-	conn, err := carrier.DialTCPPort(connectCtx, m.listener.Addr().(*net.TCPAddr), remote)
+	conn, err := carrier.DialLinkTCPPort(connectCtx, m.listener.Addr().(*net.TCPAddr), remote)
 	cancelConnect()
 	var entry *punched
 	switch {

@@ -60,7 +60,7 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshakin
 		}
 		raw = conn
 	} else if candidate.Endpoint.Transport == model.TCP {
-		dialer := net.Dialer{}
+		dialer := net.Dialer{Control: carrier.LinkBuffers}
 		conn, err := carrier.DialTCP(ctx, &dialer, "tcp"+strconv.Itoa(candidate.Family), address)
 		if err != nil {
 			return nil, linkSetup{}, err

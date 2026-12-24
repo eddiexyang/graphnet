@@ -21,14 +21,6 @@ const maxUDPSuperPacket = 65507 // Also safe for an IPv4 path.
 // Bound work per kernel aggregate separately from the larger userspace batch.
 const maxUDPGSOSegments = 32
 
-// udpSendBuffer bounds what the socket holds in the host's queues (which the
-// kernel doubles). A 128-packet batch splits into up to four 32-segment UDP
-// GSO super-packets (~240+ KiB kernel truesize), so 1 MiB absorbs GSO bursts
-// without premature UdpSndbufErrors while staying below fq's default flow
-// limit (100 packets) and still letting a slower egress path apply backpressure
-// to the link's bounded data queue so control heartbeats stay separate.
-const udpSendBuffer = 1 << 20
-
 type udpBatchWriter interface {
 	WriteBatch([]ipv6.Message, int) (int, error)
 }
@@ -38,8 +30,15 @@ type udpBatchSocket struct {
 }
 
 func newUDPBatchSocket(socket *net.UDPConn) *udpBatchSocket {
-	_ = setUDPReadBuffer(socket, udpReceiveBuffer)
-	_ = setUDPWriteBuffer(socket, udpSendBuffer)
+	// The Links' socket gets the host's socket buffer limits, as a TCP Link's
+	// does (LinkBuffers).
+	receive, send := linkBufferRequests()
+	if receive > 0 {
+		_ = socket.SetReadBuffer(receive)
+	}
+	if send > 0 {
+		_ = socket.SetWriteBuffer(send)
+	}
 	b := &udpBatchSocket{conn: ipv6.NewPacketConn(socket)}
 	if raw, err := socket.SyscallConn(); err == nil {
 		_ = raw.Control(func(fd uintptr) {
@@ -48,44 +47,6 @@ func newUDPBatchSocket(socket *net.UDPConn) *udpBatchSocket {
 		})
 	}
 	return b
-}
-
-// setUDPReadBuffer forces the receive buffer past the sysctl cap where it can:
-// CAP_NET_ADMIN is already used by native TUN agents; unprivileged sockets keep
-// the ordinary capped size.
-func setUDPReadBuffer(socket *net.UDPConn, size int) error {
-	if err := socket.SetReadBuffer(size); err != nil {
-		return err
-	}
-	if raw, err := socket.SyscallConn(); err == nil {
-		_ = raw.Control(func(fd uintptr) {
-			actual, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
-			// Linux reports twice the requested size for accounting overhead.
-			if err == nil && actual/2 < size {
-				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, size)
-			}
-		})
-	}
-	return nil
-}
-
-// setUDPWriteBuffer forces the send buffer past the sysctl cap where it can:
-// CAP_NET_ADMIN is already used by native TUN agents; unprivileged sockets keep
-// the ordinary capped size.
-func setUDPWriteBuffer(socket *net.UDPConn, size int) error {
-	if err := socket.SetWriteBuffer(size); err != nil {
-		return err
-	}
-	if raw, err := socket.SyscallConn(); err == nil {
-		_ = raw.Control(func(fd uintptr) {
-			actual, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
-			// Linux reports twice the requested size for accounting overhead.
-			if err == nil && actual/2 < size {
-				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, size)
-			}
-		})
-	}
-	return nil
 }
 
 type udpBatchSend struct {

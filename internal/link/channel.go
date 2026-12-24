@@ -416,6 +416,14 @@ func (c *NoiseChannel) setCompact(i uint16) {
 	}
 }
 
+// newStreamCredit grants each Link on a shared connection its receive buffer
+// divided by the Links on it, whether or not the others carry anything. So a
+// Link that alone carries data has at most that share in flight: with 16 MiB
+// buffers and two Links, 8 MiB, which at an 86 ms round trip carries about
+// 770 Mbit/s where the connection could carry 1 Gbit/s. Measured with
+// TestLinkFillsBDPAndSNATAutotunes when its Link was hole-punched: the
+// sender's TCP was application-limited with 5880 segments in flight and its
+// writer waited in SendBatch's credit loop. That test uses direct Links.
 func newStreamCredit(s *carrier.StreamLink) *credit {
 	return newCredit(func() uint64 {
 		win, ok := s.ReceiveWindow()
