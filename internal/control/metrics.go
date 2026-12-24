@@ -128,6 +128,7 @@ var meteredAgentCounters = map[string]bool{
 	"session_hop_failures":             true,
 	"session_rebuilds":                 true,
 	"session_replay_requests":          true,
+	"session_gone":                     true,
 	"session_route_resets":             true,
 	"session_exit_resets":              true,
 	"mux_resent_frames":                true,

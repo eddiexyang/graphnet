@@ -161,14 +161,14 @@ func TestCloseAfterBothDirectionsEndedReleasesOnHopAbort(t *testing.T) {
 	}
 }
 
-func TestCloseAfterBothDirectionsEndedExpiresOnSilentHop(t *testing.T) {
-	prev := orphanLifetime
-	orphanLifetime = 50 * time.Millisecond
-	t.Cleanup(func() { orphanLifetime = prev })
-
+// A closed end waits on a working chain for the far end to take its tail as
+// long as that takes, as a TCP connection waits on a slow reader.
+func TestCloseAfterBothDirectionsEndedWaitsOnLiveChain(t *testing.T) {
 	counters := &Counters{}
 	testHop := newAbortTestHop(false)
 	e := NewEgress(t.Context(), testHop, func(uint32) {}, counters)
+	defer e.Abort()
+	e.SetOrphanLifetime(50 * time.Millisecond)
 	e.keep.Add([]byte("tail-bytes"), nil, 0)
 	e.mu.Lock()
 	e.eof, e.ended = true, true
@@ -177,17 +177,41 @@ func TestCloseAfterBothDirectionsEndedExpiresOnSilentHop(t *testing.T) {
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-e.Done():
+		t.Fatal("End.Close gave up a working chain the far end had not taken the tail from")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
 
+// A closed end whose chain fails waits for the next one like any end, and
+// resets the connection after its orphan lifetime.
+func TestCloseAfterBothDirectionsEndedOrphansOnChainFailure(t *testing.T) {
+	counters := &Counters{}
+	testHop := newAbortTestHop(false)
+	e := NewEgress(t.Context(), testHop, func(uint32) {}, counters)
+	e.SetOrphanLifetime(50 * time.Millisecond)
+	e.keep.Add([]byte("tail-bytes"), nil, 0)
+	e.mu.Lock()
+	e.eof, e.ended = true, true
+	e.mu.Unlock()
+
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	testHop.Abort() // the chain fails without resetting the session
 	select {
 	case <-e.Done():
 	case <-time.After(2 * time.Second):
-		t.Fatal("End.Close leaked past orphanLifetime on silent hop")
+		t.Fatal("End.Close leaked past its orphan lifetime after its chain failed")
+	}
+	if e.Clean() {
+		t.Fatal("an end whose chain failed before the far end took its tail ended cleanly")
 	}
 	if got := counters.Retained(); got != 0 {
 		t.Fatalf("retained bytes = %d, want 0", got)
 	}
-	ends := counters.retained.Ends()
-	if ends != 0 {
+	if ends := counters.retained.Ends(); ends != 0 {
 		t.Fatalf("retained ends = %d, want 0", ends)
 	}
 }

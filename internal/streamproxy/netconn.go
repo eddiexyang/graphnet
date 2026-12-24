@@ -3,7 +3,6 @@ package streamproxy
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -48,7 +47,6 @@ type clientConn struct {
 	release    func()
 	stopCancel func() bool
 	closing    sync.Once
-	eof        atomic.Bool
 	inWrite    atomic.Int32
 }
 
@@ -72,11 +70,7 @@ func (c *clientConn) abortStream() {
 }
 
 func (c *clientConn) Read(b []byte) (int, error) {
-	n, err := c.stream.Read(b)
-	if err == io.EOF {
-		c.eof.Store(true)
-	}
-	return n, err
+	return c.stream.Read(b)
 }
 
 func (c *clientConn) Write(b []byte) (int, error) {
@@ -100,11 +94,10 @@ func (c *clientConn) Close() error {
 		}
 		_ = c.stream.CloseWrite()
 		_ = c.stream.Close()
-		if end, hasOnDone := c.stream.(doneNotifier); !hasOnDone {
+		// An end that did not deliver the far end's end resets the
+		// connection as Close aborts it, and calls release once done.
+		if _, hasOnDone := c.stream.(doneNotifier); !hasOnDone {
 			c.release()
-		} else if !c.eof.Load() {
-			timer := time.AfterFunc(orphanLifetime, c.abortStream)
-			end.OnDone(func() { timer.Stop() })
 		}
 	})
 	return nil

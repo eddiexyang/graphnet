@@ -1067,6 +1067,17 @@ func (s *muxStream) PeerEnded() bool {
 
 func (s *muxStream) Done() <-chan struct{} { return s.ctx.Done() }
 
+// PathLostSince is when the Edge lost its last healthy Link, or zero while
+// it has one.
+func (s *muxStream) PathLostSince() time.Time {
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	if s.m.current != nil && s.m.current.Healthy() {
+		return time.Time{}
+	}
+	return s.m.lostSince
+}
+
 func (s *muxStream) OnDelivered(notify func()) {
 	s.m.mu.Lock()
 	s.onDelivered = notify

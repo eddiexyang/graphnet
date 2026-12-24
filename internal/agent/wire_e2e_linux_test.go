@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -187,6 +188,15 @@ type e2eLab struct {
 	created bool
 	procs   []*exec.Cmd
 	exited  []chan struct{}
+	// agents are how each node's Agent was started, and its process.
+	agents map[string]*e2eAgent
+}
+
+// e2eAgent is a node's Agent: its command line and environment, and the
+// index of its process in procs.
+type e2eAgent struct {
+	args, env []string
+	proc      int
 }
 
 func newE2ELab(t *testing.T, bins map[string]string) *e2eLab {
@@ -194,6 +204,7 @@ func newE2ELab(t *testing.T, bins map[string]string) *e2eLab {
 	l := &e2eLab{
 		dir: t.TempDir(), token: e2eHex(32), bins: bins,
 		ns: map[string]netns.NsHandle{}, link: map[string]*netlink.Handle{}, ids: map[string]string{},
+		agents: map[string]*e2eAgent{},
 	}
 	// Cleanups run last-in first-out: diagnostics, then processes, then namespaces.
 	t.Cleanup(l.closeNamespaces)
@@ -302,10 +313,11 @@ func newE2ELab(t *testing.T, bins map[string]string) *e2eLab {
 			"url": fmt.Sprintf("udp://[%s]:%d", e2eV6[n], e2ePort),
 		})
 		e2eMust(t, l.api("agents/"+l.ids[n], "PATCH", map[string]any{"manual_endpoints": manual}, nil))
-		l.spawn(t, n, l.ns[n], []string{
+		l.agents[n] = &e2eAgent{args: []string{
 			bins[n], "agent", "run", "--server", "https://" + e2eCtl + ":8443",
 			"--ca", l.ca, "--data-dir", filepath.Join(l.dir, n),
-		}, "GRAPHNET_PRIVATE_KEY="+key)
+		}, env: []string{"GRAPHNET_PRIVATE_KEY=" + key}, proc: len(l.procs)}
+		l.spawn(t, n, l.ns[n], l.agents[n].args, l.agents[n].env...)
 	}
 	e2eUntil(t, "all three Agents connected", 15*time.Second, func() bool {
 		reports, err := l.telemetry()
@@ -521,6 +533,11 @@ type e2eCase struct {
 	mtu                int
 	proxy, punch, ipv6 bool
 	network            string
+	// failover is the Network's failover time in milliseconds, 0 for the
+	// default; disabled names the edges ("ab", "bc") configured off, which
+	// configure then does not wait for.
+	failover uint32
+	disabled []string
 }
 
 // configure creates or updates the Network a-b-c with one transport, and
@@ -550,7 +567,7 @@ func (l *e2eLab) configure(t *testing.T, c e2eCase) {
 	for _, pair := range []string{"ab", "bc"} {
 		edges = append(edges, map[string]any{
 			"id": e2eUUID5(network, pair), "a": e2eUUID5(network, pair[:1]), "b": e2eUUID5(network, pair[1:]),
-			"weight": 1, "enabled": true, "transports": []string{c.transport},
+			"weight": 1, "enabled": !slices.Contains(c.disabled, pair), "transports": []string{c.transport},
 			"methods": map[string]bool{"ipv4_direct": !(c.punch || c.ipv6), "ipv6_direct": c.ipv6, "hole_punch": c.punch},
 		})
 	}
@@ -558,6 +575,9 @@ func (l *e2eLab) configure(t *testing.T, c e2eCase) {
 		"id": network, "name": "wire" + network[len(network)-1:], "cidr": cidr, "mtu": c.mtu,
 		"tcp_proxy": c.proxy, "key_exchange": "x25519-mlkem768", "cipher": "aes-128-gcm",
 		"nodes": nodes, "edges": edges,
+	}
+	if c.failover != 0 {
+		body["failover_time_ms"] = c.failover
 	}
 	path, method := "networks", "POST"
 	if l.created && network == e2eNetwork {
@@ -568,6 +588,21 @@ func (l *e2eLab) configure(t *testing.T, c e2eCase) {
 	}
 	e2eMust(t, l.api(path, method, body, &state))
 	l.created = true
+	if len(c.disabled) > 0 {
+		e2eUntil(t, fmt.Sprintf("revision %d applied", state.Revision), 15*time.Second, func() bool {
+			reports, err := l.telemetry()
+			if err != nil || len(reports) != 3 {
+				return false
+			}
+			for _, r := range reports {
+				if r.AppliedRevision < state.Revision {
+					return false
+				}
+			}
+			return true
+		})
+		return
+	}
 
 	e2eUntil(t, fmt.Sprintf("4 healthy %s Link ends on 2 edges (mtu=%d proxy=%v punch=%v)", c.transport, c.mtu, c.proxy, c.punch), 30*time.Second, func() bool {
 		reports, err := l.telemetry()

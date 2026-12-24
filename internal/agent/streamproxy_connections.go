@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"slices"
 	"sync"
@@ -23,6 +24,12 @@ const (
 	// Ended sessions are remembered so a late chain cannot start one again.
 	sessionTombstone  = 10 * time.Minute
 	replayRequestSize = 16 + 4 // session ID, failed generation
+	// A replay frame whose generation is one of these is an ingress's answer
+	// that it ended the session, cleanly or not. Generations count rebuilds
+	// from 0 and never reach them, and a node that predates the answer finds
+	// no ingress session of that ID and drops the frame.
+	replayGone      = math.MaxUint32
+	replayGoneClean = math.MaxUint32 - 1
 )
 
 type sessionKey struct {
@@ -44,6 +51,10 @@ type sessions struct {
 	counters streamproxy.Counters
 	resets   uint64 // relay chains reset for a route change, under mu
 	exits    uint64 // connections reset because their gateway changed, under mu
+	// gone are the sessions this Agent's ingress ended, keyed as ingress,
+	// for answering an egress that still asks for a chain.
+	gone       map[sessionKey]goneSession
+	gonePurged time.Time
 }
 
 type ingressSession struct {
@@ -70,6 +81,7 @@ func (s *sessions) init() {
 	s.relays = map[*relayChain]struct{}{}
 	s.egress = map[sessionKey]*egressSession{}
 	s.ended = map[sessionKey]endedSession{}
+	s.gone = map[sessionKey]goneSession{}
 	s.wake = make(chan struct{}, 1)
 }
 
@@ -135,7 +147,11 @@ func (r *DataPlane) rerouteSessions() {
 	var reset []*relayChain
 	for c := range r.sessions.relays {
 		next, local, err := state.router.TCPRoute(tcpConn(c.request), c.upstream)
-		if err != nil || local || next != c.next || !state.edges.StreamsUp(c.request.Network, next) {
+		// A relay whose upstream Edge lost its Links resets its part too: its
+		// egress then waits for the next chain from then, not from when the
+		// upstream stream gives up.
+		if err != nil || local || next != c.next || !state.edges.StreamsUp(c.request.Network, next) ||
+			!state.edges.StreamsUp(c.request.Network, c.upstream) {
 			reset = append(reset, c)
 			delete(r.sessions.relays, c)
 			r.sessions.resets++
@@ -152,6 +168,13 @@ func (r *DataPlane) rerouteSessions() {
 		s.end.Reroute()
 	}
 	for _, c := range reset {
+		// As RelayHops does: a connection reset on either hop, which may have
+		// arrived just before its Edge went, resets it on both.
+		if c.up.Aborted() || c.down.Aborted() {
+			c.up.AbortSession()
+			c.down.AbortSession()
+			continue
+		}
 		c.up.Abort()
 		c.down.Abort()
 	}
@@ -204,13 +227,25 @@ func (r *DataPlane) startSession(ctx context.Context, request streamproxy.Reques
 		return nil, err
 	}
 	entry.end = end
+	lifetime := state.pathLoss(request.Network)
+	end.SetOrphanLifetime(lifetime)
+	// Only a session entering here as its source Node is asked to replay
+	// here, so only it needs a tombstone.
+	own := key.source == state.selfID(key.network)
 	r.sessions.mu.Lock()
 	r.sessions.ingress[key] = entry
 	r.sessions.mu.Unlock()
 	go func() {
 		<-end.Done()
+		clean := end.Clean()
 		r.sessions.mu.Lock()
 		delete(r.sessions.ingress, key)
+		if own {
+			// An egress asks for a chain for up to the path loss lifetime
+			// after its own chain failed, which may be that long after this
+			// end finished.
+			r.sessions.tombstoneLocked(key, entry.request.Destination, clean, time.Now(), 2*lifetime)
+		}
 		r.sessions.mu.Unlock()
 	}()
 	return end, nil
@@ -477,6 +512,7 @@ func (r *DataPlane) acceptEgress(ctx context.Context, state *runtimeState, netwo
 		return
 	}
 	end := streamproxy.NewEgress(r.ctx, hop, func(gen uint32) { r.askReplay(key, gen) }, &r.sessions.counters)
+	end.SetOrphanLifetime(state.pathLoss(request.Network))
 	end.SetDebugAttrs("session", key.conn, "role", "egress", "from", request.From, "to", request.To)
 	// The entry is already published: rerouteSessions reads end under the lock.
 	r.sessions.mu.Lock()
@@ -504,6 +540,41 @@ func (r *DataPlane) endEgress(key sessionKey, entry *egressSession) {
 type endedSession struct {
 	at    time.Time
 	clean bool
+}
+
+// goneSession is an ingress's tombstone of a session it ended: when, the
+// egress Node it went to, whether each end delivered the other's end, and how
+// long it is kept.
+type goneSession struct {
+	at          time.Time
+	keep        time.Duration
+	destination model.ID
+	clean       bool
+}
+
+// tombstoneLocked remembers an ended ingress session for keep, and forgets
+// those kept long enough.
+func (s *sessions) tombstoneLocked(key sessionKey, destination model.ID, clean bool, now time.Time, keep time.Duration) {
+	if now.Sub(s.gonePurged) > keep {
+		s.gonePurged = now
+		for k, g := range s.gone {
+			if now.Sub(g.at) > g.keep {
+				delete(s.gone, k)
+			}
+		}
+	}
+	s.gone[key] = goneSession{at: now, keep: keep, destination: destination, clean: clean}
+}
+
+// pathLoss is how long a session end of network waits for a chain: the path
+// loss lifetime of its failover time.
+func (s *runtimeState) pathLoss(network model.ID) time.Duration {
+	for _, n := range s.snapshot.Networks {
+		if n.ID == network {
+			return model.PathLossLifetime(model.FailoverDuration(n.FailoverTime))
+		}
+	}
+	return model.PathLossLifetime(model.DefaultFailoverTime)
 }
 
 // selfID returns this Agent's Node in a network.
@@ -543,11 +614,46 @@ func (r *DataPlane) handleReplayRequest(network, remoteSource model.ID, payload 
 	}
 	var conn streamproxy.SessionID
 	copy(conn[:], payload)
+	gen := binary.BigEndian.Uint32(payload[16:])
+	if gen == replayGone || gen == replayGoneClean {
+		// The ingress's answer to this Agent's egress.
+		var end *streamproxy.End
+		r.sessions.mu.Lock()
+		if entry := r.sessions.egress[sessionKey{network, remoteSource, conn}]; entry != nil {
+			end = entry.end
+		}
+		r.sessions.mu.Unlock()
+		if end != nil {
+			end.Gone(gen == replayGoneClean)
+		}
+		return
+	}
+	key := sessionKey{network, self, conn}
 	r.sessions.mu.Lock()
-	entry := r.sessions.ingress[sessionKey{network, self, conn}]
+	entry := r.sessions.ingress[key]
+	gone, ended := r.sessions.gone[key]
+	if ended && time.Since(gone.at) > gone.keep {
+		ended = false
+	}
 	r.sessions.mu.Unlock()
-	if entry != nil && entry.request.Destination == remoteSource && entry.end != nil {
-		entry.end.RequestReplay(binary.BigEndian.Uint32(payload[16:]))
+	switch {
+	case entry != nil:
+		if entry.request.Destination == remoteSource && entry.end != nil {
+			entry.end.RequestReplay(gen)
+		}
+	case ended && gone.destination == remoteSource:
+		// Only a session this Agent ended is answered: one never seen here
+		// may be another Node's, or one not registered yet.
+		answer := uint32(replayGone)
+		if gone.clean {
+			answer = replayGoneClean
+		}
+		reply := make([]byte, replayRequestSize)
+		copy(reply, conn[:])
+		binary.BigEndian.PutUint32(reply[16:], answer)
+		// The handler runs on the Router's receive path, which a send must
+		// not hold up.
+		go state.router.SendSessionReplay(r.ctx, network, remoteSource, reply)
 	}
 }
 
@@ -561,6 +667,7 @@ func (r *DataPlane) sessionCounters() map[string]uint64 {
 		"session_hop_failures":    c.HopFailures.Load(),
 		"session_rebuilds":        c.Rebuilds.Load(),
 		"session_replay_requests": c.ReplayRequests.Load(),
+		"session_gone":            c.Gone.Load(),
 		"session_route_resets":    resets,
 		"session_exit_resets":     exits,
 		"session_retained_bytes":  c.Retained(),

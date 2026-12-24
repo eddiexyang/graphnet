@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/hop"
+	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -40,8 +41,12 @@ const (
 	rebuildAttemptTimeout = 3 * time.Second
 )
 
-// An end without a working chain this long resets the connection.
-var orphanLifetime = 30 * time.Second
+// An end without a working chain this long resets the connection: its
+// Network's model.PathLossLifetime (SetOrphanLifetime), this for the default
+// failover time otherwise. It counts from when the path was lost, which is
+// before the chain failed when the chain waited for its Edge's Links. An
+// egress whose ingress answers that the session is gone (Gone) does not wait.
+var orphanLifetime = model.PathLossLifetime(model.DefaultFailoverTime)
 
 var ErrUnknownSession = errors.New("egress has no such TCP session")
 
@@ -104,6 +109,7 @@ type Counters struct {
 	HopFailures    atomic.Uint64 // chains an end saw fail or reset
 	Rebuilds       atomic.Uint64 // chains the ingress opened after one failed
 	ReplayRequests atomic.Uint64 // replay requests the egress sent
+	Gone           atomic.Uint64 // egress ends finished on their ingress's word that it ended the session
 	Resent         atomic.Uint64 // kept bytes sent again on a new chain
 	retained       hop.Total     // bytes the ends keep
 }
@@ -199,6 +205,7 @@ type End struct {
 	retry       chan struct{}
 	orphan      time.Time
 	orphanTimer *time.Timer
+	lifetime    time.Duration // the orphan lifetime, or zero for orphanLifetime
 	readDL      time.Time
 	writeDL     time.Time
 	readDLTmr   *time.Timer
@@ -438,7 +445,7 @@ func (e *End) Accept(hop hop.Hop, gen uint32, down, up uint64, at bool, answer f
 	e.retireReadLocked(e.inHop)
 	e.hop, e.gen = nil, gen
 	e.replacement = hop
-	e.markOrphanLocked()
+	e.markOrphanLocked(time.Now())
 	// A read under way on the replaced chain, now aborted, may still
 	// deliver bytes; the answer states where this end stands after it, or
 	// the far end would release bytes the new chain is asked to resend.
@@ -487,7 +494,7 @@ func (e *End) Accept(hop hop.Hop, gen uint32, down, up uint64, at bool, answer f
 			hop.Abort()
 			e.retireReadLocked(hop)
 		}
-		e.markOrphanLocked()
+		e.markOrphanLocked(time.Now())
 		e.cond.Broadcast()
 		if !e.busy {
 			e.busy = true
@@ -528,11 +535,13 @@ func (e *End) Reroute() {
 	go e.rebuild()
 }
 
-func (e *End) markOrphanLocked() {
+// markOrphanLocked starts the end's wait for a working chain, from since,
+// when the path was lost, unless it waits already.
+func (e *End) markOrphanLocked(since time.Time) {
 	if !e.orphan.IsZero() {
 		return
 	}
-	e.orphan = time.Now()
+	e.orphan = since
 	var fire func()
 	fire = func() {
 		e.mu.Lock()
@@ -540,13 +549,52 @@ func (e *End) markOrphanLocked() {
 		if e.done || e.orphan.IsZero() {
 			return
 		}
-		if rem := orphanLifetime - time.Since(e.orphan); rem > 0 {
+		if rem := e.orphanLifetimeLocked() - time.Since(e.orphan); rem > 0 {
 			e.orphanTimer = time.AfterFunc(rem, fire)
 			return
 		}
 		e.finishLocked(errNoPath)
 	}
-	e.orphanTimer = time.AfterFunc(orphanLifetime, fire)
+	e.orphanTimer = time.AfterFunc(max(0, e.orphanLifetimeLocked()-time.Since(since)), fire)
+}
+
+// SetOrphanLifetime sets how long the end waits for a working chain before
+// it resets the connection. It is called before the end is used.
+func (e *End) SetOrphanLifetime(d time.Duration) {
+	e.mu.Lock()
+	e.lifetime = d
+	e.mu.Unlock()
+}
+
+func (e *End) orphanLifetimeLocked() time.Duration {
+	if e.lifetime > 0 {
+		return e.lifetime
+	}
+	return orphanLifetime
+}
+
+// Gone ends an egress on its ingress's word that it ended the session: no
+// chain will come again. clean is a session the ingress ended with each end
+// delivering the other's end; this end then ends cleanly too if both its
+// directions ended, and resets the connection otherwise.
+func (e *End) Gone(clean bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.done || e.open != nil {
+		return
+	}
+	if e.counters != nil {
+		e.counters.Gone.Add(1)
+	}
+	e.debugLocked("TCP session gone at ingress", "clean", clean, "gen", e.gen, "hop", e.hop != nil)
+	if clean && e.eof && e.ended {
+		if e.hop != nil {
+			e.hop.Close()
+		}
+		e.finishLocked(nil)
+		return
+	}
+	e.finishLocked(errAborted)
 }
 
 // RequestReplay handles the egress's report that generation gen failed.
@@ -599,7 +647,11 @@ func (e *End) failLocked(hop hop.Hop) {
 	}
 	e.retireReadLocked(hop)
 	if e.hop == nil && e.inHop == nil {
-		e.markOrphanLocked()
+		since := time.Now()
+		if lost := hop.PathLostSince(); !lost.IsZero() && lost.Before(since) {
+			since = lost
+		}
+		e.markOrphanLocked(since)
 	}
 	e.cond.Broadcast()
 	if e.busy || e.replacement == hop {
@@ -709,7 +761,7 @@ func (e *End) rebuild() {
 				e.retireReadLocked(hop)
 			}
 			if e.hop == nil && e.inHop == nil {
-				e.markOrphanLocked()
+				e.markOrphanLocked(time.Now())
 			}
 			e.cond.Broadcast()
 			hop.Abort()
@@ -1191,17 +1243,9 @@ func (e *End) Close() error {
 	}
 	e.mu.Unlock()
 	go func() {
-		// Bound tail-delivery wait so a wedged or half-closed peer can never
-		// pin retained buffers or session ends indefinitely.
-		drainTimer := time.AfterFunc(orphanLifetime, func() {
-			e.mu.Lock()
-			if !e.done {
-				e.finishLocked(errNoPath)
-			}
-			e.mu.Unlock()
-		})
-		defer drainTimer.Stop()
-
+		// A chain that fails meanwhile makes the end wait for the next one,
+		// as any end does: it is rebuilt, or the end resets after its orphan
+		// lifetime.
 		var watched hop.Hop
 		e.mu.Lock()
 		defer e.mu.Unlock()

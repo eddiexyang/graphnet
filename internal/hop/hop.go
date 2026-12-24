@@ -52,6 +52,9 @@ type Hop interface {
 	// included. Done is closed once the hop failed or finished.
 	PeerEnded() bool
 	Done() <-chan struct{}
+	// PathLostSince is when the hop's Edge lost its last healthy Link, or
+	// zero while it has one: the hop waits for one since then.
+	PathLostSince() time.Time
 	// SetRetention keeps every byte sent from now on in k. Leftover returns
 	// what a ReadFrom read but did not send.
 	SetRetention(k *Keep)

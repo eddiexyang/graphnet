@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/link"
+	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
@@ -29,8 +30,6 @@ const (
 	muxAckThreshold  = 256 << 10
 	// Frames handed to one Link writer per stream before others get a turn.
 	muxBurst = 16
-	// Streams wait this long for an Edge to regain a stream-capable Link.
-	muxLinkLoss = 30 * time.Second
 	// Ended peer streams are remembered so frames sent again after a Link
 	// change cannot start them a second time.
 	muxTombstoneLifetime = 10 * time.Minute
@@ -322,6 +321,18 @@ func (m *mux) switchLocked(l *link.Link) {
 	}
 }
 
+// linkLoss is how long streams wait for the Edge to regain a healthy
+// stream-capable Link: the path loss lifetime of the Edge's Network.
+func (m *mux) linkLoss() time.Duration {
+	failover := model.DefaultFailoverTime
+	if m.g != nil {
+		if cfg := m.g.policy.Load(); cfg != nil {
+			failover = cfg.failover
+		}
+	}
+	return model.PathLossLifetime(failover)
+}
+
 // streamCount reports the streams the mux carries.
 func (m *mux) streamCount() int {
 	m.mu.Lock()
@@ -349,7 +360,15 @@ func (m *mux) maintain() {
 	}
 	var failed []*muxStream
 	now := time.Now()
-	if m.current == nil && !m.lostSince.IsZero() && now.Sub(m.lostSince) >= muxLinkLoss {
+	// The path is lost while the Edge has no healthy Link: none, or one held
+	// after it failed, which carries nothing a probe would not see. Streams
+	// that waited the path loss lifetime give up, as their ends do.
+	if m.current != nil && m.current.Healthy() {
+		m.lostSince = time.Time{}
+	} else if m.lostSince.IsZero() {
+		m.lostSince = now
+	}
+	if !m.lostSince.IsZero() && now.Sub(m.lostSince) >= m.linkLoss() {
 		for _, s := range m.streams {
 			failed = append(failed, s)
 		}

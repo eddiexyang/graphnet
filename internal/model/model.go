@@ -179,6 +179,13 @@ func FailoverDuration(ms uint32) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+// PathLossLifetime is how long a stream, or a TCP session's end, waits for a
+// path again before it is given up: five Link timeouts, half the failover
+// time each.
+func PathLossLifetime(failover time.Duration) time.Duration {
+	return 5 * (failover / 2)
+}
+
 func validFailoverTime(ms uint32) bool {
 	return ms == 0 || ms >= MinFailoverTime && ms <= MaxFailoverTime
 }

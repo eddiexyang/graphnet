@@ -122,6 +122,7 @@ func (h *chunkHop) SetRetention(*hop.Keep)              {}
 func (h *chunkHop) Leftover() []byte                    { return nil }
 func (h *chunkHop) Ended() bool                         { return false }
 func (h *chunkHop) Aborted() bool                       { return false }
+func (h *chunkHop) PathLostSince() time.Time            { return time.Time{} }
 func (h *chunkHop) Abort()                              {}
 func (h *chunkHop) AbortSession()                       {}
 func (h *chunkHop) SetReadDeadline(time.Time) error     { return nil }

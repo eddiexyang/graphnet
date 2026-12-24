@@ -60,6 +60,7 @@ type Collector struct {
 	agentSessionHopFailures   *prometheus.Desc
 	agentSessionRebuilds      *prometheus.Desc
 	agentSessionReplayReqs    *prometheus.Desc
+	agentSessionGone          *prometheus.Desc
 	agentSessionRouteResets   *prometheus.Desc
 	agentSessionExitResets    *prometheus.Desc
 	agentMuxResentFrames      *prometheus.Desc
@@ -116,6 +117,7 @@ func NewCollector(source Source) *Collector {
 		agentSessionHopFailures:   prometheus.NewDesc("graphnet_agent_session_hop_failures_total", "Monotonic stream proxy hop failures.", []string{"agent_id"}, nil),
 		agentSessionRebuilds:      prometheus.NewDesc("graphnet_agent_session_rebuilds_total", "Monotonic stream proxy chain rebuilds.", []string{"agent_id"}, nil),
 		agentSessionReplayReqs:    prometheus.NewDesc("graphnet_agent_session_replay_requests_total", "Monotonic stream proxy replay requests sent.", []string{"agent_id"}, nil),
+		agentSessionGone:          prometheus.NewDesc("graphnet_agent_session_gone_total", "Monotonic egress session ends finished because their ingress answered that it had ended the session.", []string{"agent_id"}, nil),
 		agentSessionRouteResets:   prometheus.NewDesc("graphnet_agent_session_route_resets_total", "Monotonic stream proxy session route resets.", []string{"agent_id"}, nil),
 		agentSessionExitResets:    prometheus.NewDesc("graphnet_agent_session_exit_resets_total", "Monotonic stream proxy session exit resets.", []string{"agent_id"}, nil),
 		agentMuxResentFrames:      prometheus.NewDesc("graphnet_agent_mux_resent_frames_total", "Monotonic mux frames resent across link changes.", []string{"agent_id"}, nil),
@@ -176,6 +178,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.agentSessionHopFailures
 	ch <- c.agentSessionRebuilds
 	ch <- c.agentSessionReplayReqs
+	ch <- c.agentSessionGone
 	ch <- c.agentSessionRouteResets
 	ch <- c.agentSessionExitResets
 	ch <- c.agentMuxResentFrames
@@ -350,6 +353,8 @@ func (c *Collector) collectAgentCounters(ch chan<- prometheus.Metric, aid string
 			ch <- prometheus.MustNewConstMetric(c.agentSessionRebuilds, prometheus.CounterValue, val, aid)
 		case "session_replay_requests":
 			ch <- prometheus.MustNewConstMetric(c.agentSessionReplayReqs, prometheus.CounterValue, val, aid)
+		case "session_gone":
+			ch <- prometheus.MustNewConstMetric(c.agentSessionGone, prometheus.CounterValue, val, aid)
 		case "session_route_resets":
 			ch <- prometheus.MustNewConstMetric(c.agentSessionRouteResets, prometheus.CounterValue, val, aid)
 		case "session_exit_resets":
