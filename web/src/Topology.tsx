@@ -70,6 +70,7 @@ import {
   transports,
   defaultTransports,
   unreliableEdges,
+  advertisedSubnets,
 } from './model'
 export type Selection =
   { type: 'node' | 'edge'; id: string } | { type: 'path'; id: string; target: string } | null
@@ -1927,6 +1928,7 @@ export default function Topology({
                 <code style={{ wordBreak: 'break-all', userSelect: 'all' }}>{network.id}</code>
               </dd>
             </dl>
+            <AdvertisedSubnets network={network} open={(id) => select({ type: 'node', id })} />
             <fieldset disabled={!editing}>
               <Field label="Network name">
                 <input
@@ -2021,6 +2023,55 @@ export default function Topology({
         )}
       </aside>
     </div>
+  )
+}
+
+const gatewayLabels: Record<AdvertisedSubnet['gateway_mode'], string> = {
+  off: 'Off',
+  route: 'Routing',
+  snat: 'SNAT',
+}
+
+// AdvertisedSubnets shows which nodes advertise which subnets, with the
+// gateway each runs for it and its metric; a node's name opens its details.
+function AdvertisedSubnets({ network, open }: { network: Network; open: (id: string) => void }) {
+  const rows = advertisedSubnets(network)
+  return (
+    <section className="advertised-overview" aria-label="Advertised subnets">
+      <h4>
+        Advertised subnets <span className="count">{rows.length}</span>
+      </h4>
+      {rows.length === 0 ? (
+        <p className="muted">No node advertises a subnet.</p>
+      ) : (
+        <table className="subnet-table">
+          <thead>
+            <tr>
+              <th>Subnet</th>
+              <th>Node</th>
+              <th>Gateway</th>
+              <th>Metric</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, i) => (
+              <tr key={`${row.node.id}:${row.prefix}:${i}`}>
+                <td>
+                  <code>{row.prefix}</code>
+                </td>
+                <td>
+                  <button type="button" className="link" onClick={() => open(row.node.id)}>
+                    {row.node.name}
+                  </button>
+                </td>
+                <td>{gatewayLabels[row.gateway_mode] ?? row.gateway_mode}</td>
+                <td>{row.metric}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
   )
 }
 

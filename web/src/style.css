@@ -2181,3 +2181,36 @@ td small,
 .event-timeline ol li {
   margin-top: 6px;
 }
+
+.subnet-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0 0 16px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.subnet-table th {
+  text-align: left;
+  font-size: 10px;
+  font-weight: 500;
+  color: #93a087;
+  padding: 0 8px 6px 0;
+}
+.subnet-table td {
+  padding: 5px 8px 5px 0;
+  border-top: 1px solid #edf1e8;
+  color: #395335;
+  overflow-wrap: anywhere;
+}
+.subnet-table code {
+  user-select: all;
+}
+.subnet-table button.link {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: #4f7a3a;
+  text-decoration: underline;
+  cursor: pointer;
+}

@@ -28,6 +28,64 @@ export type AdvertisedSubnet = {
   // Added to the path cost when several nodes advertise the prefix.
   metric?: number
 }
+// SubnetAdvertisement is one node's advertisement of a subnet.
+export type SubnetAdvertisement = {
+  prefix: string
+  node: Node
+  gateway_mode: AdvertisedSubnet['gateway_mode']
+  metric: number
+}
+// advertisedSubnets lists the subnets the nodes of network advertise, one
+// row per node and subnet: by subnet, IPv4 before IPv6 in address order, so
+// the nodes advertising one subnet follow each other, lowest metric first.
+// A prefix that does not parse, as a draft may hold, comes last as written.
+export function advertisedSubnets(network: Network): SubnetAdvertisement[] {
+  type Row = SubnetAdvertisement & { family: number; address: number[]; bits: number }
+  const rows: Row[] = network.nodes.flatMap((node) =>
+    (node.advertised_subnets ?? []).map((subnet) => {
+      const row = {
+        prefix: subnet.prefix,
+        node,
+        gateway_mode: subnet.gateway_mode,
+        metric: subnet.metric ?? 0,
+        family: 7,
+        address: [] as number[],
+        bits: 0,
+      }
+      try {
+        const [address, bits] = ipaddr.parseCIDR(subnet.prefix)
+        const masked =
+          address.kind() === 'ipv4'
+            ? ipaddr.IPv4.networkAddressFromCIDR(subnet.prefix)
+            : ipaddr.IPv6.networkAddressFromCIDR(subnet.prefix)
+        return {
+          ...row,
+          prefix: `${masked.toString()}/${bits}`,
+          family: address.kind() === 'ipv4' ? 4 : 6,
+          address: masked.toByteArray(),
+          bits,
+        }
+      } catch {
+        return row
+      }
+    }),
+  )
+  const compare = (a: Row, b: Row) => {
+    if (a.family !== b.family) return a.family - b.family
+    for (let i = 0; i < a.address.length; i++)
+      if (a.address[i] !== b.address[i]) return a.address[i] - b.address[i]
+    if (a.bits !== b.bits) return a.bits - b.bits
+    if (a.prefix !== b.prefix) return a.prefix < b.prefix ? -1 : 1
+    if (a.metric !== b.metric) return a.metric - b.metric
+    return a.node.name < b.node.name ? -1 : a.node.name > b.node.name ? 1 : 0
+  }
+  return rows.sort(compare).map(({ prefix, node, gateway_mode, metric }) => ({
+    prefix,
+    node,
+    gateway_mode,
+    metric,
+  }))
+}
 export type Node = {
   advertised_subnets?: AdvertisedSubnet[]
   id: string
