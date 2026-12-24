@@ -124,8 +124,8 @@ func TestCreateNetworkDefaultAndExplicitKeyExchange(t *testing.T) {
 		t.Fatalf("default KeyExchange = %q, want %q", st.Networks[0].KeyExchange, model.KEXX25519MLKEM768)
 	}
 
-	if got := st.Networks[0].MTU; got != 1425 {
-		t.Fatalf("default MTU = %d, want 1425", got)
+	if got := st.Networks[0].MTU; got != 1430 {
+		t.Fatalf("default MTU = %d, want 1430", got)
 	}
 
 	st = post(map[string]any{"name": "pure-pq", "cidr": "10.43.0.0/24", "key_exchange": "mlkem1024", "mtu": 1440}, http.StatusCreated)

@@ -12,9 +12,11 @@ const (
 	// has no XChaCha20-Poly1305 networks.
 	SchemaVersion = 3
 	DefaultPort   = 24752
-	// DefaultMTU fits a 1500-byte IPv6 path after the IPv6 and UDP headers,
-	// 9 bytes of UDP framing, a 16-byte tag and the 2-byte MsgIP prefix.
-	DefaultMTU = 1500 - 40 - 8 - 27
+	// DefaultMTU fits a 1500-byte IPv6 path after the IPv6 and UDP headers
+	// and a compact UDP frame: its 5-byte header, a 16-byte tag and the IP
+	// prefix folded into one byte. A Link to a peer without compact frames
+	// has 5 bytes more of framing.
+	DefaultMTU = 1500 - 40 - 8 - 22
 	// MinMTU is IPv6's minimum.
 	MinMTU       = 1280
 	MaxMTU       = wire.MaxIPPacket
