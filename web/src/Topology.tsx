@@ -1436,7 +1436,7 @@ export default function Topology({
                       >
                         <option value="off">Off</option>
                         <option value="route">Routing</option>
-                        <option value="snat">SNAT (Linux)</option>
+                        <option value="snat">SNAT</option>
                       </select>
                     </Field>
                     <Field label="Metric">
