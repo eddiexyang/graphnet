@@ -266,7 +266,8 @@ func (m *mux) linkDone(l *link.Link) {
 			next = pref
 		} else if next = m.bestLocked(); next != nil {
 			m.switchLocked(next)
-		} else {
+		} else if m.lostSince.IsZero() {
+			// A Link held after it failed lost the path before it closed.
 			m.lostSince = time.Now()
 		}
 	}

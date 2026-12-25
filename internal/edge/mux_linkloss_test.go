@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/link"
 )
 
 // Streams wait for their Edge to regain a Link for the path loss lifetime of
@@ -49,5 +51,23 @@ func TestMuxStreamsWaitThePathLossLifetime(t *testing.T) {
 	lost(10100 * time.Millisecond)
 	if !failed() {
 		t.Fatal("a stream outlived five Link timeouts without a Link on its Edge")
+	}
+}
+
+// A held Link that closes leaves its Edge without a path since the Link
+// failed, not since it closed: streams wait from the first.
+func TestMuxPathLossCountsFromTheFailureBeforeAClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newMux(&Edge{ctx: ctx}, true, nil)
+	held := &link.Link{}
+	failed := time.Now().Add(-3 * time.Second)
+	m.mu.Lock()
+	m.current, m.lostSince = held, failed
+	s := m.newStreamLocked(m.next)
+	m.mu.Unlock()
+	m.linkDone(held)
+	if got := s.PathLostSince(); !got.Equal(failed) {
+		t.Fatalf("path lost since %v after the held Link closed, want %v, when it failed", got, failed)
 	}
 }
