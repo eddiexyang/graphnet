@@ -1,103 +1,100 @@
 # GraphNet
 
-A centrally managed overlay network with administrator-defined graph topology,
-weighted multi-hop routing and peer-to-peer data transport.
+GraphNet is a centrally managed overlay network. Administrators define nodes
+and the weighted edges between them; Agents maintain encrypted Links on those
+edges, exchange link-state advertisements with their neighbours, route over the
+shortest healthy paths, and fail over to the next path when a Link fails.
+
+## Features
+
+- **Encryption**: Noise IK handshakes authenticated by node identity keys and
+renewed hourly. Supports `X25519`, `ML-KEM-768`, `ML-KEM-1024` and hybrid key
+derivation (`X25519` + `ML-KEM-768` by default), and `AES-128-GCM`,
+`AES-256-GCM` and `ChaCha20-Poly1305` cipher suites.
+- **Connectivity**: Supports `UDP`, `TCP`, `WebSocket` and `WSS` over IPv4 and
+IPv6, including through CDNs and reverse proxies, and NAT traversal with STUN
+and UDP and TCP hole punching.
+- **Routing**: Weighted multi-hop shortest paths with optional ECMP, computed by
+the Agents from link state and independent of the controller.
+- **Failover**: Agents probe every Link with heartbeats. A Link silent for half of the configurable failover time (6 s by default) is failed, and traffic moves to the next path within the rest. An edge that keeps failing is held out of routing for a while to keep a flapping Link from moving routes.
+- **TCP proxy**: Optionally terminates TCP at the edge of the network and
+carries its bytes to the exit as a reliable byte stream, with the overlay
+providing reliability. This avoids TCP-over-TCP meltdown, and connections
+survive Link failures and route changes.
+- **High availability**: Controller state is replicated with Raft and survives
+the loss of a minority of controllers. Agents fail over between controllers
+and reach them through the overlay when no direct path works. Without any
+controller, Agents keep routing from link state and restore their last
+configuration from disk after a restart.
+- **Performance**: On Linux, TUN offload (TSO and GRO) for TCP and batched UDP
+with GSO; gather writes and compact framing on Links; zero-copy relaying of
+stream data through each hop; and Links sized to the kernel's socket buffer
+limits.
+- **Subnets**: Nodes advertise external subnets and forward traffic to them by
+routing or SNAT, or leave forwarding to the host's own configuration.
+- **Embedding**: Provides the Go package `github.com/eddiexyang/graphnet/client`
+for running a client node inside an application, with a user-space network
+stack instead of a TUN interface.
+- **Observability**: The controller exports Prometheus metrics for Agents,
+edges, Links and sessions, including RTT, loss, traffic, flaps and failures.
+The web UI shows live topology and traffic, the active path between two
+nodes with its latency, Link health and an event timeline; `graphnet agent status` shows an Agent's link-state database and routes.
+- **Management**: Provides a web UI, a CLI, and Agent self-update with
+rollback.
 
 ## Run the controller
 
-```sh
-go build -o bin/graphnet ./cmd/graphnet
-# Required only for the first initialization. Choose your own strong password.
-export GRAPHNET_ADMIN_PASSWORD='replace-with-your-own-password'
-./bin/graphnet server --data-dir ./graphnet-data
+`compose.yaml`:
+
+```yaml
+services:
+  graphnet:
+    image: ghcr.io/eddiexyang/graphnet:v0.2.13
+    command: server --listen=0.0.0.0:8443 --data-dir=/data --tls-hosts=controller.example.com,203.0.113.10
+    environment:
+      - GRAPHNET_ADMIN_PASSWORD
+    ports:
+      - "8443:8443"
+    volumes:
+      - graphnet-data:/data
+    restart: unless-stopped
+
+volumes:
+  graphnet-data:
 ```
 
-The default listener is `https://127.0.0.1:8443`. The controller creates a private
-CA and exports its public certificate to `graphnet-data/ca.pem`; trust this file
-on administrative clients. Supply `--tls-hosts` with your deployment's DNS names
-and IPs, and `--listen` to expose it on the intended interface. Keep the data
-directory private and back it up: it contains the CA key and configuration.
-`--http --listen 127.0.0.1:8080` enables a loopback-only development server.
+```sh
+GRAPHNET_ADMIN_PASSWORD='…' docker compose up -d
+```
 
-Open the controller URL in a browser and sign in to the management UI. Setting
-a different password environment variable on restart does not replace the stored password.
-
-The administrative CLI supports `graphnet network create`,
-`graphnet network list`, `graphnet node list` and `graphnet edge add`, with JSON
-output, verified HTTPS and revision-checked updates.
+The `graphnet-data` volume holds the CA key and the configuration. The admin
+password is read on first start only.
 
 ## Run a Linux agent
 
-Create an enrollment invitation from **Agents → Enroll agent**, save it as
-`agent-invitation.txt`, then generate the Agent's identity, register it and
-install it as a service:
+Create an invitation in **Agents → Enroll agent**, then:
 
 ```sh
-# The private key is the Agent's identity: keep it.
-export GRAPHNET_PRIVATE_KEY="$(./bin/graphnet agent genkey)"
-sudo -E ./bin/graphnet agent enroll --invitation-file ./agent-invitation.txt \
-  --name laptop --data-dir /var/lib/graphnet-agent
-sudo -E ./bin/graphnet agent service install --data-dir /var/lib/graphnet-agent
-sudo ./bin/graphnet agent service start
+sudo curl -fLo /usr/local/bin/graphnet \
+  https://github.com/eddiexyang/graphnet/releases/download/v0.2.13/graphnet-v0.2.13-linux-amd64
+sudo chmod +x /usr/local/bin/graphnet
+GRAPHNET_PRIVATE_KEY="$(graphnet agent genkey)"
+sudo GRAPHNET_PRIVATE_KEY="$GRAPHNET_PRIVATE_KEY" graphnet agent enroll \
+  --invitation-file ./agent-invitation.txt --name laptop --data-dir /var/lib/graphnet-agent
+sudo GRAPHNET_PRIVATE_KEY="$GRAPHNET_PRIVATE_KEY" graphnet agent service install --data-dir /var/lib/graphnet-agent
+sudo graphnet agent service start
 ```
 
-`agent service install` keeps the private key in the data directory, readable
-only by root, since the service starts without your shell's environment. To run
-in the foreground instead, use `agent run --data-dir ...` with
-`GRAPHNET_PRIVATE_KEY` set.
+## Operations guide
 
-An Agent installed as a service updates itself from **Agents → Update** to the
-latest GitHub release. The new binary must start and keep running, or the
-previous one is restored and the update reported as failed. An Agent run any
-other way, in the foreground, by the systemd unit in `deploy/linux` or in a
-container, is updated by replacing its binary or image.
+The kernel gives a Link the same share of a fair qdisc and of the shared TCP
+memory as any other TCP connection. On hosts that carry Links, the following
+settings keep Links from being starved:
 
-The invitation includes Server addresses, transport types, the cluster CA public
-certificate and a one-use token. No separate `--server`, `--server-transport` or
-`--ca` is required. Treat the invitation as a credential; Base64 is not encryption.
-Use `--invitation-file -` for stdin or `GRAPHNET_AGENT_INVITATION` for automation.
-Enrollment saves identity and exits without starting a service. Repeating it for
-the same cluster preserves the existing identity; another cluster is rejected.
-The legacy `graphnet agent --server ...` enrollment remains supported.
-
-Agent control connections accept `--server-transport tcp|websocket|grpc|wss`
-(default `tcp`, also configurable with `GRAPHNET_SERVER_TRANSPORT`). All four
-carriers share the controller's existing listen port and preserve the inner
-TLS 1.3 authentication and WebSocket control protocol. `--server` and
-`--server-transport` apply only to first enrollment. After registration, the Agent
-uses its persistent Server directory and cached CA, updates that directory from
-controller snapshots, and automatically switches entrances or Servers on failure.
-Restarting with different bootstrap flags does not override the cached directory.
-
-TUN setup requires root or `CAP_NET_ADMIN`. Add the enrolled Agent to a Network
-with a fixed virtual address, then create the desired Edges. Linux automatically
-advertises TCP/UDP endpoints from underlay interfaces; manual endpoints are also
-supported. WebSocket uses explicit manual URLs.
-New Agents automatically discover public mappings using configurable STUN services.
-The default peer listen port is 24752. No controller packet relay is
-used. Agents keep forwarding and can restart from cached configuration while the
-controller is unavailable.
-
-Nodes can advertise external subnets within a Network, with optional automatic
-gateway forwarding and Linux SNAT. External OS routes remain administrator-managed.
-
-A Network's TCP proxy (`tcp_proxy`) terminates TCP where it enters the Network
-and carries it to its exit as a stream on every hop, so it survives Link changes.
-It requires every Edge to allow only `tcp`, `ws` or `wss`. With it off,
-all traffic crosses as IP packets on any carrier, TCP over a `tcp` Link included.
-
-## Development
-
-Requires Go 1.26 or newer. CI pins Go 1.26.8 and Node.js 24.21.0 in
-`.go-version` and `.node-version`; use those versions to reproduce its builds.
-Frontend development uses pnpm 10.33.3. Production assets are checked in so a Go-only checkout
-builds a complete binary. Rebuild assets whenever frontend sources change.
-
-```sh
-go test ./...
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
-```
-
-Version tags such as `v1.2.3` trigger cross-platform builds and a GitHub Release
-with one standalone binary per target.
+- Place the Agent's port (24752) in a higher-priority qdisc band and use `fq`
+  for the rest.
+- Raise `net.core.rmem_max` and `wmem_max`, which Links use in full, to about
+  1.5 times the Links' bandwidth-delay product (BDP), for example 16 MiB
+  for 1 Gbit/s at 86 ms.
+- Lower the `net.ipv4.tcp_rmem` and `tcp_wmem` autotuning maximum, particularly
+  on hosts with little memory.
