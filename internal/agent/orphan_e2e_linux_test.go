@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -96,10 +97,14 @@ func TestOrphanE2E(t *testing.T) {
 			took := released(t, server, 6*lifetime)
 			restore()
 			t.Logf("the egress let the connection go %v after its path went silent; lifetime %v", took, lifetime)
-			// The Link fails a Link timeout and a heartbeat after the
-			// path went silent, two thirds of the failover time at most.
-			if limit := lifetime + time.Duration(failover)*time.Millisecond; took > limit {
-				t.Errorf("the egress let the connection go %v after its path went silent, want within %v", took, limit)
+			// An accepted Link fails its timeout, half the failover time,
+			// and one of the dialer's heartbeats, a sixth, after the last
+			// one it heard, which may be a heartbeat before the silence: five
+			// sixths of the failover time. The Edge looks at its Links every
+			// 250 ms, when the wait starts and when it ends; a second covers
+			// those and the rest.
+			if limit := lifetime + 5*time.Duration(failover)*time.Millisecond/6 + time.Second; took > limit {
+				t.Errorf("the egress let the connection go %v after its path went silent, want within %v; c's Link events:\n%s", took, limit, lab.logLines("c", "link "))
 			}
 		})
 	}
@@ -210,6 +215,23 @@ func (l *e2eLab) blackhole(t *testing.T, n string) func() {
 	restore := sync.OnceFunc(func() { e2eMust(t, l.link[n].QdiscDel(qdisc)) })
 	t.Cleanup(restore)
 	return restore
+}
+
+// logLines returns the lines of a node's Agent logs that contain sub.
+func (l *e2eLab) logLines(n, sub string) string {
+	var out []string
+	for _, name := range []string{n, n + "-restarted"} {
+		raw, err := os.ReadFile(filepath.Join(l.dir, name+".log"))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.Contains(line, sub) {
+				out = append(out, line)
+			}
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // counter reads a node's Agent counter from the controller's telemetry.
