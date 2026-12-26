@@ -22,11 +22,14 @@ func TestTelemetryRestart(t *testing.T) {
 		}
 	}
 	edges := map[[2]model.ID]model.Edge{{}: {Transports: []model.Transport{""}}}
-	if validateTelemetry(nil, edges) != nil || validateTelemetry(tel, edges) != nil {
-		t.Fatal("legacy or new rejected")
+	if c, problems := cleanTelemetry(nil, edges); c != nil || problems != nil {
+		t.Fatal("legacy telemetry changed")
+	}
+	if c, problems := cleanTelemetry(tel, edges); len(problems) != 0 || len(c.Links) != 1 {
+		t.Fatal("valid telemetry dropped:", problems)
 	}
 	tel.Links[0].Probes[1].Success++
-	if validateTelemetry(tel, edges) == nil {
-		t.Fatal("bad totals")
+	if c, problems := cleanTelemetry(tel, edges); len(problems) != 1 || len(c.Links) != 0 || len(c.Events) != len(model.EventKinds)+1 {
+		t.Fatal("bad totals kept, or the rest dropped:", problems, c)
 	}
 }

@@ -278,9 +278,14 @@ type ControlMessage struct {
 // ProcessTelemetry is cumulative across link and manager replacements.
 // Absence identifies agents using the legacy per-link reporting protocol.
 type ProcessTelemetry struct {
-	Links  []LinkCounters           `json:"links"`
-	Down   [len(DownReasons)]uint64 `json:"down"`
-	Events map[string]uint64        `json:"events"`
+	Links []LinkCounters           `json:"links"`
+	Down  [len(DownReasons)]uint64 `json:"down"`
+	// Events has exactly the keys of EventKinds: controllers up to v0.2.14
+	// take no other set.
+	Events map[string]uint64 `json:"events"`
+	// RoutingLoopEvents counts EventRoutingLoop, a kind added after
+	// EventKinds was fixed; older controllers ignore it.
+	RoutingLoopEvents uint64 `json:"routing_loop_events,omitempty"`
 }
 
 type CounterKey struct {
@@ -337,9 +342,13 @@ func (c *LinkCounters) Add(v LinkCounters) {
 	}
 }
 
-// EventKinds is a finite vocabulary. A zero sample before the first event
-// lets Prometheus observe the first increment for each kind.
-var EventKinds = [...]string{EventLinkUp, EventLinkDown, EventLinkSelected, EventLinkDeselected, EventLinkHeld, EventLinkRecovered, EventEdgeDamped, EventMTUError, EventHandshakeFailed, EventRoutes, EventRoutingLoop, "other"}
+// EventKinds are the keys of ProcessTelemetry.Events, as v0.2.13 has them;
+// "other" counts every kind not listed. Controllers up to v0.2.14 drop the
+// control connection of an Agent whose Events has other keys, so a kind
+// added since is counted in a field of its own (RoutingLoopEvents) and the
+// list never changes. A zero sample before the first event lets Prometheus
+// observe the first increment for each kind.
+var EventKinds = [...]string{EventLinkUp, EventLinkDown, EventLinkSelected, EventLinkDeselected, EventLinkHeld, EventLinkRecovered, EventEdgeDamped, EventMTUError, EventHandshakeFailed, EventRoutes, "other"}
 
 var DownReasons = [...]string{"timeout", "probe", "replaced", "rekey", "closed", "other"}
 

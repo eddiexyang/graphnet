@@ -61,6 +61,10 @@ type Server struct {
 	challengeKey   [32]byte
 	challengeMu    sync.Mutex
 	usedChallenges map[[16]byte]time.Time
+	// telemetryWarned is when each Agent's telemetry problem was last
+	// logged.
+	telemetryWarnMu sync.Mutex
+	telemetryWarned map[telemetryWarning]time.Time
 }
 type Options struct {
 	Updater         SoftwareUpdater

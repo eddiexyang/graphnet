@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net/http"
@@ -106,6 +107,7 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		s.log.Info("closed an Agent's control connection", "agent_id", id, "reason", "the controller is shutting down")
 		conn.CloseNow()
 		return
 	}
@@ -119,17 +121,21 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 	if old != nil {
 		old.CloseNow()
 	}
+	// reason says why the connection ends, for the log.
+	var reason error
 	defer func() {
 		conn.CloseNow()
 		s.mu.Lock()
-		defer s.mu.Unlock()
+		replaced := s.streams[id] != conn
 		delete(s.watchers, changed)
-		if s.streams[id] == conn {
+		if !replaced {
 			delete(s.streams, id)
 			status := s.statuses[id]
 			status.Connected = false
 			s.statuses[id] = status
 		}
+		s.mu.Unlock()
+		s.logClosed(id, reason, replaced)
 	}()
 	done := make(chan error, 1)
 	go func() { done <- s.readAgent(ctx, conn, id) }()
@@ -147,6 +153,7 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 	for {
 		state, err := s.db.Read()
 		if err != nil {
+			reason = fmt.Errorf("read the configuration: %w", err)
 			conn.CloseNow()
 			<-done
 			return
@@ -156,6 +163,7 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 			previous := snapshot
 			snapshot, err = routing.Compile(state, id)
 			if err != nil {
+				reason = fmt.Errorf("compile the Agent's configuration: %w", err)
 				conn.CloseNow()
 				<-done
 				return
@@ -208,6 +216,7 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 			err = wsjson.Write(writeCtx, conn, message)
 			stop()
 			if err != nil {
+				reason = fmt.Errorf("send %s: %w", message.Type, err)
 				conn.CloseNow()
 				<-done
 				return
@@ -215,9 +224,10 @@ func (s *Server) agentControl(w http.ResponseWriter, r *http.Request) {
 			lastWrite, sentLive = time.Now(), message.Live
 		}
 		select {
-		case <-done:
+		case reason = <-done:
 			return
 		case <-ctx.Done():
+			reason = fmt.Errorf("the request ended: %w", context.Cause(ctx))
 			conn.CloseNow()
 			<-done
 			return
@@ -298,6 +308,17 @@ func (s *Server) readAgent(ctx context.Context, conn *websocket.Conn, id model.I
 					message.Report.Telemetry = &filtered
 				}
 			}
+			// Telemetry that does not check out is dropped, not the
+			// connection: configuration, routes and updates keep reaching
+			// the Agent.
+			if t := message.Report.Telemetry; t != nil {
+				var problems []string
+				message.Report.Telemetry, problems = cleanTelemetry(t, snapshotEdges(snapshot))
+				for _, problem := range problems {
+					s.reportErrors.Add(1)
+					s.warnTelemetry(id, problem)
+				}
+			}
 			if err := validateReport(snapshot, *message.Report); err != nil {
 				s.reportErrors.Add(1)
 				return err
@@ -364,15 +385,7 @@ func validateReport(snapshot model.Snapshot, report model.AgentReport) error {
 	if err := validateRoutes(snapshot, report.LinkState); err != nil {
 		return err
 	}
-	edges := map[[2]model.ID]model.Edge{}
-	for _, n := range snapshot.Networks {
-		for _, peer := range n.Peers {
-			edges[[2]model.ID{n.ID, peer.Edge.ID}] = peer.Edge
-		}
-	}
-	if err := validateTelemetry(report.Telemetry, edges); err != nil {
-		return err
-	}
+	edges := snapshotEdges(snapshot)
 	active := map[[2]model.ID]bool{}
 	links := map[string]bool{}
 	for _, link := range report.Links {
@@ -624,37 +637,18 @@ func retainEvents(kept, reported []model.AgentEvent) []model.AgentEvent {
 	return out
 }
 
-func validateTelemetry(t *model.ProcessTelemetry, edges map[[2]model.ID]model.Edge) error {
-	if t == nil {
-		return nil
+// logClosed records why the controller closed, or saw the end of, an
+// Agent's control connection: at Info when the Agent went away or opened a
+// newer one, at Warn when the controller ended it.
+func (s *Server) logClosed(id model.ID, reason error, replaced bool) {
+	switch {
+	case replaced:
+		s.log.Info("closed an Agent's control connection", "agent_id", id, "reason", "the Agent opened a newer one")
+	case reason == nil:
+		s.log.Info("an Agent's control connection ended", "agent_id", id)
+	case websocket.CloseStatus(reason) != -1 || errors.Is(reason, io.EOF) || errors.Is(reason, context.Canceled):
+		s.log.Info("an Agent's control connection ended", "agent_id", id, "reason", reason.Error())
+	default:
+		s.log.Warn("closed an Agent's control connection", "agent_id", id, "reason", reason.Error())
 	}
-	if len(t.Links) > 4096 || len(t.Events) != len(model.EventKinds) {
-		return errors.New("invalid telemetry size")
-	}
-	for _, kind := range model.EventKinds {
-		if _, ok := t.Events[kind]; !ok {
-			return errors.New("missing event counter")
-		}
-	}
-	seen := make(map[model.CounterKey]bool)
-	for _, v := range t.Links {
-		edge, ok := edges[[2]model.ID{v.NetworkID, v.EdgeID}]
-		if !ok || !slices.Contains(edge.Transports, v.Transport) || seen[v.CounterKey] {
-			return errors.New("invalid telemetry key")
-		}
-		seen[v.CounterKey] = true
-		for _, p := range v.Probes {
-			left := p.Sent
-			for _, value := range [...]uint64{p.Success, p.Timeout, p.Cancelled, p.Pending} {
-				if value > left {
-					return errors.New("invalid probe outcome")
-				}
-				left -= value
-			}
-			if left != 0 || p.SumSeconds < 0 || math.IsNaN(p.SumSeconds) || math.IsInf(p.SumSeconds, 0) || !slices.IsSorted(p.Buckets[:]) || p.Buckets[len(p.Buckets)-1] > p.Success {
-				return errors.New("invalid probe totals")
-			}
-		}
-	}
-	return nil
 }

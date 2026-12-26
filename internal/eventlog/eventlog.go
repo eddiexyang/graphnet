@@ -14,6 +14,9 @@ const Size = model.MaxReportedEvents
 // Log is a ring of numbered events. A nil Log records nothing.
 type Log struct {
 	counts [len(model.EventKinds)]uint64
+	// loops counts model.EventRoutingLoop, which model.EventKinds does not
+	// list.
+	loops  uint64
 	down   [len(model.DownReasons)]uint64
 	mu     sync.Mutex
 	events []model.AgentEvent
@@ -31,11 +34,15 @@ func (l *Log) Add(e model.AgentEvent) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	kind := slices.Index(model.EventKinds[:], e.Kind)
-	if kind < 0 {
-		kind = len(l.counts) - 1
+	if e.Kind == model.EventRoutingLoop {
+		l.loops++
+	} else {
+		kind := slices.Index(model.EventKinds[:], e.Kind)
+		if kind < 0 {
+			kind = len(l.counts) - 1
+		}
+		l.counts[kind]++
 	}
-	l.counts[kind]++
 	if e.Kind == model.EventLinkDown {
 		reason := slices.Index(model.DownReasons[:], e.Reason)
 		if reason < 0 {
@@ -70,12 +77,15 @@ func (l *Log) Since(seq uint64) []model.AgentEvent {
 	return out
 }
 
-func (l *Log) Totals() (map[string]uint64, [len(model.DownReasons)]uint64) {
+// Totals are the counts of every kind since the Log began: events by
+// model.EventKinds, loops of model.EventRoutingLoop, and down of link_down
+// by model.DownReasons.
+func (l *Log) Totals() (events map[string]uint64, loops uint64, down [len(model.DownReasons)]uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	events := make(map[string]uint64, len(model.EventKinds))
+	events = make(map[string]uint64, len(model.EventKinds))
 	for i, k := range model.EventKinds {
 		events[k] = l.counts[i]
 	}
-	return events, l.down
+	return events, l.loops, l.down
 }

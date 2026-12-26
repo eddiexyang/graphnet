@@ -88,6 +88,6 @@ func (r *DataPlane) Telemetry() *model.ProcessTelemetry {
 			}
 		}
 	}
-	events, down := r.events.Totals()
-	return &model.ProcessTelemetry{Links: r.totals.snapshot(allowed), Events: events, Down: down}
+	events, loops, down := r.events.Totals()
+	return &model.ProcessTelemetry{Links: r.totals.snapshot(allowed), Events: events, RoutingLoopEvents: loops, Down: down}
 }
