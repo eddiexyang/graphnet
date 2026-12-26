@@ -2194,6 +2194,7 @@ td small,
   font-size: 10px;
   font-weight: 500;
   color: #93a087;
+  background: none;
   padding: 0 8px 6px 0;
 }
 .subnet-table td {
