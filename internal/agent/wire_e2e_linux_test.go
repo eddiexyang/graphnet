@@ -164,6 +164,7 @@ type e2eTelemetry struct {
 	AgentID         string `json:"agent_id"`
 	Connected       bool   `json:"connected"`
 	AppliedRevision uint64 `json:"applied_revision"`
+	ConfigError     string `json:"config_error"`
 	Links           []struct {
 		NetworkID string `json:"network_id"`
 		EdgeID    string `json:"edge_id"`
@@ -557,6 +558,8 @@ type e2eCase struct {
 	// configure then does not wait for.
 	failover uint32
 	disabled []string
+	// addresses replace nodes' overlay addresses.
+	addresses map[string]string
 }
 
 // configure creates or updates the Network a-b-c with one transport, and
@@ -569,6 +572,9 @@ func (l *e2eLab) configure(t *testing.T, c e2eCase) {
 		network = e2eNetwork
 	}
 	addr := func(n string) string {
+		if a := c.addresses[n]; a != "" {
+			return a
+		}
 		if network != e2eNetwork {
 			return strings.Replace(e2eOver[n], "100.96.", "100.97.", 1)
 		}

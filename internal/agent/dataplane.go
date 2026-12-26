@@ -141,8 +141,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		apply         func(tunnel.Config) error
 		before, after tunnel.Config
 	}
-	var tunnelUpdates []tunnelUpdate
-	updatedTunnels := 0
+	var tunnelUpdates, updated []tunnelUpdate
 	committed := false
 	newManager := false
 	gatewayChanged := false
@@ -156,8 +155,8 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 					r.options.Logger.Error("gateway rollback failed", "error", err)
 				}
 			}
-			for i := updatedTunnels - 1; i >= 0; i-- {
-				update := tunnelUpdates[i]
+			for i := len(updated) - 1; i >= 0; i-- {
+				update := updated[i]
 				if err := update.apply(update.before); err != nil {
 					r.failTunnel(update.network, update.device, fmt.Errorf("rollback TUN configuration: %w", err))
 				}
@@ -171,7 +170,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		}
 	}()
 	for _, network := range snapshot.Networks {
-		cfg := tunnel.Config{Address: netip.PrefixFrom(network.Self.Address, network.CIDR.Bits()), MTU: network.MTU}
+		cfg := tunnel.Config{Name: tunnel.NetworkName(string(network.ID)), Address: netip.PrefixFrom(network.Self.Address, network.CIDR.Bits()), MTU: network.MTU}
 		if previous != nil {
 			if old := previous.devices[network.ID]; old != nil && old.failure.Load() == nil {
 				before := old.Configuration()
@@ -190,6 +189,10 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 					tunnelUpdates = append(tunnelUpdates, tunnelUpdate{network.ID, old, apply, before, cfg})
 					next.devices[network.ID] = old
 					continue
+				}
+				// No change in place: a new device replaces it.
+				if _, holds := old.Device.(tunnel.NameHolder); holds {
+					r.retireTunnel(network.ID, old)
 				}
 			}
 		}
@@ -249,13 +252,23 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		return err
 	}
 	for _, update := range tunnelUpdates {
-		if err := update.apply(update.after); err != nil {
-			if errors.Is(err, tunnel.ErrUnavailable) {
-				r.failTunnel(update.network, update.device, err)
-			}
-			return fmt.Errorf("network %s: update TUN configuration: %w", update.network, err)
+		err := update.apply(update.after)
+		if err == nil {
+			updated = append(updated, update)
+			continue
 		}
-		updatedTunnels++
+		// A device a failed change may have left half changed is not used
+		// again: a new one replaces it, opened after it closes, as it holds
+		// its name. If that fails too, the network is in TUN recovery, which
+		// reopens its device as the published configuration has it.
+		r.options.Logger.Warn("TUN change in place failed; rebuilding it", "network", update.network, "error", err)
+		r.retireTunnel(update.network, update.device)
+		device, openErr := r.options.TunnelFactory(update.after)
+		if openErr != nil {
+			return fmt.Errorf("network %s: update TUN configuration: %w; rebuild TUN: %w", update.network, err, openErr)
+		}
+		prepared = append(prepared, device)
+		next.devices[update.network] = newRuntimeTunnel(device)
 	}
 	if err := r.applyGateway(ctx, snapshot.AgentID, gatewayEntries(next)); err != nil {
 		return fmt.Errorf("configure gateway: %w", err)

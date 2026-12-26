@@ -196,7 +196,7 @@ func TestDialSNATIsolatesHostAndOtherNetworkRoutes(t *testing.T) {
 	}
 
 	// Open two GraphNet TUNs on this host: Network A (6.6.6.2/24) and Network B (7.7.7.2/24).
-	tunA, err := tunnel.Open(tunnel.Config{Address: netip.MustParsePrefix("6.6.6.2/24"), MTU: 1280})
+	tunA, err := tunnel.Open(tunnel.Config{Name: "gntesta", Address: netip.MustParsePrefix("6.6.6.2/24"), MTU: 1280})
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EPERM) {
 			t.Skipf("/dev/net/tun unavailable: %v", err)
@@ -204,7 +204,7 @@ func TestDialSNATIsolatesHostAndOtherNetworkRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tunA.Close()
-	tunB, err := tunnel.Open(tunnel.Config{Address: netip.MustParsePrefix("7.7.7.2/24"), MTU: 1280})
+	tunB, err := tunnel.Open(tunnel.Config{Name: "gntestb", Address: netip.MustParsePrefix("7.7.7.2/24"), MTU: 1280})
 	if err != nil {
 		t.Fatal(err)
 	}

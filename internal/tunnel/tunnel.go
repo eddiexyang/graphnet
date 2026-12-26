@@ -51,6 +51,12 @@ type MTUSetter interface {
 	SetMTU(int) error
 }
 
+// NameHolder is a device that holds its interface name until it is closed: a
+// device under the same name opens only after it closes.
+type NameHolder interface {
+	HoldsName()
+}
+
 // Reconfigurable changes address, prefix and MTU on an owned live interface.
 // An empty Name preserves its name; renaming is not supported. On error the old
 // configuration is restored, unless ErrUnavailable signals that restoration

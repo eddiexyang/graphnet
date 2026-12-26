@@ -65,6 +65,25 @@ func (r *DataPlane) failTunnel(network model.ID, device *runtimeTunnel, err erro
 	}
 }
 
+// errTunnelRebuild marks a device closed to be opened again under its name
+// with a new configuration.
+var errTunnelRebuild = errors.New("TUN rebuilding for a new configuration")
+
+// retireTunnel closes a live device for a rebuild under the same name. It
+// enters TUN recovery, as a failed device does: if the configuration that
+// rebuilds it is not published, recovery reopens it as the published one has
+// it.
+func (r *DataPlane) retireTunnel(network model.ID, device *runtimeTunnel) {
+	if !device.failure.CompareAndSwap(nil, &tunnelFailure{err: errTunnelRebuild, at: time.Now()}) {
+		return
+	}
+	device.Close()
+	select {
+	case r.repairWake <- struct{}{}:
+	default:
+	}
+}
+
 func (r *DataPlane) repairLoop() {
 	defer r.wg.Done()
 	ticker := time.NewTicker(time.Second)
@@ -106,8 +125,10 @@ func (r *DataPlane) repairTunnels(now time.Time) {
 			continue
 		}
 		// Recover the applied snapshot, even if an interrupted in-place update
-		// left the failed device with a different kernel configuration.
-		cfg := tunnel.Config{Address: netip.PrefixFrom(network.Self.Address, network.CIDR.Bits()), MTU: network.MTU}
+		// left the failed device with a different kernel configuration. The
+		// replacement takes the failed device's name, so that one goes first.
+		old.Close()
+		cfg := tunnel.Config{Name: tunnel.NetworkName(string(network.ID)), Address: netip.PrefixFrom(network.Self.Address, network.CIDR.Bits()), MTU: network.MTU}
 		device, err := r.options.TunnelFactory(cfg)
 		if err != nil {
 			old.backoff = min(30*time.Second, 2*old.backoff)

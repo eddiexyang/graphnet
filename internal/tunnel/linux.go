@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 
@@ -39,16 +40,24 @@ type native struct {
 	readNext, readCount int
 	writeMu             sync.Mutex
 	writeBuffers        [packetbuf.BatchSize][]byte
-	config              Config
-	once                sync.Once
-	closeError          error
+	// name is config.Name, which never changes; configMu guards config
+	// against Reconfigure, and closed against reconfiguring a closed device.
+	name       string
+	configMu   sync.Mutex
+	config     Config
+	closed     bool
+	netlink    *netlink.Handle
+	once       sync.Once
+	closeError error
 }
 
 func Open(config Config) (Device, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	config = config.withName()
+	if config.Name == "" {
+		return nil, errNoName
+	}
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open TUN: %w", err)
@@ -77,27 +86,30 @@ func Open(config Config) (Device, error) {
 	// An unattached TUN descriptor cannot be registered with epoll. Construct
 	// the Go file only after TUNSETIFF, so idle reads can wait and be canceled.
 	file = os.NewFile(uintptr(fd), "/dev/net/tun")
-	device := &native{config: config, file: file}
-	link, err := netlink.LinkByName(config.Name)
+	// The device's later changes go to the interface in this network
+	// namespace, whichever thread makes them.
+	handle, err := netlink.NewHandle()
+	if err != nil {
+		return nil, err
+	}
+	device := &native{name: config.Name, config: config, file: file, netlink: handle}
+	defer func() {
+		if !success {
+			handle.Close()
+		}
+	}()
+	link, err := handle.LinkByName(config.Name)
 	if err != nil {
 		return nil, err
 	}
 	device.index = link.Attrs().Index
-	if err := netlink.LinkSetMTU(link, config.MTU); err != nil {
+	if err := handle.LinkSetMTU(link, config.MTU); err != nil {
 		return nil, err
 	}
-	bits := 128
-	if config.Address.Addr().Is4() {
-		bits = 32
-	}
-	address := &netlink.Addr{IPNet: &net.IPNet{IP: net.IP(config.Address.Addr().AsSlice()), Mask: net.CIDRMask(config.Address.Bits(), bits)}}
-	if bits == 128 {
-		address.Flags = unix.IFA_F_NODAD
-	}
-	if err := netlink.AddrAdd(link, address); err != nil {
+	if err := handle.AddrAdd(link, tunAddress(config.Address)); err != nil {
 		return nil, fmt.Errorf("configure TUN address: %w", err)
 	}
-	if err := netlink.LinkSetUp(link); err != nil {
+	if err := handle.LinkSetUp(link); err != nil {
 		return nil, fmt.Errorf("activate TUN: %w", err)
 	}
 	device.device, err = wgtun.CreateTUNFromFile(file, config.MTU)
@@ -112,9 +124,112 @@ func Open(config Config) (Device, error) {
 	success = true
 	return device, nil
 }
-func (d *native) Name() string          { return d.config.Name }
-func (d *native) Index() int            { return d.index }
-func (d *native) Configuration() Config { return d.config }
+func (d *native) Name() string { return d.name }
+func (d *native) Index() int   { return d.index }
+func (d *native) Configuration() Config {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+	return d.config
+}
+
+// HoldsName: TUNSETIFF with IFF_TUN_EXCL refuses a name in use until this
+// device's descriptor closes, which removes its interface.
+func (d *native) HoldsName() {}
+
+// tunAddress is the netlink form of a TUN address.
+func tunAddress(prefix netip.Prefix) *netlink.Addr {
+	bits := 128
+	if prefix.Addr().Is4() {
+		bits = 32
+	}
+	address := &netlink.Addr{IPNet: &net.IPNet{IP: net.IP(prefix.Addr().AsSlice()), Mask: net.CIDRMask(prefix.Bits(), bits)}}
+	if bits == 128 {
+		address.Flags = unix.IFA_F_NODAD
+	}
+	return address
+}
+
+// SetMTU changes the interface's MTU in place.
+func (d *native) SetMTU(mtu int) error {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+	config := d.config
+	config.MTU = mtu
+	return d.reconfigureLocked(config)
+}
+
+// Reconfigure changes the interface's address, prefix and MTU in place. The
+// interface keeps its index, and with it the routes through it; the kernel
+// moves the prefix route with the address.
+func (d *native) Reconfigure(config Config) error {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+	return d.reconfigureLocked(config)
+}
+
+func (d *native) reconfigureLocked(config Config) error {
+	if d.closed {
+		return os.ErrClosed
+	}
+	if config.Name == "" {
+		config.Name = d.name
+	}
+	if err := config.Validate(); err != nil {
+		return err
+	}
+	if config.Name != d.name {
+		return errors.New("cannot rename a TUN interface")
+	}
+	link, err := d.netlink.LinkByIndex(d.index)
+	if err != nil || link.Attrs().Name != d.name {
+		return fmt.Errorf("%w: TUN interface %s is gone", ErrUnavailable, d.name)
+	}
+	before := d.config
+	if config.Address != before.Address {
+		if err := d.moveAddress(link, before.Address, config.Address); err != nil {
+			return err
+		}
+	}
+	if config.MTU != before.MTU {
+		if err := d.netlink.LinkSetMTU(link, config.MTU); err != nil {
+			if config.Address != before.Address {
+				if restore := d.moveAddress(link, config.Address, before.Address); restore != nil {
+					return fmt.Errorf("%w: set TUN MTU: %w; restoring its address: %w", ErrUnavailable, err, restore)
+				}
+			}
+			return fmt.Errorf("set TUN MTU: %w", err)
+		}
+	}
+	d.config.Address, d.config.MTU = config.Address, config.MTU
+	return nil
+}
+
+// moveAddress puts to on the interface and takes from off it. Taking off an
+// IPv4 primary address takes the secondaries in its subnet with it unless the
+// interface promotes them; the interface is then left without an address,
+// and the kernel drops every route through it, which no change here brings
+// back: that fails as ErrUnavailable, for the caller to replace the device.
+func (d *native) moveAddress(link netlink.Link, from, to netip.Prefix) error {
+	if err := d.netlink.AddrAdd(link, tunAddress(to)); err != nil {
+		return fmt.Errorf("add TUN address %s: %w", to, err)
+	}
+	if err := d.netlink.AddrDel(link, tunAddress(from)); err != nil {
+		if undo := d.netlink.AddrDel(link, tunAddress(to)); undo != nil {
+			return fmt.Errorf("%w: remove TUN address %s: %w; undoing %s: %w", ErrUnavailable, from, err, to, undo)
+		}
+		return fmt.Errorf("remove TUN address %s: %w", from, err)
+	}
+	addresses, err := d.netlink.AddrList(link, unix.AF_UNSPEC)
+	if err != nil {
+		return fmt.Errorf("%w: list TUN addresses: %w", ErrUnavailable, err)
+	}
+	for _, a := range addresses {
+		if a.IPNet != nil && a.IPNet.IP.Equal(net.IP(to.Addr().AsSlice())) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: removing TUN address %s removed %s with it, and the routes through the interface", ErrUnavailable, from, to)
+}
 
 // Read retains compatibility with single-packet users while draining every
 // segment of a kernel GSO packet. The agent uses ReadBatch directly.
@@ -399,7 +514,11 @@ func (d *native) WriteTCPPacket(packet *stack.PacketBuffer) error {
 }
 func (d *native) Close() error {
 	d.once.Do(func() {
+		d.configMu.Lock()
+		d.closed = true
+		d.configMu.Unlock()
 		d.closeError = d.device.Close()
+		d.netlink.Close()
 		d.ownedReadMu.Lock()
 		if d.ingressView != nil {
 			d.ingressView.Release()

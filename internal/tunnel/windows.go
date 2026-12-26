@@ -75,6 +75,9 @@ type windowsDevice struct {
 	index int
 }
 
+// HoldsName: Wintun keeps the adapter's alias until the adapter is closed.
+func (d *windowsDevice) HoldsName() {}
+
 // Wintun may rename an existing adapter to make room for a requested alias.
 // Serialize GraphNet creators across processes and reject occupied aliases first.
 // A Windows mutex belongs to an OS thread, so pin that thread until release.
@@ -111,7 +114,9 @@ func Open(config Config) (Device, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	config = config.withName()
+	if config.Name == "" {
+		return nil, errNoName
+	}
 	release, err := reserveWindowsName(config.Name)
 	if err != nil {
 		return nil, err
