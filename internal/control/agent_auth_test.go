@@ -18,8 +18,10 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/pki"
+	"github.com/eddiexyang/graphnet/internal/routing"
 	"github.com/eddiexyang/graphnet/internal/store"
 	"github.com/eddiexyang/graphnet/internal/testutil"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 type testChallengeRoundTripper struct {
@@ -340,7 +342,7 @@ func TestUpdateEndpointsFiltersLinkLocalInterface(t *testing.T) {
 		{ID: model.NewID(), Source: model.Interface, Transport: model.UDP, URL: "udp://[fe80::216:3eff:fe79:3e49%25eth0]:24752"},
 		{ID: model.NewID(), Source: model.Interface, Transport: model.TCP, URL: "tcp://169.254.1.2:24752"},
 		{ID: model.NewID(), Source: model.Interface, Transport: model.UDP, URL: "udp://10.0.0.5:24752"},
-	}); err != nil {
+	}, 0); err != nil {
 		t.Fatalf("updateEndpoints failed: %v", err)
 	}
 	state, err := db.Read()
@@ -358,5 +360,65 @@ func TestUpdateEndpointsFiltersLinkLocalInterface(t *testing.T) {
 	}
 	if !keptLAN {
 		t.Fatal("controller dropped non-link-local interface endpoint")
+	}
+}
+
+// The Link features an Agent states with its endpoints are kept, reach the
+// snapshots of its peers, and change when it states others, as after a
+// downgrade to a version that states none.
+func TestAgentLinkFeaturesReachPeers(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "controller.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	fixture := testutil.Topology()
+	current, _ := db.Read()
+	if _, err := db.Update(current.Revision, func(st *model.State) error { *st = fixture; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(db, Options{Password: "test-password-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	stated := fixture.Agents[0]
+	peerFeatures := func() uint64 {
+		t.Helper()
+		state, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range state.Agents {
+			if a.ID == stated.ID {
+				continue
+			}
+			snapshot, err := routing.Compile(state, a.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range snapshot.Networks {
+				for _, p := range n.Peers {
+					if p.Node.AgentID == stated.ID {
+						return p.LinkFeatures
+					}
+				}
+			}
+		}
+		t.Fatal("no peer of the Agent that stated features")
+		return 0
+	}
+	endpoints := []model.Endpoint{{ID: model.NewID(), Source: model.Interface, Transport: model.UDP, URL: "udp://10.0.0.5:24752"}}
+	if err := s.updateEndpoints(stated.ID, endpoints, wire.LinkFeatures); err != nil {
+		t.Fatal(err)
+	}
+	if got := peerFeatures(); got != wire.LinkFeatures {
+		t.Fatalf("peers see features %b, want %b", got, wire.LinkFeatures)
+	}
+	if err := s.updateEndpoints(stated.ID, endpoints, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := peerFeatures(); got != 0 {
+		t.Fatalf("peers see features %b after the Agent stated none", got)
 	}
 }

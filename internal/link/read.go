@@ -154,7 +154,7 @@ func (l *Link) readLoop() {
 				return
 			}
 		default:
-			return
+			// A kind a later version added; see wire.FeatureTolerant.
 		}
 	}
 }

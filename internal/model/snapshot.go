@@ -63,6 +63,9 @@ type Peer struct {
 	PublicKey []byte     `json:"public_key"`
 	Endpoints []Endpoint `json:"endpoints"`
 	Edge      Edge       `json:"edge"`
+	// LinkFeatures are the peer's Agent's (wire.LinkFeatures): additions to
+	// the Link protocol go only to a peer that has them.
+	LinkFeatures uint64 `json:"link_features,omitempty"`
 }
 
 type Route struct {

@@ -29,6 +29,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/discovery"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/sockets"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 type Updater interface {
@@ -634,7 +635,7 @@ func (c *Client) sendEndpoints(ctx context.Context, conn *websocket.Conn) error 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return wsjson.Write(ctx, conn, model.ControlMessage{Type: "endpoints", Endpoints: endpoints})
+	return wsjson.Write(ctx, conn, model.ControlMessage{Type: "endpoints", Endpoints: endpoints, LinkFeatures: wire.LinkFeatures})
 }
 func (c *Client) readControl(ctx context.Context, conn *websocket.Conn, id model.ID, updates chan model.Snapshot, acks chan struct{}, live *atomic.Bool) error {
 	var received *model.Snapshot

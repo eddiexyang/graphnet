@@ -5,23 +5,32 @@ import (
 	"testing"
 )
 
-// Every Link message parses back to what was appended, and a message one
-// byte short or long, or of another kind, does not parse.
+// Every Link message parses back to what was appended. A message one byte
+// short, or of another kind, does not parse; one with bytes after its fields,
+// which a later version may add, parses as without them. A size probe's length
+// is what it probes, so it takes no more.
 func TestControlMessagesRoundTrip(t *testing.T) {
-	mutations := func(t *testing.T, raw []byte, parse func([]byte) error) {
+	check := func(t *testing.T, raw []byte, parse func([]byte) error, extendable bool) {
 		t.Helper()
 		if err := parse(raw); err != nil {
 			t.Fatalf("%x: %v", raw, err)
 		}
-		for _, bad := range [][]byte{raw[:len(raw)-1], append(bytes.Clone(raw), 0), append([]byte{0xff}, raw[1:]...)} {
+		for _, bad := range [][]byte{raw[:len(raw)-1], append([]byte{0xff}, raw[1:]...)} {
 			if parse(bad) == nil {
 				t.Fatalf("%x parsed", bad)
 			}
 		}
+		if err := parse(append(bytes.Clone(raw), 0, 1)); (err == nil) != extendable {
+			t.Fatalf("%x with two more bytes: %v", raw, err)
+		}
 	}
+	mutations := func(t *testing.T, raw []byte, parse func([]byte) error) { t.Helper(); check(t, raw, parse, true) }
 	nonce, last, err := ParsePing(AppendPing(nil, 7, 6))
 	if err != nil || nonce != 7 || last != 6 {
 		t.Fatal("ping", nonce, last, err)
+	}
+	if nonce, last, err := ParsePing(append(AppendPing(nil, 7, 6), 0xaa)); err != nil || nonce != 7 || last != 6 {
+		t.Fatal("ping with a later field", nonce, last, err)
 	}
 	mutations(t, AppendPing(nil, 7, 6), func(b []byte) error { _, _, err := ParsePing(b); return err })
 	if n, err := ParsePong(AppendPong(nil, 7)); err != nil || n != 7 {
@@ -58,7 +67,7 @@ func TestControlMessagesRoundTrip(t *testing.T) {
 		if err != nil || n != 5 || reply != ack {
 			t.Fatal("size probe", n, reply, err)
 		}
-		mutations(t, AppendSizeProbe(nil, 5, ack), func(b []byte) error { _, _, err := ParseSizeProbe(b); return err })
+		check(t, AppendSizeProbe(nil, 5, ack), func(b []byte) error { _, _, err := ParseSizeProbe(b); return err }, false)
 	}
 	if _, _, err := ParsePath(append([]byte{MsgPath, 2}, "192.0.2.1:9"...)); err == nil {
 		t.Fatal("a path ack of 2 parsed")

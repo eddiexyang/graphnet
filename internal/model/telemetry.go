@@ -193,7 +193,10 @@ type ControlMessage struct {
 	Routes    *RouteUpdate   `json:"routes,omitempty"`
 	Report    *AgentReport   `json:"report,omitempty"`
 	Endpoints []Endpoint     `json:"endpoints,omitempty"`
-	Error     string         `json:"error,omitempty"`
+	// LinkFeatures, with an Agent's endpoints, states what its Link
+	// receiver takes from a later version (wire.LinkFeatures).
+	LinkFeatures uint64 `json:"link_features,omitempty"`
+	Error        string `json:"error,omitempty"`
 	// Live, on any message from the controller, says someone is watching
 	// live telemetry: the Agent then reports changed link metrics on every
 	// tick rather than every idle report interval. Older Agents ignore it.

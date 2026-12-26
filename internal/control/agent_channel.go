@@ -319,7 +319,7 @@ func (s *Server) readAgent(ctx context.Context, conn *websocket.Conn, id model.I
 			}
 			s.mu.Unlock()
 		case "endpoints":
-			if err := s.updateEndpoints(id, message.Endpoints); err != nil && !errors.Is(err, store.ErrUnavailable) && !errors.Is(err, store.ErrConflict) {
+			if err := s.updateEndpoints(id, message.Endpoints, message.LinkFeatures); err != nil && !errors.Is(err, store.ErrUnavailable) && !errors.Is(err, store.ErrConflict) {
 				return err
 			}
 		default:
@@ -404,7 +404,7 @@ func isLinkLocalEndpoint(rawURL string) bool {
 	return err == nil && ip.Unmap().IsLinkLocalUnicast()
 }
 
-func (s *Server) updateEndpoints(id model.ID, endpoints []model.Endpoint) error {
+func (s *Server) updateEndpoints(id model.ID, endpoints []model.Endpoint, features uint64) error {
 	if len(endpoints) > model.MaxEndpoints {
 		return errors.New("too many endpoints")
 	}
@@ -442,10 +442,10 @@ func (s *Server) updateEndpoints(id model.ID, endpoints []model.Endpoint) error 
 						combined = append(combined, e)
 					}
 				}
-				if reflect.DeepEqual(a.Endpoints, combined) {
+				if reflect.DeepEqual(a.Endpoints, combined) && a.LinkFeatures == features {
 					return errUnchanged
 				}
-				a.Endpoints = combined
+				a.Endpoints, a.LinkFeatures = combined, features
 				return nil
 			}
 			return errNotFound

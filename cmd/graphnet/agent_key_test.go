@@ -28,6 +28,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/store"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
 	updater "github.com/eddiexyang/graphnet/internal/update"
+	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
 type noopTUN struct {
@@ -226,9 +227,23 @@ func TestEnrollPersistsAndRunWithoutFlagsConnects(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	// The Agent states its Link features with its endpoints; the controller
+	// keeps them for its peers' snapshots.
+	features := uint64(0)
+	for time.Now().Before(deadline.Add(10*time.Second)) && connected {
+		if state, err := db.Read(); err == nil && len(state.Agents) == 1 {
+			if features = state.Agents[0].LinkFeatures; features == wire.LinkFeatures {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	cancel()
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal("agent run exited with error:", err)
+	}
+	if connected && features != wire.LinkFeatures {
+		t.Fatalf("the controller kept Link features %b for the Agent, want %b", features, wire.LinkFeatures)
 	}
 	if !connected {
 		state, _ := db.Read()

@@ -70,6 +70,8 @@ type Agent struct {
 	Revoked             bool           `json:"revoked"`
 	STUNServers         []string       `json:"stun_servers,omitempty"`
 	ExcludeContainerIPs bool           `json:"exclude_container_ips,omitempty"`
+	// LinkFeatures are those the Agent last stated (wire.LinkFeatures).
+	LinkFeatures uint64 `json:"link_features,omitempty"`
 }
 
 type Position struct {

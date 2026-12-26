@@ -578,7 +578,8 @@ func (m *mux) ReceiveStream(l *link.Link, raw []byte, owner *packetbuf.Buffer) b
 		m.mu.Unlock()
 		return true
 	default:
-		return false
+		// A frame kind a later version added; see wire.FeatureTolerant.
+		return true
 	}
 }
 

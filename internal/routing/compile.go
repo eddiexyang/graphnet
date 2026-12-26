@@ -216,7 +216,7 @@ func Compile(state model.State, agentID model.ID) (model.Snapshot, error) {
 			node := nodes[peerID]
 			agent := agents[node.AgentID]
 			edge.Transports = append([]model.Transport{}, edge.Transports...)
-			config.Peers = append(config.Peers, model.Peer{Node: node, PublicKey: append([]byte{}, agent.PublicKey...), Endpoints: append([]model.Endpoint{}, agent.Endpoints...), Edge: edge})
+			config.Peers = append(config.Peers, model.Peer{Node: node, PublicKey: append([]byte{}, agent.PublicKey...), Endpoints: append([]model.Endpoint{}, agent.Endpoints...), Edge: edge, LinkFeatures: agent.LinkFeatures})
 		}
 		slices.SortFunc(config.Directory, func(a, b model.Destination) int { return cmp.Compare(a.NodeID, b.NodeID) })
 		slices.SortFunc(config.Peers, func(a, b model.Peer) int { return cmp.Compare(a.Node.ID, b.Node.ID) })

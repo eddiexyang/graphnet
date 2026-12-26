@@ -21,12 +21,26 @@ func TestHelloLayout(t *testing.T) {
 	if _, err := ParseHello(AppendHello(nil, h)[:88]); err == nil {
 		t.Fatal("accepted a truncated target")
 	}
+	// Bytes after the target are a later version's fields.
+	h.Target = []byte{10, 0, 0, 1}
+	if got, err := ParseHello(append(AppendHello(nil, h), 0xaa, 0xbb)); err != nil || !bytes.Equal(got.Target, h.Target) || got.HeartbeatMS != 1000 {
+		t.Fatalf("hello with later fields: %+v %v", got, err)
+	}
 	if err := ParseHelloAck(AppendHelloAck(nil)); err != nil {
 		t.Fatal(err)
+	}
+	if err := ParseHelloAck(append(AppendHelloAck(nil), 0xaa)); err != nil {
+		t.Fatal("hello ack with a later field:", err)
 	}
 	limit, err := ParseCredit(AppendCredit(nil, 256<<10))
 	if err != nil || limit != 256<<10 {
 		t.Fatal(limit, err)
+	}
+	if limit, err := ParseCredit(append(AppendCredit(nil, 256<<10), 0xaa)); err != nil || limit != 256<<10 {
+		t.Fatal("credit with a later field:", limit, err)
+	}
+	if reason, err := ParseClose(append(AppendClose(nil, CloseCredit), 0xaa)); err != nil || reason != CloseCredit {
+		t.Fatal("close with a later field:", reason, err)
 	}
 }
 
@@ -66,7 +80,8 @@ func TestUDPFrames(t *testing.T) {
 }
 
 // Peers choose every byte these parsers see. None may panic, and what one
-// accepts encodes back to the same bytes.
+// accepts encodes back to the bytes it read, which may be followed by a later
+// version's fields.
 func FuzzLinkMessages(f *testing.F) {
 	f.Add(AppendHello(nil, Hello{Network: [16]byte{1}, Edge: [16]byte{2}, Candidate: [16]byte{3}, Target: []byte{10, 0, 0, 1}}))
 	f.Add(AppendHelloAck(nil))
@@ -80,34 +95,34 @@ func FuzzLinkMessages(f *testing.F) {
 	f.Add(AppendPath(nil, true, "192.0.2.1:9"))
 	f.Add(AppendRetire(nil, [32]byte{1}, false))
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		if nonce, last, err := ParsePing(raw); err == nil && !bytes.Equal(AppendPing(nil, nonce, last), raw) {
+		if nonce, last, err := ParsePing(raw); err == nil && !bytes.HasPrefix(raw, AppendPing(nil, nonce, last)) {
 			t.Fatal("PING does not encode back")
 		}
-		if nonce, err := ParsePong(raw); err == nil && !bytes.Equal(AppendPong(nil, nonce), raw) {
+		if nonce, err := ParsePong(raw); err == nil && !bytes.HasPrefix(raw, AppendPong(nil, nonce)) {
 			t.Fatal("PONG does not encode back")
 		}
-		if s, err := ParseSelection(raw); err == nil && !bytes.Equal(AppendSelection(nil, s), raw) {
+		if s, err := ParseSelection(raw); err == nil && !bytes.HasPrefix(raw, AppendSelection(nil, s)) {
 			t.Fatal("selection does not encode back")
 		}
 		if ack, observed, err := ParsePath(raw); err == nil && !bytes.Equal(AppendPath(nil, ack, observed), raw) {
 			t.Fatal("PATH does not encode back")
 		}
-		if id, ack, err := ParseRetire(raw); err == nil && !bytes.Equal(AppendRetire(nil, id, ack), raw) {
+		if id, ack, err := ParseRetire(raw); err == nil && !bytes.HasPrefix(raw, AppendRetire(nil, id, ack)) {
 			t.Fatal("RETIRE does not encode back")
 		}
 		if nonce, reply, err := ParseSizeProbe(raw); err == nil && !bytes.Equal(AppendSizeProbe(nil, nonce, reply)[:9], raw[:9]) {
 			t.Fatal("SIZEPROBE does not encode back")
 		}
-		if h, err := ParseHello(raw); err == nil && !bytes.Equal(AppendHello(nil, h), raw) {
+		if h, err := ParseHello(raw); err == nil && !bytes.HasPrefix(raw, AppendHello(nil, h)) {
 			t.Fatal("HELLO does not encode back")
 		}
-		if ParseHelloAck(raw) == nil && !bytes.Equal(AppendHelloAck(nil), raw) {
+		if ParseHelloAck(raw) == nil && !bytes.HasPrefix(raw, AppendHelloAck(nil)) {
 			t.Fatal("HELLO_ACK does not encode back")
 		}
-		if limit, err := ParseCredit(raw); err == nil && !bytes.Equal(AppendCredit(nil, limit), raw) {
+		if limit, err := ParseCredit(raw); err == nil && !bytes.HasPrefix(raw, AppendCredit(nil, limit)) {
 			t.Fatal("CREDIT does not encode back")
 		}
-		if reason, err := ParseClose(raw); err == nil && !bytes.Equal(AppendClose(nil, reason), raw) {
+		if reason, err := ParseClose(raw); err == nil && !bytes.HasPrefix(raw, AppendClose(nil, reason)) {
 			t.Fatal("CLOSE does not encode back")
 		}
 		if len(raw) >= StreamHeaderSize {

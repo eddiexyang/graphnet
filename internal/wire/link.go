@@ -3,7 +3,10 @@ package wire
 import "encoding/binary"
 
 // Link message kinds: the first plaintext byte of every Link message. A
-// Link closes on a kind it does not expect.
+// Link closes on a known kind it does not expect. It ignores a kind it does
+// not know, a mux frame kind it does not know, and bytes after the fields of
+// a fixed-size message or HELLO, so a later version may add them (see
+// LinkFeatures).
 const (
 	// MsgHello is the initiator's first message; see Hello.
 	MsgHello = 0x00
@@ -41,6 +44,17 @@ const (
 	// MsgClose is [kind][reason].
 	MsgClose = 0x1C
 )
+
+// LinkFeatures are what this version's Link receiver takes from a later
+// version. Agents state them to the controller, which gives each Agent its
+// peers'; a sender uses an addition only toward a peer whose features have it.
+// Agents up to v0.2.13 state none, and close a Link on any addition.
+const LinkFeatures = FeatureTolerant
+
+// FeatureTolerant: the receiver ignores Link message kinds and mux frame kinds
+// it does not know, and bytes after the fields of a fixed-size message or
+// HELLO.
+const FeatureTolerant uint64 = 1 << 0
 
 // Fixed Link message sizes, kind byte included.
 const (
@@ -113,11 +127,11 @@ func ParseHello(raw []byte) (Hello, error) {
 	h.HeartbeatMS = binary.BigEndian.Uint32(raw[82:86])
 	want := map[byte]int{0: 0, 4: 4, 6: 16}
 	size, ok := want[raw[86]]
-	if !ok || len(raw) != helloFixed+size || h.Network == [16]byte{} || h.Edge == [16]byte{} || h.Candidate == [16]byte{} {
+	if !ok || len(raw) < helloFixed+size || h.Network == [16]byte{} || h.Edge == [16]byte{} || h.Candidate == [16]byte{} {
 		return Hello{}, errFrame
 	}
 	if size > 0 {
-		h.Target = append([]byte(nil), raw[helloFixed:]...)
+		h.Target = append([]byte(nil), raw[helloFixed:helloFixed+size]...)
 	}
 	return h, nil
 }
@@ -128,7 +142,7 @@ func AppendHelloAck(dst []byte) []byte {
 }
 
 func ParseHelloAck(raw []byte) error {
-	if len(raw) != HelloAckSize || raw[0] != MsgHelloAck || raw[1] != helloVersion {
+	if len(raw) < HelloAckSize || raw[0] != MsgHelloAck || raw[1] != helloVersion {
 		return errFrame
 	}
 	return nil
@@ -146,14 +160,14 @@ func AppendClose(dst []byte, reason byte) []byte {
 }
 
 func ParseClose(raw []byte) (byte, error) {
-	if len(raw) != CloseSize || raw[0] != MsgClose {
+	if len(raw) < CloseSize || raw[0] != MsgClose {
 		return 0, errFrame
 	}
 	return raw[1], nil
 }
 
 func ParseCredit(raw []byte) (uint64, error) {
-	if len(raw) != CreditSize || raw[0] != MsgCredit {
+	if len(raw) < CreditSize || raw[0] != MsgCredit {
 		return 0, errFrame
 	}
 	return binary.BigEndian.Uint64(raw[1:]), nil

@@ -7,7 +7,8 @@ import (
 
 // The Link messages other than HELLO, HELLO_ACK, CREDIT and CLOSE (see
 // link.go). Each Append writes one whole message, its kind first, after dst;
-// each Parse reads one and rejects any other length or kind.
+// each Parse reads one, rejects another kind or a shorter message, and
+// ignores bytes after its fields.
 //
 //	PING            [MsgPing][nonce 8][last pong nonce 8]
 //	PONG            [MsgPong][nonce 8]
@@ -31,7 +32,7 @@ func AppendPing(dst []byte, nonce, lastPong uint64) []byte {
 }
 
 func ParsePing(raw []byte) (nonce, lastPong uint64, err error) {
-	if len(raw) != PingSize || raw[0] != MsgPing {
+	if len(raw) < PingSize || raw[0] != MsgPing {
 		return 0, 0, errMessage
 	}
 	return binary.BigEndian.Uint64(raw[1:9]), binary.BigEndian.Uint64(raw[9:]), nil
@@ -42,7 +43,7 @@ func AppendPong(dst []byte, nonce uint64) []byte {
 }
 
 func ParsePong(raw []byte) (uint64, error) {
-	if len(raw) != PongSize || raw[0] != MsgPong {
+	if len(raw) < PongSize || raw[0] != MsgPong {
 		return 0, errMessage
 	}
 	return binary.BigEndian.Uint64(raw[1:]), nil
@@ -62,7 +63,7 @@ func AppendSelection(dst []byte, s Selection) []byte {
 
 // ParseSelection also rejects a zero term or sequence, which no Edge sends.
 func ParseSelection(raw []byte) (Selection, error) {
-	if len(raw) != SelectionSize || raw[0] < MsgPrepare || raw[0] > MsgConfirm {
+	if len(raw) < SelectionSize || raw[0] < MsgPrepare || raw[0] > MsgConfirm {
 		return Selection{}, errMessage
 	}
 	s := Selection{Kind: raw[0], Term: [16]byte(raw[1:17]), Sequence: binary.BigEndian.Uint64(raw[17:])}
@@ -99,7 +100,7 @@ func AppendRetire(dst []byte, id [32]byte, ack bool) []byte {
 }
 
 func ParseRetire(raw []byte) (id [32]byte, ack bool, err error) {
-	if len(raw) != RetireSize || raw[0] != MsgRetire && raw[0] != MsgRetired {
+	if len(raw) < RetireSize || raw[0] != MsgRetire && raw[0] != MsgRetired {
 		return id, false, errMessage
 	}
 	return [32]byte(raw[1:]), raw[0] == MsgRetired, nil
