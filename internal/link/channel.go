@@ -172,6 +172,14 @@ func (c *NoiseChannel) UseKernelWriteBacklog() error {
 	return nil
 }
 
+// TCPInfo reports the carrier's kernel TCP connection, when it has one.
+func (c *NoiseChannel) TCPInfo() (carrier.TCPInfo, bool) {
+	if r, ok := c.conn.(carrier.TCPInfoReporter); ok {
+		return r.TCPInfo()
+	}
+	return carrier.TCPInfo{}, false
+}
+
 // MTUErrors are the carrier's counts of messages too large for the path.
 func (c *NoiseChannel) MTUErrors() carrier.MTUErrors {
 	if r, ok := c.conn.(carrier.MTUReporter); ok {

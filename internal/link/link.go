@@ -154,6 +154,9 @@ type Link struct {
 	up       atomic.Pointer[func()]
 	// renew asks for a replacement before RenewAfter.
 	renew atomic.Bool
+	// tcp counts what the kernel reported of the Link's connection, which
+	// the Link's counters keep once the connection is closed.
+	tcp tcpCounts
 	// keep, set by its Edge, lets a selected Link keep probing and carrying
 	// traffic after missed health checks until a replacement takes over.
 	keep           atomic.Pointer[func() bool]
@@ -416,7 +419,13 @@ func (l *Link) RenewalDue() bool {
 func (l *Link) Renew()                 { l.renew.Store(true) }
 func (l *Link) KeepRenewing(keep bool) { l.renew.Store(keep) }
 func (l *Link) stop() {
-	l.stopOnce.Do(func() { l.queueMu.Lock(); l.cancel(); l.queueMu.Unlock(); l.channel.Close() })
+	l.stopOnce.Do(func() {
+		l.TCPInfo() // the connection's last counts, for the Link's settled counters
+		l.queueMu.Lock()
+		l.cancel()
+		l.queueMu.Unlock()
+		l.channel.Close()
+	})
 }
 
 // Close ends the Link and drops the packets nobody has read from it.
@@ -488,6 +497,79 @@ func (l *Link) stateLocked(healthy bool) (model.LinkState, model.LinkReason) {
 	return model.LinkFailed, model.LinkReason{Code: model.ReasonTimeout}
 }
 
+// TCPInfo is the kernel's view of the Link's TCP connection: nil for a Link
+// that does not run on one. Its counts are those since the connection began;
+// once the connection is closed they are the last ones read.
+func (l *Link) TCPInfo() *model.TCPInfo {
+	r, ok := l.channel.(carrier.TCPInfoReporter)
+	if !ok {
+		return nil
+	}
+	info, ok := r.TCPInfo()
+	return l.tcp.read(info, ok)
+}
+
+// tcpCounts sums the kernel's counts of a connection. The kernel keeps them
+// in 16 or 32 bits, which wrap: each read adds what each count grew since
+// the one before, in its own width.
+type tcpCounts struct {
+	mu    sync.Mutex
+	last  carrier.TCPInfo
+	total *model.TCPInfo
+}
+
+// read adds info, when ok, and returns a copy of the sums; nil before any.
+func (c *tcpCounts) read(info carrier.TCPInfo, ok bool) *model.TCPInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ok {
+		c.total = addTCPInfo(c.total, c.last, info)
+		c.last = info
+	}
+	if c.total == nil {
+		return nil
+	}
+	v := *c.total
+	return &v
+}
+
+// addTCPInfo adds to total what each of info's counts grew since last, the
+// zero value before the first read. A difference in a count's own width is
+// what it grew, past a wrap too.
+func addTCPInfo(total *model.TCPInfo, last, info carrier.TCPInfo) *model.TCPInfo {
+	var v model.TCPInfo
+	if total != nil {
+		v = *total
+	}
+	c := &v.TCPCounters
+	c.RetransSegs += uint64(info.RetransSegs - last.RetransSegs)
+	c.RetransBytes += info.RetransBytes - last.RetransBytes
+	c.DSACKDups += uint64(info.DSACKDups - last.DSACKDups)
+	c.RTOs += uint64(info.RTOs - last.RTOs)
+	c.RTORecoveries += uint64(info.RTORecoveries - last.RTORecoveries)
+	c.RTOTimeMs += uint64(info.RTOTimeMs - last.RTOTimeMs)
+	c.DataSegsOut += uint64(info.DataSegsOut - last.DataSegsOut)
+	c.BytesSent += info.BytesSent - last.BytesSent
+	v.SndCwnd = info.SndCwnd
+	c.Fields = modelTCPFields(info.Fields)
+	return &v
+}
+
+// modelTCPFields are the model's names of the fields the kernel filled.
+func modelTCPFields(fields carrier.TCPField) model.TCPField {
+	var out model.TCPField
+	for carrierField, field := range map[carrier.TCPField]model.TCPField{
+		carrier.TCPSndCwnd: model.TCPSndCwnd, carrier.TCPRetransSegs: model.TCPRetransSegs, carrier.TCPRetransBytes: model.TCPRetransBytes,
+		carrier.TCPDSACKDups: model.TCPDSACKDups, carrier.TCPRTOs: model.TCPRTOs, carrier.TCPRTORecoveries: model.TCPRTORecoveries,
+		carrier.TCPRTOTime: model.TCPRTOTime, carrier.TCPDataSegsOut: model.TCPDataSegsOut, carrier.TCPBytesSent: model.TCPBytesSent,
+	} {
+		if fields&carrierField != 0 {
+			out |= field
+		}
+	}
+	return out
+}
+
 // mtuErrors are the carrier's counts of messages too large for the path.
 func (l *Link) mtuErrors() model.MTUErrors {
 	r, ok := l.channel.(carrier.MTUReporter)
@@ -500,10 +582,15 @@ func (l *Link) mtuErrors() model.MTUErrors {
 
 // Counters returns a consistent probe snapshot independently of selector state.
 func (l *Link) Counters() model.LinkCounters {
+	tcp := l.TCPInfo()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return model.LinkCounters{
+	c := model.LinkCounters{
 		CounterKey: model.CounterKey{NetworkID: l.info.NetworkID, EdgeID: l.info.EdgeID, Transport: l.info.Transport, Accepted: l.options.Accepted},
 		RX:         l.rx.Load(), TX: l.tx.Load(), Dropped: l.dropped.Load(), MTUErrors: l.mtuErrors().Total(), Probes: l.probes,
 	}
+	if tcp != nil {
+		c.TCP, c.TCPCounters = true, tcp.TCPCounters
+	}
+	return c
 }

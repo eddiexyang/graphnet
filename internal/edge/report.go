@@ -3,6 +3,7 @@ package edge
 import (
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
@@ -59,9 +60,16 @@ func (g *Edge) report(now time.Time) []model.LinkStatus {
 		}
 		links = append(links, model.LinkStatus{NetworkID: cfg.network, EdgeID: cfg.peer.Edge.ID, LinkID: model.AttemptLinkID(a.candidate.ID), CandidateID: a.candidate.ID, Transport: a.candidate.Endpoint.Transport, State: state})
 	}
+	live := make(map[string]*link.Link, len(g.links))
+	for id, l := range g.links {
+		live[id] = l
+	}
 	g.mu.Unlock()
 	for i := range links {
 		l := &links[i]
+		if live := live[l.LinkID]; live != nil {
+			l.TCP = live.TCPInfo()
+		}
 		switch {
 		case l.Active:
 		case draining[l.LinkID]:

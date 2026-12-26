@@ -41,6 +41,72 @@ type LinkStatus struct {
 	// Accepted marks the end that accepted the Link. It samples RTT rarely;
 	// the dialing end's RTT is current.
 	Accepted bool `json:"accepted,omitempty"`
+	// TCP is the kernel's view of the TCP connection the Link runs on; absent
+	// for other Links and from Agents up to v0.2.13.
+	TCP *TCPInfo `json:"tcp,omitempty"`
+}
+
+// TCPInfo is what the kernel reports of a Link's TCP connection (TCP_INFO):
+// its counts so far and its congestion window now.
+type TCPInfo struct {
+	TCPCounters
+	// SndCwnd is the congestion window in segments (tcpi_snd_cwnd).
+	SndCwnd uint32 `json:"snd_cwnd"`
+}
+
+// TCPField is one of TCP_INFO's fields. A kernel fills those its struct
+// tcp_info has: an older one returns fewer, and Fields leaves out the rest.
+type TCPField uint16
+
+const (
+	TCPSndCwnd TCPField = 1 << iota
+	TCPRetransSegs
+	TCPRetransBytes
+	TCPDSACKDups
+	TCPRTOs
+	TCPRTORecoveries
+	TCPRTOTime
+	TCPDataSegsOut
+	TCPBytesSent
+)
+
+// TCPCounters count over TCP connections' lives what TCP_INFO reports. Loss
+// on a TCP-carried Link shows here, not in its probes: the kernel
+// retransmits what was lost.
+type TCPCounters struct {
+	// Fields are those the kernel filled; the others are 0 and not counts.
+	Fields TCPField `json:"fields"`
+	// RetransSegs and RetransBytes are the segments and bytes retransmitted
+	// (tcpi_total_retrans, tcpi_bytes_retrans).
+	RetransSegs  uint64 `json:"retrans_segs"`
+	RetransBytes uint64 `json:"retrans_bytes"`
+	// DSACKDups is the retransmitted segments the peer reported it already
+	// had (tcpi_dsack_dups): retransmissions of segments that were not lost.
+	DSACKDups uint64 `json:"dsack_dups"`
+	// RTOs, RTORecoveries and RTOTimeMs are the retransmission timeouts, the
+	// recoveries they started and the milliseconds spent in those
+	// (tcpi_total_rto, tcpi_total_rto_recoveries, tcpi_total_rto_time; from
+	// Linux 6.7).
+	RTOs          uint64 `json:"rtos"`
+	RTORecoveries uint64 `json:"rto_recoveries"`
+	RTOTimeMs     uint64 `json:"rto_time_ms"`
+	// DataSegsOut and BytesSent are the data segments and bytes sent,
+	// retransmissions included (tcpi_data_segs_out, tcpi_bytes_sent).
+	DataSegsOut uint64 `json:"data_segs_out"`
+	BytesSent   uint64 `json:"bytes_sent"`
+}
+
+// Add counts v's too. A sum has a field only if both had it.
+func (c *TCPCounters) Add(v TCPCounters) {
+	c.Fields &= v.Fields
+	c.RetransSegs += v.RetransSegs
+	c.RetransBytes += v.RetransBytes
+	c.DSACKDups += v.DSACKDups
+	c.RTOs += v.RTOs
+	c.RTORecoveries += v.RTORecoveries
+	c.RTOTimeMs += v.RTOTimeMs
+	c.DataSegsOut += v.DataSegsOut
+	c.BytesSent += v.BytesSent
 }
 
 // AttemptLinkID is the LinkID of a candidate being dialed, which has no
@@ -221,6 +287,10 @@ type CounterKey struct {
 type LinkCounters struct {
 	CounterKey
 	RX, TX, Dropped, MTUErrors uint64
+	// TCP marks counters of Links on kernel TCP connections, which
+	// TCPCounters count. Agents up to v0.2.13 send neither.
+	TCP         bool `json:",omitempty"`
+	TCPCounters TCPCounters
 	// Index 1 means selected at enqueue, even if selection changed before completion.
 	Probes [2]ProbeCounters
 }
@@ -239,6 +309,13 @@ func (c *LinkCounters) Add(v LinkCounters) {
 	c.TX += v.TX
 	c.Dropped += v.Dropped
 	c.MTUErrors += v.MTUErrors
+	if v.TCP {
+		if c.TCP {
+			c.TCPCounters.Add(v.TCPCounters)
+		} else {
+			c.TCP, c.TCPCounters = true, v.TCPCounters
+		}
+	}
 	for i, b := range v.Probes {
 		a := &c.Probes[i]
 		a.Sent += b.Sent

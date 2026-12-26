@@ -68,6 +68,12 @@ func (c *bufferedConn) ReceiveWindow() (int, bool) {
 	return carrier.TCPReceiveWindow(c.Conn)
 }
 
+// TCPInfo reports the kernel's counts of the connection: the wrapper hides
+// the socket from carrier.TCPInfoOf.
+func (c *bufferedConn) TCPInfo() (carrier.TCPInfo, bool) {
+	return carrier.TCPInfoOf(c.Conn)
+}
+
 // Only the read side has buffered admission bytes. Gather writes can use the
 // underlying connection without flattening ciphertext or bypassing its writer.
 func (c *bufferedConn) WriteBuffers(parts net.Buffers) (int64, error) {

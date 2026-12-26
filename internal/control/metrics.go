@@ -26,6 +26,10 @@ type LinkTotals struct {
 	TXBytes   uint64
 	Dropped   uint64
 	MTUErrors uint64
+	// TCP marks totals that include Links on kernel TCP connections, which
+	// TCPCounters count. Agents that do not report them leave both unset.
+	TCP         bool
+	TCPCounters model.TCPCounters
 }
 
 // EdgeInfo describes an enabled configured edge and the agents owning its ends.
@@ -407,6 +411,13 @@ func loadProcessMetrics(am *AgentMetrics, allowed map[LinkMetricKey]bool) {
 		a.TXBytes += v.TX
 		a.Dropped += v.Dropped
 		a.MTUErrors += v.MTUErrors
+		if v.TCP {
+			if a.TCP {
+				a.TCPCounters.Add(v.TCPCounters)
+			} else {
+				a.TCP, a.TCPCounters = true, v.TCPCounters
+			}
+		}
 		am.LinkTotals[k] = a
 	}
 	t.Events = maps.Clone(t.Events)

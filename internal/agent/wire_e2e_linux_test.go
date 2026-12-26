@@ -46,9 +46,10 @@ import (
 // bidirectional throughput, and punched TCP reuse across networks.
 
 const (
-	e2ePort    = 24752
-	e2eCtl     = "10.250.0.1"
-	e2eNetwork = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+	e2ePort        = 24752
+	e2eMetricsPort = "9464"
+	e2eCtl         = "10.250.0.1"
+	e2eNetwork     = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
 )
 
 var (
@@ -199,10 +200,26 @@ type e2eAgent struct {
 	proc      int
 }
 
+// e2eTmpfs mounts a tmpfs of the test's own for the lab's data: the
+// controller commits a write after fsync of its Raft log and store, which
+// takes the disk's time, not the lab's. It is unmounted when the test ends,
+// after the lab's processes stopped.
+func e2eTmpfs(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	e2eMust(t, unix.Mount("tmpfs", dir, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=1g,mode=0700"))
+	t.Cleanup(func() {
+		if err := unix.Unmount(dir, 0); err != nil {
+			t.Errorf("unmount the lab's tmpfs: %v", err)
+		}
+	})
+	return dir
+}
+
 func newE2ELab(t *testing.T, bins map[string]string) *e2eLab {
 	t.Helper()
 	l := &e2eLab{
-		dir: t.TempDir(), token: e2eHex(32), bins: bins,
+		dir: e2eTmpfs(t), token: e2eHex(32), bins: bins,
 		ns: map[string]netns.NsHandle{}, link: map[string]*netlink.Handle{}, ids: map[string]string{},
 		agents: map[string]*e2eAgent{},
 	}
@@ -262,7 +279,7 @@ func newE2ELab(t *testing.T, bins map[string]string) *e2eLab {
 
 	l.spawn(t, "controller", l.hub, []string{
 		bins["ctl"], "server", "--data-dir", filepath.Join(l.dir, "ctl"),
-		"--listen", e2eCtl + ":8443", "--tls-hosts", e2eCtl,
+		"--listen", e2eCtl + ":8443", "--tls-hosts", e2eCtl, "--metrics-listen", e2eCtl + ":" + e2eMetricsPort,
 	}, "GRAPHNET_ADMIN_PASSWORD="+e2eHex(24), "GRAPHNET_API_TOKEN="+l.token)
 	l.ca = filepath.Join(l.dir, "ctl", "ca.pem")
 	pool := x509.NewCertPool()
@@ -280,7 +297,9 @@ func newE2ELab(t *testing.T, bins map[string]string) *e2eLab {
 			return conn, err
 		},
 	}}
-	e2eUntil(t, "controller API", 15*time.Second, func() bool { return l.api("state", "GET", nil, nil) == nil })
+	// Reads answer before the controller's Raft cluster has a leader; writes
+	// wait for one. The health check answers when it has.
+	e2eUntil(t, "controller ready", 15*time.Second, func() bool { return l.api("health", "GET", nil, nil) == nil })
 
 	for _, n := range e2eNodes {
 		key := e2eOutput(t, bins[n], nil, "agent", "genkey")

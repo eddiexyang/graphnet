@@ -56,6 +56,7 @@ type Collector struct {
 	linkTXBytesTotal          *prometheus.Desc
 	linkDroppedPacketsTotal   *prometheus.Desc
 	linkMTUErrorsTotal        *prometheus.Desc
+	linkTCPCwnd               *prometheus.Desc
 	agentEventsTotal          *prometheus.Desc
 	agentSessionHopFailures   *prometheus.Desc
 	agentSessionRebuilds      *prometheus.Desc
@@ -112,7 +113,10 @@ func NewCollector(source Source) *Collector {
 		linkTXBytesTotal:        prometheus.NewDesc("graphnet_link_tx_bytes_total", "Monotonic transmitted bytes across link lifetimes.", []string{"agent_id", "network_id", "edge_id", "transport"}, nil),
 		linkDroppedPacketsTotal: prometheus.NewDesc("graphnet_link_dropped_packets_total", "Monotonic dropped packets on full link send queues.", []string{"agent_id", "network_id", "edge_id", "transport"}, nil),
 		linkMTUErrorsTotal:      prometheus.NewDesc("graphnet_link_mtu_errors_total", "Monotonic MTU (EMSGSIZE) errors on links.", []string{"agent_id", "network_id", "edge_id", "transport"}, nil),
-		agentEventsTotal:        prometheus.NewDesc("graphnet_agent_events_total", "Monotonic count of agent events by kind.", []string{"agent_id", "kind"}, nil),
+		// Loss on a Link carried by TCP never reaches its probes: the kernel
+		// retransmits what was lost. tcpCounters count it.
+		linkTCPCwnd:      prometheus.NewDesc("graphnet_link_tcp_cwnd_segments", "Congestion window in segments of the TCP connection under the active link (tcpi_snd_cwnd).", []string{"agent_id", "network_id", "edge_id", "transport"}, nil),
+		agentEventsTotal: prometheus.NewDesc("graphnet_agent_events_total", "Monotonic count of agent events by kind.", []string{"agent_id", "kind"}, nil),
 
 		agentSessionHopFailures:   prometheus.NewDesc("graphnet_agent_session_hop_failures_total", "Monotonic stream proxy hop failures.", []string{"agent_id"}, nil),
 		agentSessionRebuilds:      prometheus.NewDesc("graphnet_agent_session_rebuilds_total", "Monotonic stream proxy chain rebuilds.", []string{"agent_id"}, nil),
@@ -173,6 +177,10 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.linkTXBytesTotal
 	ch <- c.linkDroppedPacketsTotal
 	ch <- c.linkMTUErrorsTotal
+	ch <- c.linkTCPCwnd
+	for _, d := range tcpCounters {
+		ch <- d.desc
+	}
 	ch <- c.agentEventsTotal
 
 	ch <- c.agentSessionHopFailures
@@ -253,8 +261,10 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			}
 			linkCounts := map[linkGroupKey]float64{}
 			activeSeen := map[edgeEndKey]bool{}
-
 			for _, l := range st.Links {
+				if tcp := l.TCP; tcp != nil && l.Active && tcp.Fields&model.TCPSndCwnd != 0 {
+					ch <- prometheus.MustNewConstMetric(c.linkTCPCwnd, prometheus.GaugeValue, float64(tcp.SndCwnd), aid, string(l.NetworkID), string(l.EdgeID), string(l.Transport))
+				}
 				endKey := edgeEndKey{agentID: am.ID, networkID: l.NetworkID, edgeID: l.EdgeID}
 				if l.Healthy {
 					healthyEdgeEnd[endKey] = true
@@ -297,6 +307,13 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.linkTXBytesTotal, prometheus.CounterValue, float64(totals.TXBytes), aid, nid, eid, tr)
 			ch <- prometheus.MustNewConstMetric(c.linkDroppedPacketsTotal, prometheus.CounterValue, float64(totals.Dropped), aid, nid, eid, tr)
 			ch <- prometheus.MustNewConstMetric(c.linkMTUErrorsTotal, prometheus.CounterValue, float64(totals.MTUErrors), aid, nid, eid, tr)
+			if totals.TCP {
+				for _, d := range tcpCounters {
+					if totals.TCPCounters.Fields&d.field != 0 {
+						ch <- prometheus.MustNewConstMetric(d.desc, prometheus.CounterValue, d.value(totals.TCPCounters), aid, nid, eid, tr)
+					}
+				}
+			}
 		}
 
 		// Monotonic agent event counters.
@@ -431,6 +448,29 @@ func Handler(source Source) http.Handler {
 
 var processCPU = prometheus.NewDesc("graphnet_agent_process_cpu_seconds_total", "Process CPU time in seconds across all cores.", []string{"agent_id"}, nil)
 var linkDown = prometheus.NewDesc("graphnet_agent_link_down_total", "Previously up links closed by reason. Closed includes unclassified exits.", []string{"agent_id", "reason"}, nil)
+
+// tcpCounters are the kernel's counts (TCP_INFO) of the TCP connections
+// under links, summed across link lifetimes, each exported only where the
+// Agent's kernel fills its field. Links that share one TCP connection each
+// count all of it.
+var tcpCounters = [...]struct {
+	field model.TCPField
+	desc  *prometheus.Desc
+	value func(model.TCPCounters) float64
+}{
+	{model.TCPRetransSegs, tcpDesc("retransmitted_segments_total", "TCP segments retransmitted (tcpi_total_retrans)."), func(c model.TCPCounters) float64 { return float64(c.RetransSegs) }},
+	{model.TCPRetransBytes, tcpDesc("retransmitted_bytes_total", "TCP bytes retransmitted (tcpi_bytes_retrans)."), func(c model.TCPCounters) float64 { return float64(c.RetransBytes) }},
+	{model.TCPDSACKDups, tcpDesc("dsack_duplicate_segments_total", "Retransmitted TCP segments the peer reported it already had, retransmissions of segments that were not lost (tcpi_dsack_dups)."), func(c model.TCPCounters) float64 { return float64(c.DSACKDups) }},
+	{model.TCPRTOs, tcpDesc("rto_total", "TCP retransmission timeouts (tcpi_total_rto)."), func(c model.TCPCounters) float64 { return float64(c.RTOs) }},
+	{model.TCPRTORecoveries, tcpDesc("rto_recoveries_total", "TCP loss recoveries started by a retransmission timeout (tcpi_total_rto_recoveries)."), func(c model.TCPCounters) float64 { return float64(c.RTORecoveries) }},
+	{model.TCPRTOTime, tcpDesc("rto_recovery_seconds_total", "Time TCP spent in recoveries started by a retransmission timeout (tcpi_total_rto_time)."), func(c model.TCPCounters) float64 { return float64(c.RTOTimeMs) / 1000 }},
+	{model.TCPDataSegsOut, tcpDesc("data_segments_sent_total", "TCP data segments sent, retransmissions included (tcpi_data_segs_out)."), func(c model.TCPCounters) float64 { return float64(c.DataSegsOut) }},
+	{model.TCPBytesSent, tcpDesc("sent_bytes_total", "TCP data bytes sent, retransmissions included (tcpi_bytes_sent)."), func(c model.TCPCounters) float64 { return float64(c.BytesSent) }},
+}
+
+func tcpDesc(name, help string) *prometheus.Desc {
+	return prometheus.NewDesc("graphnet_link_tcp_"+name, help+" Monotonic across link lifetimes.", []string{"agent_id", "network_id", "edge_id", "transport"}, nil)
+}
 
 func probeDesc(name, help string) *prometheus.Desc {
 	return prometheus.NewDesc("graphnet_link_"+name, help, []string{"agent_id", "network_id", "edge_id", "transport", "role", "selected"}, nil)

@@ -353,6 +353,16 @@ func (w *WebSocket) UseKernelWriteBacklog() error {
 	return UseKernelTCPBacklog(w.socket)
 }
 
+// TCPInfo reports the TCP connection under the WebSocket. Behind a CDN or
+// reverse proxy, that connection ends at the proxy: it shows loss on the hop
+// to it.
+func (w *WebSocket) TCPInfo() (TCPInfo, bool) {
+	if w.socket == nil {
+		return TCPInfo{}, false
+	}
+	return TCPInfoOf(w.socket)
+}
+
 // ReceiveWindow returns false for WebSocket links: behind a CDN or reverse proxy
 // the local TCP socket terminates at the proxy hop (low RTT, small kernel buffer)
 // rather than the remote peer, so mux uses its configured end-to-end window instead.

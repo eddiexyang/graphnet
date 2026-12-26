@@ -451,6 +451,15 @@ func (l *StreamLink) UseKernelWriteBacklog() error {
 	return UseKernelTCPBacklog(l.stream.conn)
 }
 
+// TCPInfo reports the TCP connection the Link's stream runs on. Links that
+// share a connection report the same one.
+func (l *StreamLink) TCPInfo() (TCPInfo, bool) {
+	if wrapper, ok := l.stream.conn.(TCPInfoReporter); ok {
+		return wrapper.TCPInfo()
+	}
+	return TCPInfoOf(l.stream.conn)
+}
+
 func (l *StreamLink) ReceiveWindow() (int, bool) {
 	if wrapper, ok := l.stream.conn.(ReceiveWindowed); ok {
 		return wrapper.ReceiveWindow()
