@@ -60,13 +60,11 @@ jobs:
       - name: Install nftables
         if: ${{ steps.tested.outputs.skip != 'true' }}
         run: sudo apt-get install -y nftables
-      # The Link buffer tests need the host's socket buffer limits at 16 MiB,
-      # and netem to delay the path they fill.
-      - name: Set socket buffer limits and load netem
+      # The Link buffer tests set the host's socket buffer limits themselves
+      # and need netem to delay the path they fill.
+      - name: Load netem
         if: ${{ steps.tested.outputs.skip != 'true' }}
-        run: |
-          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
-          sudo modprobe sch_netem
+        run: sudo modprobe sch_netem
       - name: Run SNAT netns tests
         if: ${{ steps.tested.outputs.skip != 'true' }}
         run: sudo -E env "PATH=$PATH" go test -v -count=1 ./internal/agent -run 'TestDialSNAT|TestTCPSNATEgress|TestDeliver'

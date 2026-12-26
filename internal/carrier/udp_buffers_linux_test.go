@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/eddiexyang/graphnet/internal/testutil"
 )
 
 // The Links' UDP socket has the host's socket buffer limits. With 16 MiB
@@ -20,11 +22,17 @@ import (
 // send, so the tests below tell the two apart.
 const udpTestCore = 16 << 20
 
-func requireUDPTestCore(t *testing.T) {
+// udpTestLimits sets the host's socket buffer limits to udpTestCore for the
+// test. A test run again in a network namespace, which cannot set them, finds
+// them set by the run that started it.
+func udpTestLimits(t *testing.T) {
 	t.Helper()
+	if os.Getenv("GRAPHNET_NETNS_TEST") != t.Name() {
+		testutil.CoreSocketLimits(t, udpTestCore)
+	}
 	for _, name := range []string{"rmem_max", "wmem_max"} {
 		if limit := coreLimit(name); limit != udpTestCore {
-			t.Fatalf("net.core.%s = %d; this test needs %d (sysctl -w net.core.%s=%d)", name, limit, udpTestCore, name, udpTestCore)
+			t.Fatalf("net.core.%s = %d, want %d", name, limit, udpTestCore)
 		}
 	}
 }
@@ -32,7 +40,7 @@ func requireUDPTestCore(t *testing.T) {
 // A burst that the host's receive buffer limit holds arrives whole while
 // nothing reads the Links' socket.
 func TestUDPLinkSocketHoldsCoreSizedBurst(t *testing.T) {
-	requireUDPTestCore(t)
+	udpTestLimits(t)
 	payload := make([]byte, 1400)
 	sender, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -80,10 +88,10 @@ func TestUDPLinkSocketHoldsCoreSizedBurst(t *testing.T) {
 // The Links' socket takes datagrams until they fill the host's send buffer
 // limit before a write waits for the path.
 func TestUDPLinkSocketQueuesCoreSizedBurst(t *testing.T) {
-	requireUDPTestCore(t)
 	if os.Geteuid() != 0 {
 		t.Skip("needs root for a network namespace and a qdisc")
 	}
+	udpTestLimits(t)
 	if !inUDPTestNamespace(t) {
 		return
 	}

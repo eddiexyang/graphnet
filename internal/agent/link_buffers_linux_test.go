@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/testutil"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -59,9 +60,14 @@ func TestLinkFillsBDPAndSNATAutotunes(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root for a network namespace, netem and SNAT rules")
 	}
+	// The limits are the host's; the run in a network namespace, which
+	// cannot set them, finds them set by the run that started it.
+	if os.Getenv("GRAPHNET_NETNS_TEST") != t.Name() {
+		testutil.CoreSocketLimits(t, linkTestCore)
+	}
 	for _, name := range []string{"rmem_max", "wmem_max"} {
 		if limit := readCoreLimit(t, name); limit != linkTestCore {
-			t.Fatalf("net.core.%s = %d; this test needs %d (sysctl -w net.core.%s=%d)", name, limit, linkTestCore, name, linkTestCore)
+			t.Fatalf("net.core.%s = %d, want %d", name, limit, linkTestCore)
 		}
 	}
 	if _, err := exec.LookPath("nft"); err != nil {
