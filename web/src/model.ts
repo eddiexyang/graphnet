@@ -24,7 +24,7 @@ export type Agent = {
 }
 export type AdvertisedSubnet = {
   prefix: string
-  gateway_mode: 'off' | 'route' | 'snat'
+  gateway_mode: 'off' | 'snat'
   // Added to the path cost when several nodes advertise the prefix.
   metric?: number
 }

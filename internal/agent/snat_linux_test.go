@@ -469,7 +469,7 @@ func TestTCPSNATEgressThroughTheHost(t *testing.T) {
 	_, devices, state := streamAgents(t, model.TCP, func(s *model.State) {
 		s.Networks[0].Nodes[2].AdvertisedSubnets = []model.AdvertisedSubnet{
 			{Prefix: netip.MustParsePrefix("0.0.0.0/0"), GatewayMode: model.GatewaySNAT},
-			{Prefix: netip.MustParsePrefix("198.51.100.128/25"), GatewayMode: model.GatewayRoute},
+			{Prefix: netip.MustParsePrefix("198.51.100.128/25"), GatewayMode: model.GatewayOff},
 		}
 	})
 	if out, err := exec.Command("nft", "list", "tables").CombinedOutput(); err != nil || !bytes.Contains(out, []byte("graphnet_")) {

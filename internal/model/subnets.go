@@ -26,9 +26,9 @@ func validateAdvertised(overlay netip.Prefix, entries []AdvertisedSubnet, total 
 			return fmt.Errorf("advertised subnet %s is inside the overlay", p)
 		}
 		switch entry.GatewayMode {
-		case GatewayOff, GatewayRoute, GatewaySNAT:
+		case GatewayOff, GatewaySNAT:
 		default:
-			return fmt.Errorf("invalid automatic gateway mode %q", entry.GatewayMode)
+			return fmt.Errorf("gateway mode %q of advertised subnet %s: must be off or snat", entry.GatewayMode, p)
 		}
 		if countPrefix(entries, p) > 1 {
 			return fmt.Errorf("advertised subnet %s is declared more than once on the node", p)

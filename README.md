@@ -30,8 +30,8 @@ configuration from disk after a restart.
 with GSO; gather writes and compact framing on Links; zero-copy relaying of
 stream data through each hop; and Links sized to the kernel's socket buffer
 limits.
-- **Subnets**: Nodes advertise external subnets and forward traffic to them by
-routing or SNAT, or leave forwarding to the host's own configuration.
+- **Subnets**: Nodes advertise external subnets and forward traffic to them with
+SNAT, or leave forwarding to the host's own configuration.
 - **Embedding**: Provides the Go package `github.com/eddiexyang/graphnet/client`
 for running a client node inside an application, with a user-space network
 stack instead of a TUN interface.

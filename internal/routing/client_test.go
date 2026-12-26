@@ -57,7 +57,7 @@ func TestClientNodesAreNeverTransit(t *testing.T) {
 func TestClientNodeValidation(t *testing.T) {
 	for name, change := range map[string]func(*model.State){
 		"advertised subnet": func(s *model.State) {
-			s.Networks[0].Nodes[3].AdvertisedSubnets = []model.AdvertisedSubnet{{Prefix: mustPrefix("192.168.9.0/24"), GatewayMode: model.GatewayRoute}}
+			s.Networks[0].Nodes[3].AdvertisedSubnets = []model.AdvertisedSubnet{{Prefix: mustPrefix("192.168.9.0/24"), GatewayMode: model.GatewayOff}}
 		},
 		"client to client": func(s *model.State) { s.Networks[0].Nodes[0].Client = true },
 	} {

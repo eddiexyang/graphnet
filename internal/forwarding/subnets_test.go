@@ -28,7 +28,7 @@ func TestAdvertisedSubnetForwarding(t *testing.T) {
 	state := testutil.Topology()
 	n := &state.Networks[0]
 	n.Nodes[2].AdvertisedSubnets = []model.AdvertisedSubnet{{Prefix: netip.MustParsePrefix("192.168.10.0/24"), GatewayMode: model.GatewayOff}}
-	n.Nodes[3].AdvertisedSubnets = []model.AdvertisedSubnet{{Prefix: netip.MustParsePrefix("192.168.0.0/16"), GatewayMode: model.GatewayRoute}}
+	n.Nodes[3].AdvertisedSubnets = []model.AdvertisedSubnet{{Prefix: netip.MustParsePrefix("192.168.0.0/16"), GatewayMode: model.GatewaySNAT}}
 	routers := map[model.ID]*forwarding.Router{}
 	snapshots := map[model.ID]model.Snapshot{}
 	var delivered model.ID

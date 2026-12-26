@@ -116,6 +116,11 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	if r.closed {
 		return errors.New("agent runtime is closed")
 	}
+	// From a controller, or a disk cache, from before route mode was removed:
+	// such a subnet is off.
+	if n := snapshot.RetireRouteGateways(); n > 0 {
+		r.options.Logger.Warn("advertised subnets in gateway mode route, which this Agent no longer has, are off", "subnets", n, "revision", snapshot.Revision)
+	}
 	if err := snapshot.Validate(snapshot.AgentID); err != nil {
 		return err
 	}

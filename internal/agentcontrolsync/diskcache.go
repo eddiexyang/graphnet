@@ -248,7 +248,12 @@ func loadFallback(b *bolt.Bucket, pub ed25519.PublicKey, fb *fallback) (dropped 
 		}
 		var s model.Snapshot
 		// A snapshot from another schema version or agent is skipped, not fatal.
-		if len(raw) > maxSnapshotBytes || json.Unmarshal(raw, &s) != nil || s.Validate(id) != nil {
+		if len(raw) > maxSnapshotBytes || json.Unmarshal(raw, &s) != nil {
+			drop("unreadable "+string(key)+" snapshot", key)
+			return nil
+		}
+		s.RetireRouteGateways() // stored from a controller that had route mode
+		if s.Validate(id) != nil {
 			drop("unreadable "+string(key)+" snapshot", key)
 			return nil
 		}

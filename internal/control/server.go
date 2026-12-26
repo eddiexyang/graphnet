@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -286,9 +287,24 @@ func newIDs(n *model.Network) {
 		}
 	}
 }
+
+// gatewayModes refuses a network with a subnet in another gateway mode than
+// off or snat, as a malformed request: route, which GraphNet had, too.
+func gatewayModes(w http.ResponseWriter, n model.Network) bool {
+	for _, node := range n.Nodes {
+		for _, subnet := range node.AdvertisedSubnets {
+			if subnet.GatewayMode != model.GatewayOff && subnet.GatewayMode != model.GatewaySNAT {
+				fail(w, 400, fmt.Sprintf("node %s: gateway mode %q of advertised subnet %s: must be off or snat", node.Name, subnet.GatewayMode, subnet.Prefix))
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (s *Server) createNetwork(w http.ResponseWriter, r *http.Request) {
 	var n model.Network
-	if !decode(w, r, &n) {
+	if !decode(w, r, &n) || !gatewayModes(w, n) {
 		return
 	}
 	newIDs(&n)
@@ -391,7 +407,7 @@ func placeUnpositionedNodes(n *model.Network, prev *model.Network) {
 
 func (s *Server) putNetwork(w http.ResponseWriter, r *http.Request) {
 	var n model.Network
-	if !decode(w, r, &n) {
+	if !decode(w, r, &n) || !gatewayModes(w, n) {
 		return
 	}
 	if string(n.ID) != r.PathValue("id") {

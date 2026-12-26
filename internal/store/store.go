@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -59,7 +60,24 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("open state: %w", err)
 	}
+	if n := s.storedRouteGateways(); n > 0 {
+		slog.Warn("the stored configuration has advertised subnets in gateway mode route, which GraphNet no longer has: they are off, and the next change stores them so", "subnets", n)
+	}
 	return s, nil
+}
+
+// storedRouteGateways counts the advertised subnets the stored state has in
+// the former route mode, which reading it makes off.
+func (s *Store) storedRouteGateways() int {
+	n := 0
+	s.db.View(func(tx *bolt.Tx) error {
+		var state model.State
+		if b := tx.Bucket(bucket); b != nil && json.Unmarshal(b.Get(stateKey), &state) == nil {
+			n = state.RetireRouteGateways()
+		}
+		return nil
+	})
+	return n
 }
 func (s *Store) Close() error { return s.db.Close() }
 

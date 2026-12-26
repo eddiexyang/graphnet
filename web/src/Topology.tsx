@@ -1435,7 +1435,6 @@ export default function Topology({
                         }
                       >
                         <option value="off">Off</option>
-                        <option value="route">Routing</option>
                         <option value="snat">SNAT</option>
                       </select>
                     </Field>
@@ -2028,7 +2027,6 @@ export default function Topology({
 
 const gatewayLabels: Record<AdvertisedSubnet['gateway_mode'], string> = {
   off: 'Off',
-  route: 'Routing',
   snat: 'SNAT',
 }
 

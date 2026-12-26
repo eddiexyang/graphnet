@@ -679,6 +679,11 @@ func (c *Client) readControl(ctx context.Context, conn *websocket.Conn, id model
 			if message.Snapshot == nil {
 				return errors.New("controller omitted snapshot")
 			}
+			// A controller before route mode was removed may still send it:
+			// it is off, not a reason to refuse the whole configuration.
+			if n := message.Snapshot.RetireRouteGateways(); n > 0 {
+				c.options.Logger.Warn("the controller sent advertised subnets in gateway mode route, which this Agent no longer has: they are off", "subnets", n, "revision", message.Snapshot.Revision)
+			}
 			if err := message.Snapshot.Validate(id); err != nil {
 				return fmt.Errorf("invalid controller snapshot: %w", err)
 			}

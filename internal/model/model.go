@@ -79,13 +79,104 @@ type Position struct {
 	Y float64 `json:"y"`
 }
 
+// GatewayMode is what an Agent does for traffic to a subnet its Node
+// advertises: off leaves forwarding to the host's own configuration, snat
+// forwards it with source NAT.
 type GatewayMode string
 
 const (
-	GatewayOff   GatewayMode = "off"
-	GatewayRoute GatewayMode = "route"
-	GatewaySNAT  GatewayMode = "snat"
+	GatewayOff  GatewayMode = "off"
+	GatewaySNAT GatewayMode = "snat"
 )
+
+// gatewayRoute is the mode GraphNet had that forwarded without source NAT,
+// which needs the routes back to the overlay that operators configure: it is
+// off now.
+const gatewayRoute GatewayMode = "route"
+
+// RetireRouteGateways makes subnets in the former route mode off, in a copy
+// of subnets when there are any, and returns the subnets and how many.
+func RetireRouteGateways(subnets []AdvertisedSubnet) ([]AdvertisedSubnet, int) {
+	n := 0
+	for i := range subnets {
+		if subnets[i].GatewayMode == gatewayRoute {
+			if n == 0 {
+				subnets = append([]AdvertisedSubnet(nil), subnets...)
+			}
+			subnets[i].GatewayMode = GatewayOff
+			n++
+		}
+	}
+	return subnets, n
+}
+
+func (s *Snapshot) hasRouteGateways() bool {
+	route := func(subnets []AdvertisedSubnet) bool {
+		_, n := RetireRouteGateways(subnets)
+		return n > 0
+	}
+	for _, network := range s.Networks {
+		if route(network.Self.AdvertisedSubnets) {
+			return true
+		}
+		for _, d := range network.Directory {
+			if route(d.AdvertisedSubnets) {
+				return true
+			}
+		}
+		for _, p := range network.Peers {
+			if route(p.Node.AdvertisedSubnets) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// RetireRouteGateways makes the state's subnets in the former route mode off
+// and returns how many.
+func (s *State) RetireRouteGateways() int {
+	total := 0
+	for i := range s.Networks {
+		for j := range s.Networks[i].Nodes {
+			node := &s.Networks[i].Nodes[j]
+			var n int
+			node.AdvertisedSubnets, n = RetireRouteGateways(node.AdvertisedSubnets)
+			total += n
+		}
+	}
+	return total
+}
+
+// RetireRouteGateways makes the snapshot's subnets in the former route mode
+// off, as an older controller sends them, and returns how many. It copies
+// what it changes: the snapshot it was given may share its networks.
+func (s *Snapshot) RetireRouteGateways() int {
+	if !s.hasRouteGateways() {
+		return 0
+	}
+	s.Networks = append([]NetworkConfig(nil), s.Networks...)
+	total := 0
+	for i := range s.Networks {
+		s.Networks[i].Directory = append([]Destination(nil), s.Networks[i].Directory...)
+		s.Networks[i].Peers = append([]Peer(nil), s.Networks[i].Peers...)
+	}
+	for i := range s.Networks {
+		network := &s.Networks[i]
+		var n int
+		network.Self.AdvertisedSubnets, n = RetireRouteGateways(network.Self.AdvertisedSubnets)
+		total += n
+		for j := range network.Directory {
+			network.Directory[j].AdvertisedSubnets, n = RetireRouteGateways(network.Directory[j].AdvertisedSubnets)
+			total += n
+		}
+		for j := range network.Peers {
+			network.Peers[j].Node.AdvertisedSubnets, n = RetireRouteGateways(network.Peers[j].Node.AdvertisedSubnets)
+			total += n
+		}
+	}
+	return total
+}
 
 type AdvertisedSubnet struct {
 	Prefix      netip.Prefix `json:"prefix"`

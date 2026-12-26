@@ -26,6 +26,7 @@ func migrate(state *model.State, raw []byte) error {
 		state.Schema = 3
 	}
 	dropQUIC(state)
+	state.RetireRouteGateways()
 	return nil
 }
 

@@ -28,12 +28,12 @@ const network = {
   cipher: 'aes-128-gcm',
   nodes: [
     node('hz3', 0, [
-      { prefix: '192.168.10.0/24', gateway_mode: 'route', metric: 20 },
+      { prefix: '192.168.10.0/24', gateway_mode: 'off', metric: 20 },
       { prefix: 'fd00:1::/64', gateway_mode: 'off' },
     ]),
     node('hkg2', 1, [
       { prefix: '0.0.0.0/0', gateway_mode: 'snat' },
-      { prefix: '192.168.10.7/24', gateway_mode: 'route', metric: 5 },
+      { prefix: '192.168.10.7/24', gateway_mode: 'off', metric: 5 },
     ]),
     node('client', 2, undefined),
     node('draft', 3, [{ prefix: '10.1.0.0/33', gateway_mode: 'off' }]),
@@ -51,8 +51,8 @@ test('every advertisement, by subnet, nodes of one subnet together by metric', (
   assert.deepEqual(rows, [
     ['0.0.0.0/0', 'hkg2', 'snat', 0],
     // A prefix with host bits is the subnet it names.
-    ['192.168.10.0/24', 'hkg2', 'route', 5],
-    ['192.168.10.0/24', 'hz3', 'route', 20],
+    ['192.168.10.0/24', 'hkg2', 'off', 5],
+    ['192.168.10.0/24', 'hz3', 'off', 20],
     ['fd00:1::/64', 'hz3', 'off', 0],
     // A draft's prefix that does not parse comes last, as written.
     ['10.1.0.0/33', 'draft', 'off', 0],
@@ -84,8 +84,8 @@ test('network details show which nodes advertise which subnets', () => {
   const table = html.slice(html.indexOf('<table class="subnet-table">'), html.indexOf('</table>'))
   for (const row of [
     ['0.0.0.0/0', 'hkg2', 'SNAT', '0'],
-    ['192.168.10.0/24', 'hkg2', 'Routing', '5'],
-    ['192.168.10.0/24', 'hz3', 'Routing', '20'],
+    ['192.168.10.0/24', 'hkg2', 'Off', '5'],
+    ['192.168.10.0/24', 'hz3', 'Off', '20'],
     ['fd00:1::/64', 'hz3', 'Off', '0'],
   ])
     assert.match(

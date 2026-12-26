@@ -174,7 +174,11 @@ func (c *Cache) snapshotFromLocked(raw []byte) (*model.Snapshot, error) {
 		return nil, errors.New("missing registration")
 	}
 	var snapshot model.Snapshot
-	if json.Unmarshal(raw, &snapshot) != nil || snapshot.Validate(c.reg.AgentID) != nil {
+	if json.Unmarshal(raw, &snapshot) != nil {
+		return nil, nil
+	}
+	snapshot.RetireRouteGateways() // stored from a controller that had route mode
+	if snapshot.Validate(c.reg.AgentID) != nil {
 		return nil, nil
 	}
 	return &snapshot, nil
@@ -228,6 +232,7 @@ func (c *Cache) storeSnapshot(applied bool, snapshot model.Snapshot, raw []byte)
 	if c.reg == nil {
 		return "", false, errors.New("missing registration")
 	}
+	snapshot.RetireRouteGateways()
 	if err := snapshot.Validate(c.reg.AgentID); err != nil {
 		return "", false, err
 	}
