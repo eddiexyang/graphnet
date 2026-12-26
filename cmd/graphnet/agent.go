@@ -9,9 +9,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -19,6 +21,9 @@ import (
 	"github.com/eddiexyang/graphnet/internal/agent"
 	"github.com/eddiexyang/graphnet/internal/agentcontrolsync"
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/sockets"
+	"github.com/eddiexyang/graphnet/internal/tunnel"
+	"github.com/eddiexyang/graphnet/internal/underlay"
 )
 
 // agentGCPercent is the Agent's heap growth target unless GOGC sets one.
@@ -64,11 +69,16 @@ func runAgentContext(parent context.Context, args []string) error {
 	name := fs.String("name", strings.TrimSpace(os.Getenv("GRAPHNET_NAME")), "agent display name for first enrollment")
 	ca := fs.String("ca", strings.TrimSpace(os.Getenv("GRAPHNET_CA")), "PEM CA certificate to trust for controller HTTPS")
 	gatewayCA := fs.String("gateway-ca", strings.TrimSpace(os.Getenv("GRAPHNET_GATEWAY_CA")), "optional PEM CA certificate to trust for an HTTPS or WSS gateway")
+	underlayFlags := addUnderlayFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if len(fs.Args()) != 0 {
 		return errors.New("unexpected positional arguments")
+	}
+	underlayOptions, err := underlayFlags.options()
+	if err != nil {
+		return err
 	}
 	if *name == "" {
 		hostname, err := os.Hostname()
@@ -107,8 +117,15 @@ func runAgentContext(parent context.Context, args []string) error {
 	if reg == nil && *server == "" {
 		return errors.New("first start requires --server (enrollment or registration by public key)")
 	}
+	policy, err := underlay.New(underlayOptions, tunnel.OwnedInterface, slog.Default())
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	if hooks, ok := underlayHooks(policy.Control()); ok {
+		ctx = sockets.With(ctx, hooks)
+	}
 	if os.Getenv("GOGC") == "" {
 		// The heap is mostly packet buffers, which hold no pointers and cost
 		// the collector little: a smaller growth target keeps the memory the
@@ -144,6 +161,7 @@ func runAgentContext(parent context.Context, args []string) error {
 		return err
 	}
 	defer runtime.Close()
+	go policy.Watch(ctx, func() { runtime.RebuildUnderlay(ctx) })
 	go writeLinkState(ctx, *data, runtime.LinkState)
 	updater, err := managedUpdater(ctx, *data)
 	if err != nil {
@@ -154,7 +172,7 @@ func runAgentContext(parent context.Context, args []string) error {
 		// Once registered, ignore any residual one-time token left in the environment.
 		token = ""
 	}
-	client, err = agentcontrolsync.NewClient(cache, runtime, agentcontrolsync.Options{Updater: updater, Server: *server, ServerTransport: *serverTransport, Name: *name, EnrollmentToken: token, Roots: roots, GatewayRoots: gatewayRoots, Version: version})
+	client, err = agentcontrolsync.NewClient(cache, runtime, agentcontrolsync.Options{Updater: updater, Server: *server, ServerTransport: *serverTransport, Name: *name, EnrollmentToken: token, Roots: roots, GatewayRoots: gatewayRoots, Version: version, ControllerAddress: runtime.ControllerAddress})
 	if err != nil {
 		return err
 	}
@@ -163,6 +181,30 @@ func runAgentContext(parent context.Context, args []string) error {
 		return fmt.Errorf("agent: %w", err)
 	}
 	return nil
+}
+
+// underlayFlags are the flags that keep the Agent's own traffic out of the
+// GraphNet interfaces, for agent run and agent service install.
+type underlayFlags struct{ fwmark, bindInterface *string }
+
+func addUnderlayFlags(fs *flag.FlagSet) underlayFlags {
+	return underlayFlags{
+		fwmark:        fs.String("fwmark", strings.TrimSpace(os.Getenv("GRAPHNET_FWMARK")), "Linux: firewall mark, decimal or 0x hex, of every socket of the Agent, for the host's routing rules to keep its own traffic out of GraphNet interfaces"),
+		bindInterface: fs.String("bind-interface", strings.TrimSpace(os.Getenv("GRAPHNET_BIND_INTERFACE")), "macOS and Windows: auto, or the interface every socket of the Agent is bound to; auto is the interface of the default route that is not a GraphNet interface, followed as routes change"),
+	}
+}
+
+func (f underlayFlags) options() (underlay.Options, error) {
+	mark, err := underlay.ParseFWMark(*f.fwmark)
+	if err != nil {
+		return underlay.Options{}, err
+	}
+	bind, err := underlay.ParseBindInterface(*f.bindInterface)
+	if err != nil {
+		return underlay.Options{}, err
+	}
+	options := underlay.Options{FWMark: mark, BindInterface: bind}
+	return options, options.Validate(goruntime.GOOS)
 }
 
 // runAgentEnroll reads invitations from stdin/files/environment so secrets need
@@ -298,4 +340,18 @@ func runAgentGenkey(args []string) error {
 	}
 	fmt.Println(model.EncodeAgentPrivateKey(key))
 	return nil
+}
+
+// underlayHooks are the socket hooks of an underlay policy's control, if it
+// has one. Every socket of the Agent, to peers, the controller, STUN and DNS
+// servers and an exit's destinations, takes the policy's mark or interface:
+// the host's routing rules keep them out of the GraphNet interfaces.
+// net.DefaultResolver opens its DNS sockets without the hook, so names are
+// resolved by the Go resolver, whose DNS sockets take it. Without a policy,
+// the Agent resolves names with net.DefaultResolver.
+func underlayHooks(control func(network, address string, c syscall.RawConn) error) (sockets.Hooks, bool) {
+	if control == nil {
+		return sockets.Hooks{}, false
+	}
+	return sockets.Hooks{Control: control, GoResolver: true}, true
 }

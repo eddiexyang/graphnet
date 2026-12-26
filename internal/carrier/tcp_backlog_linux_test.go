@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eddiexyang/graphnet/internal/sockets"
 	"golang.org/x/sys/unix"
 )
 
@@ -19,7 +20,7 @@ func TestTCPBacklogBothEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	client, err := DialTCP(ctx, &net.Dialer{}, "tcp", listener.Addr().String())
+	client, err := DialTCP(ctx, sockets.Dialer{}, "tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

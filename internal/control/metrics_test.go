@@ -365,7 +365,7 @@ func TestNormalizeEventKind(t *testing.T) {
 		model.EventLinkUp, model.EventLinkDown, model.EventLinkSelected,
 		model.EventLinkDeselected, model.EventLinkHeld, model.EventLinkRecovered,
 		model.EventEdgeDamped, model.EventMTUError, model.EventHandshakeFailed,
-		model.EventRoutes,
+		model.EventRoutes, model.EventRoutingLoop,
 	}
 	for _, k := range known {
 		if got := normalizeEventKind(k); got != k {

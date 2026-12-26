@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type LinkStatus struct {
 	RecentSuccess uint64    `json:"recent_success"`
@@ -194,6 +197,9 @@ const (
 	EventMTUError        = "mtu_error"
 	EventHandshakeFailed = "handshake_failed"
 	EventRoutes          = "routes"
+	// EventRoutingLoop: the Agent started to drop packets the host routed
+	// into a GraphNet interface that would loop; Reason says which.
+	EventRoutingLoop = "routing_loop"
 )
 
 // MaxReportedEvents bounds the events of one report; the controller keeps
@@ -333,6 +339,38 @@ func (c *LinkCounters) Add(v LinkCounters) {
 
 // EventKinds is a finite vocabulary. A zero sample before the first event
 // lets Prometheus observe the first increment for each kind.
-var EventKinds = [...]string{EventLinkUp, EventLinkDown, EventLinkSelected, EventLinkDeselected, EventLinkHeld, EventLinkRecovered, EventEdgeDamped, EventMTUError, EventHandshakeFailed, EventRoutes, "other"}
+var EventKinds = [...]string{EventLinkUp, EventLinkDown, EventLinkSelected, EventLinkDeselected, EventLinkHeld, EventLinkRecovered, EventEdgeDamped, EventMTUError, EventHandshakeFailed, EventRoutes, EventRoutingLoop, "other"}
 
 var DownReasons = [...]string{"timeout", "probe", "replaced", "rekey", "closed", "other"}
+
+// Reasons an Agent drops a packet read from a GraphNet interface as a loop,
+// and the counter of each, LoopCounter.
+const (
+	// LoopOwnExit: the Agent is the exit of the packet's destination, so it
+	// would write the packet back into the interface it was routed into.
+	LoopOwnExit = "tun_packet_routed_back_to_own_exit"
+	// LoopAgentTraffic: the packet is the Agent's own traffic, to a Link
+	// peer, a controller or a STUN server, routed into the interface.
+	LoopAgentTraffic = "agent_traffic_routed_into_tun"
+
+	loopCounterPrefix = "loop_dropped_packets/"
+)
+
+// LoopCounter names, among an Agent's counters, the packets of network it
+// dropped as loops for reason.
+func LoopCounter(network ID, reason string) string {
+	return loopCounterPrefix + string(network) + "/" + reason
+}
+
+// ParseLoopCounter reads a LoopCounter name.
+func ParseLoopCounter(name string) (network ID, reason string, ok bool) {
+	rest, ok := strings.CutPrefix(name, loopCounterPrefix)
+	if !ok {
+		return "", "", false
+	}
+	id, reason, ok := strings.Cut(rest, "/")
+	if !ok || ID(id).Validate() != nil || (reason != LoopOwnExit && reason != LoopAgentTraffic) {
+		return "", "", false
+	}
+	return ID(id), reason, true
+}

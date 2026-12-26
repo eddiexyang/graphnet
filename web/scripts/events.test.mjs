@@ -80,3 +80,17 @@ test('names start with the reporter and deleted edges never get a guessed endpoi
   assert.equal(label(event(1, { edge_id: '123456789' })), 'A · Edge 12345678')
   assert.equal(label(event(1, { agent: 'gone-agent', edge_id: undefined })), 'gone-age')
 })
+
+test('a routing loop is a routing event and an error, with a title that says what happened', () => {
+  const loop = event(1, {
+    kind: 'routing_loop',
+    edge_id: undefined,
+    link_id: undefined,
+    transport: undefined,
+    reason: "the host routed the Agent's own traffic into this network's interface: it is dropped",
+  })
+  assert.equal(eventTitle('routing_loop'), 'Routing loop: packets dropped')
+  assert.deepEqual(counts([loop], 'Routing'), [1])
+  assert.deepEqual(counts([loop], 'Errors'), [1])
+  assert.deepEqual(counts([loop], 'Links'), [])
+})

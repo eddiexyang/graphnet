@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -41,10 +42,11 @@ func (m *Manager) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	remote, err := net.ResolveTCPAddr("tcp", r.RemoteAddr)
+	remoteAddr, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return
 	}
+	remote := net.TCPAddrFromAddrPort(remoteAddr)
 	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	if local == nil {
 		return

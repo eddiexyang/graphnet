@@ -15,6 +15,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -64,6 +65,9 @@ type Options struct {
 	// network this process runs. Once a direct dial of it fails while a
 	// configuration runs, the next attempt dials the same address that way.
 	NetworkDial sockets.NetworkDial
+	// ControllerAddress, when set, learns each host address a connection to
+	// a controller, or to the gateway in front of it, is dialed to.
+	ControllerAddress func(netip.Addr)
 }
 
 type Client struct {
@@ -149,7 +153,7 @@ func NewClient(cache *Cache, runtime Runtime, options Options) (*Client, error) 
 		return nil, errors.New("version too long")
 	}
 	tlsConfig := &tls.Config{RootCAs: options.Roots, MinVersion: tls.VersionTLS13}
-	dial := controlcarrier.DialContext(options.ServerTransport, options.Roots)
+	dial := observed(options.ControllerAddress, controlcarrier.DialContext(options.ServerTransport, options.Roots))
 	var spare *spareDialer
 	if tunnelTransport(options.ServerTransport) {
 		// Registration happens before the directory can name the controller's
@@ -157,11 +161,10 @@ func NewClient(cache *Cache, runtime Runtime, options Options) (*Client, error) 
 		// controller by chain, not by the entrance hostname. The gateway hop,
 		// where one exists, is authenticated separately by GatewayDialContext.
 		tlsConfig = pinnedTLSConfig(options.Roots, "")
-		spare = newSpareDialer(controlcarrier.GatewayDialContext(options.ServerTransport, options.GatewayRoots))
+		spare = newSpareDialer(observed(options.ControllerAddress, controlcarrier.GatewayDialContext(options.ServerTransport, options.GatewayRoots)))
 		dial = spare.DialContext
 	}
-	transport := &http.Transport{TLSClientConfig: tlsConfig, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 15 * time.Second, MaxIdleConnsPerHost: 2}
-	transport.DialContext = dial
+	transport := &http.Transport{TLSClientConfig: tlsConfig, DialContext: dial, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 15 * time.Second, MaxIdleConnsPerHost: 2}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	last, _ := cache.lastServer()
 	configuredServer := ""
@@ -185,6 +188,17 @@ func (c *Client) Close() {
 	c.transport.CloseIdleConnections()
 	if c.spare != nil {
 		c.spare.close()
+	}
+}
+
+// observed reports to learn each host address dial connects a socket to.
+func observed(learn func(netip.Addr), dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	if learn == nil {
+		return dial
+	}
+	report := func(address netip.AddrPort) { learn(address.Addr()) }
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		return dial(sockets.WithDialObserver(ctx, report), network, address)
 	}
 }
 
@@ -818,12 +832,12 @@ func (c *Client) selectTarget() (controlTarget, error) {
 		c.spare = nil
 	}
 	c.transportKey = key
-	dial := controlcarrier.DialContext(selected.transport, roots, selected.tlsName)
+	dial := observed(c.options.ControllerAddress, controlcarrier.DialContext(selected.transport, roots, selected.tlsName))
 	if gateway {
 		// The configured entrance is a gateway: the outer TLS is the
 		// gateway's own certificate, and the controller is verified above
 		// the tunnel by its pinned CA below.
-		c.spare = newSpareDialer(controlcarrier.GatewayDialContext(selected.transport, c.options.GatewayRoots))
+		c.spare = newSpareDialer(observed(c.options.ControllerAddress, controlcarrier.GatewayDialContext(selected.transport, c.options.GatewayRoots)))
 		dial = c.spare.DialContext
 	}
 	if selected.network {

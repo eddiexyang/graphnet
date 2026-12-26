@@ -24,9 +24,8 @@ func ListenLinkTCP(ctx context.Context, address string) (*TCP, error) {
 }
 
 func listenTCP(ctx context.Context, address string, control func(network, address string, c syscall.RawConn) error) (*TCP, error) {
-	config := net.ListenConfig{Control: sockets.Control(ctx, control)}
 	listeners, err := listenIP(address, func(family, address string) (net.Listener, net.Addr, error) {
-		listener, err := config.Listen(ctx, "tcp"+family, address)
+		listener, err := sockets.Listen(ctx, control, "tcp"+family, address)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -124,8 +123,7 @@ func dialTCPPort(ctx context.Context, local *net.TCPAddr, remote netip.AddrPort,
 		bind.IP = nil
 		bind.Zone = ""
 	}
-	dialer := net.Dialer{LocalAddr: bind, Control: sockets.Control(ctx, control)}
-	return DialTCP(ctx, &dialer, family, remote.String())
+	return DialTCP(ctx, sockets.Dialer{LocalAddr: bind, Control: control}, family, remote.String())
 }
 
 // controls runs each socket option function in turn.

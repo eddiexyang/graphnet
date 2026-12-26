@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/sockets"
 )
 
 const LatestURL = "https://api.github.com/repos/eddiexyang/graphnet/releases/latest"
@@ -27,9 +27,11 @@ const LatestURL = "https://api.github.com/repos/eddiexyang/graphnet/releases/lat
 var FetchStallTimeout = 30 * time.Second
 
 func GitHubClient() *http.Client {
+	// The request context carries the socket hooks of an Agent, which its
+	// dials take through sockets.Dialer.
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           sockets.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}.DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       90 * time.Second,

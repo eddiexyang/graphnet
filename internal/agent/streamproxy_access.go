@@ -17,6 +17,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/sockets"
 	"github.com/eddiexyang/graphnet/internal/streamproxy"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
 	"github.com/eddiexyang/graphnet/internal/wire"
@@ -295,9 +296,15 @@ func (r *DataPlane) newTCP(network model.ID, fingerprint string, mtu int, offloa
 }
 
 func (r *DataPlane) accessPacket(state *runtimeState, ctx context.Context, network model.ID, raw []byte) error {
-	if ippkt.IsTCP(raw) && state.router.TCPIngress(network, raw) == nil && r.captureTCP(state, network, raw, true) {
-		state.tcp[network].engine.Inject(raw)
-		return nil
+	if ippkt.IsTCP(raw) {
+		err := state.router.TCPIngress(network, raw)
+		if errors.Is(err, forwarding.ErrHostLoop) {
+			return err
+		}
+		if err == nil && r.captureTCP(state, network, raw, true) {
+			state.tcp[network].engine.Inject(raw)
+			return nil
+		}
 	}
 	return state.router.FromTunnel(ctx, network, raw)
 }
@@ -423,8 +430,10 @@ func (r *DataPlane) dialSNAT(ctx context.Context, state *runtimeState, netID mod
 	if err := checkSNATRoute(state, netID, to.Addr()); err != nil {
 		return nil, err
 	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, network, to.String())
+	// The host connection of an exit is the Agent's own traffic, as its
+	// Links are: it takes the same socket options, a mark or a bound
+	// interface, that keep it out of the GraphNet interfaces.
+	conn, err := sockets.Dial(sockets.Carry(ctx, r.ctx), sockets.Dialer{}, network, to.String())
 	if err != nil {
 		return nil, err
 	}

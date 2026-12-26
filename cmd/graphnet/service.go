@@ -67,13 +67,15 @@ func (w eventWriter) Write(b []byte) (int, error) {
 
 var serviceNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$`)
 
-func serviceConfig(role, name, executable, data, listen, hosts string) (*service.Config, error) {
+// agentArgs, for an Agent, are the flags agent service run passes on to agent
+// run (the underlay flags).
+func serviceConfig(role, name, executable, data, listen, hosts string, agentArgs ...string) (*service.Config, error) {
 	if !serviceNamePattern.MatchString(name) {
 		return nil, errors.New("service name must contain 1-80 letters, digits, dots, underscores or hyphens and start with a letter or digit")
 	}
 	// These characters have special expansion rules in supervisor templates.
 	// Reject them rather than silently installing a different command.
-	for _, value := range []string{executable, data, listen, hosts} {
+	for _, value := range append([]string{executable, data, listen, hosts}, agentArgs...) {
 		if strings.IndexFunc(value, unicode.IsControl) >= 0 || strings.TrimSpace(value) != value {
 			return nil, errors.New("service paths and arguments cannot contain control characters or leading/trailing whitespace")
 		}
@@ -88,6 +90,7 @@ func serviceConfig(role, name, executable, data, listen, hosts string) (*service
 	if role == "server" {
 		args = append(args, "--listen", listen, "--tls-hosts", hosts)
 	}
+	args = append(args, agentArgs...)
 	c := &service.Config{
 		Name: name, DisplayName: "GraphNet " + role, Description: "GraphNet " + role,
 		Executable: executable, Arguments: args, WorkingDirectory: data,
@@ -131,8 +134,20 @@ func runManagedService(role string, args []string) error {
 		fs.StringVar(&listen, "listen", "127.0.0.1:8443", "server listen address (install only)")
 		fs.StringVar(&hosts, "tls-hosts", "localhost,127.0.0.1,::1", "TLS hostnames/IPs (install only)")
 	}
+	var agentFlags underlayFlags
+	if role == "agent" {
+		agentFlags = addUnderlayFlags(fs)
+	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	var agentArgs []string
+	if role == "agent" && (action == "install" || action == "run") {
+		options, err := agentFlags.options()
+		if err != nil {
+			return err
+		}
+		agentArgs = options.Args()
 	}
 	if len(fs.Args()) != 0 {
 		return errors.New("unexpected positional arguments")
@@ -140,6 +155,7 @@ func runManagedService(role string, args []string) error {
 	if action != "install" && action != "run" {
 		var invalid string
 		fs.Visit(func(f *flag.Flag) {
+			// Flags set by the environment are not visited.
 			if f.Name != "service-name" {
 				invalid = f.Name
 			}
@@ -160,7 +176,7 @@ func runManagedService(role string, args []string) error {
 	if err != nil {
 		return err
 	}
-	config, err := serviceConfig(role, *name, executable, absoluteData, listen, hosts)
+	config, err := serviceConfig(role, *name, executable, absoluteData, listen, hosts, agentArgs...)
 	if err != nil {
 		return err
 	}
@@ -169,7 +185,7 @@ func runManagedService(role string, args []string) error {
 			if err := loadServiceKey(absoluteData); err != nil {
 				return err
 			}
-			return runAgentContext(context.WithValue(ctx, managedServiceKey{}, *name), []string{"run", "--data-dir", absoluteData})
+			return runAgentContext(context.WithValue(ctx, managedServiceKey{}, *name), append([]string{"run", "--data-dir", absoluteData}, agentArgs...))
 		}
 		return runServerContext(context.WithValue(ctx, managedServiceKey{}, *name), []string{"--data-dir", absoluteData, "--listen", listen, "--tls-hosts", hosts})
 	}}

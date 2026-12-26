@@ -15,8 +15,10 @@ const kinds = new Map([
   ['mtu_error', 'MTU error'],
   ['handshake_failed', 'Handshake failed'],
   ['routes', 'Routes updated'],
+  ['routing_loop', 'Routing loop: packets dropped'],
 ])
-const errors = new Set(['link_down', 'handshake_failed', 'mtu_error', 'edge_damped'])
+const errors = new Set(['link_down', 'handshake_failed', 'mtu_error', 'edge_damped', 'routing_loop'])
+const routing = new Set(['routes', 'routing_loop'])
 export const eventTitle = (kind: string) => kinds.get(kind) ?? kind
 
 // Resolve the peer relative to the reporting agent, including derived edges.
@@ -43,9 +45,9 @@ function matches(kind: string, filter: EventFilter) {
     case 'All':
       return true
     case 'Links':
-      return kind !== 'routes' && kinds.has(kind)
+      return !routing.has(kind) && kinds.has(kind)
     case 'Routing':
-      return kind === 'routes'
+      return routing.has(kind)
     case 'Errors':
       return errors.has(kind)
   }

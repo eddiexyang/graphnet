@@ -65,14 +65,8 @@ func listenIP[T io.Closer](address string, bind func(family, address string) (T,
 }
 
 func listenUDPSockets(ctx context.Context, address string) ([]*net.UDPConn, error) {
-	config := net.ListenConfig{Control: sockets.Control(ctx, nil)}
 	return listenIP(address, func(family, address string) (*net.UDPConn, net.Addr, error) {
-		network := "udp" + family
-		addr, err := net.ResolveUDPAddr(network, address)
-		if err != nil {
-			return nil, nil, err
-		}
-		packet, err := config.ListenPacket(ctx, network, addr.String())
+		packet, err := sockets.ListenPacket(ctx, nil, "udp"+family, address)
 		if err != nil {
 			return nil, nil, err
 		}

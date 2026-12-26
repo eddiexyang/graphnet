@@ -188,6 +188,7 @@ func Open(config Config) (Device, error) {
 	if err := d.routes().ensure(config.Address); err != nil {
 		return nil, err
 	}
+	d.release = holdInterface(d.index)
 	success = true
 	return d, nil
 }

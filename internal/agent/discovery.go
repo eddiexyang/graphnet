@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/ed25519"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -48,7 +49,14 @@ func (r *DataPlane) discover() {
 		if len(servers) != 0 && time.Since(lastProbe) >= probeInterval {
 			lastProbe = time.Now()
 			ctx, cancel := context.WithTimeout(r.ctx, 3500*time.Millisecond)
-			fresh, probeErr := discovery.Observe(ctx, r.identity.Public().(ed25519.PublicKey), servers, state.edges.STUNBinding)
+			binding := state.edges.STUNBinding
+			if r.loop != nil {
+				binding = func(ctx context.Context, kind model.Transport, server netip.AddrPort) (netip.AddrPort, error) {
+					r.loop.stunServer(server.Addr())
+					return state.edges.STUNBinding(ctx, kind, server)
+				}
+			}
+			fresh, probeErr := discovery.Observe(ctx, r.identity.Public().(ed25519.PublicKey), servers, binding)
 			cancel()
 			if probeErr != nil && r.ctx.Err() == nil {
 				r.options.Logger.Warn("STUN discovery incomplete", "error", probeErr)

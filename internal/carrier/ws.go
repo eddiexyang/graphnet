@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/sockets"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -479,8 +480,7 @@ func DialWebSocketAt(ctx context.Context, u *url.URL, family int, target netip.A
 	if err != nil {
 		return nil, err
 	}
-	dialer := &net.Dialer{Control: LinkBuffers}
-	socket, err := DialTCP(ctx, dialer, "tcp"+strconv.Itoa(family), dialAddress)
+	socket, err := DialTCP(ctx, sockets.Dialer{Control: LinkBuffers}, "tcp"+strconv.Itoa(family), dialAddress)
 	if err != nil {
 		return nil, err
 	}

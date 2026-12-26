@@ -78,7 +78,7 @@ func TestSocketHooksApplyToListenAndDial(t *testing.T) {
 	before := r.count("tcp4")
 	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, err := DialTCP(dialCtx, &net.Dialer{}, "tcp4", "graphnet.invalid:"+port)
+	conn, err := DialTCP(dialCtx, sockets.Dialer{}, "tcp4", "graphnet.invalid:"+port)
 	if err != nil {
 		t.Fatalf("dial through the lookup hook: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestSocketHooksApplyToListenAndDial(t *testing.T) {
 	}
 
 	// Without hooks nothing changes: the default resolver and plain sockets.
-	conn, err = DialTCP(context.Background(), &net.Dialer{}, "tcp4", "127.0.0.1:"+port)
+	conn, err = DialTCP(context.Background(), sockets.Dialer{}, "tcp4", "127.0.0.1:"+port)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -109,6 +109,7 @@ type Router struct {
 	mtuDropped     atomic.Pointer[atomic.Uint64]
 	sessionReplay  atomic.Pointer[SessionReplayHandler]
 	drops          atomic.Pointer[DropCounts]
+	loopGuard      atomic.Pointer[loopGuard]
 }
 
 // DropCounts counts the packets from peers that were neither delivered nor
@@ -351,6 +352,11 @@ func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*pack
 	if err != nil {
 		return nil, "", err
 	}
+	// Before the source: the Agent's own connections keep their underlay
+	// source when the host routes them into the interface.
+	if err := r.agentTraffic(n, info.Destination); err != nil {
+		return nil, "", err
+	}
 	if info.Source != n.self.Address && !n.admits(n.byAddress[n.self.Address], info.Source) {
 		return nil, "", ErrSource
 	}
@@ -360,6 +366,9 @@ func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*pack
 		return nil, "", err
 	}
 	if destination.id == n.self.ID {
+		if r.ownExit(n) {
+			return nil, "", ErrHostLoop
+		}
 		return nil, "", r.deliver(ctx, n.id, raw)
 	}
 	nextHop, ok := n.next(destination.id, flow)

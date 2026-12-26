@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strconv"
 	"syscall"
+	"time"
 )
 
 // Hooks are applied to every socket GraphNet creates and every name it resolves.
@@ -16,6 +17,10 @@ type Hooks struct {
 	Control func(network, address string, c syscall.RawConn) error
 	// Lookup resolves host for network "ip", "ip4" or "ip6".
 	Lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	// GoResolver resolves names, when there is no Lookup, with the pure Go
+	// resolver, whose sockets to DNS servers take Control like every other
+	// socket. Without it, net.DefaultResolver resolves them.
+	GoResolver bool
 }
 
 type hooksKey struct{}
@@ -29,6 +34,32 @@ func With(ctx context.Context, hooks Hooks) context.Context {
 func From(ctx context.Context) Hooks {
 	hooks, _ := ctx.Value(hooksKey{}).(Hooks)
 	return hooks
+}
+
+type observerKey struct{}
+
+// WithDialObserver returns a context whose dials report each host address
+// they connect a socket to, before connecting it.
+func WithDialObserver(ctx context.Context, observe func(netip.AddrPort)) context.Context {
+	if observe == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, observerKey{}, observe)
+}
+
+// Carry returns dst with the hooks and the dial observer of src, for a dial
+// that runs under another context than the one it is made for.
+func Carry(dst, src context.Context) context.Context {
+	if src == nil {
+		return dst
+	}
+	if hooks, ok := src.Value(hooksKey{}).(Hooks); ok {
+		dst = With(dst, hooks)
+	}
+	if observe, ok := src.Value(observerKey{}).(func(netip.AddrPort)); ok {
+		dst = WithDialObserver(dst, observe)
+	}
+	return dst
 }
 
 // Control chains own, GraphNet's socket options, with the hook of ctx.
@@ -47,12 +78,61 @@ func Control(ctx context.Context, own func(network, address string, c syscall.Ra
 	}
 }
 
-// LookupNetIP resolves host with the hook of ctx, or the default resolver.
+// Resolver returns the resolver of ctx: net.DefaultResolver, or with the
+// GoResolver hook the pure Go resolver, whose sockets to DNS servers take the
+// Control hook of ctx.
+func Resolver(ctx context.Context) *net.Resolver {
+	if !From(ctx).GoResolver {
+		return net.DefaultResolver
+	}
+	control := Control(ctx, nil)
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		d := net.Dialer{Control: control}
+		return d.DialContext(ctx, network, address)
+	}}
+}
+
+// LookupNetIP resolves host with the hook of ctx, or the resolver of ctx.
 func LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
 	if lookup := From(ctx).Lookup; lookup != nil {
 		return lookup(ctx, network, host)
 	}
-	return net.DefaultResolver.LookupNetIP(ctx, network, host)
+	return Resolver(ctx).LookupNetIP(ctx, network, host)
+}
+
+// Dialer holds the options of a connection GraphNet dials. Code that runs in
+// an Agent opens sockets only through this package, so that the hooks of its
+// context reach every one of them.
+type Dialer struct {
+	Timeout   time.Duration
+	KeepAlive time.Duration
+	LocalAddr net.Addr
+	// Control sets GraphNet's own socket options; the hook of the context
+	// runs after it.
+	Control func(network, address string, c syscall.RawConn) error
+}
+
+// DialContext dials as Dial does, for an http.Transport.
+func (d Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return Dial(ctx, d, network, address)
+}
+
+// host is the net.Dialer of d under ctx.
+func (d Dialer) host(ctx context.Context) *net.Dialer {
+	control := Control(ctx, d.Control)
+	if observe, ok := ctx.Value(observerKey{}).(func(netip.AddrPort)); ok {
+		inner := control
+		control = func(network, address string, c syscall.RawConn) error {
+			if remote, err := netip.ParseAddrPort(address); err == nil {
+				observe(netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port()))
+			}
+			if inner == nil {
+				return nil
+			}
+			return inner(network, address, c)
+		}
+	}
+	return &net.Dialer{Timeout: d.Timeout, KeepAlive: d.KeepAlive, LocalAddr: d.LocalAddr, Control: control, Resolver: Resolver(ctx)}
 }
 
 // NetworkDial connects to a TCP address through a network GraphNet runs,
@@ -68,20 +148,17 @@ func WithNetwork(ctx context.Context, dial NetworkDial) context.Context {
 }
 
 // Dial connects with dialer's options plus the hooks of ctx. With a Lookup
-// hook, a host name is resolved by it and each address is tried in turn.
-// A context from WithNetwork dials each address through that network.
-func Dial(ctx context.Context, dialer *net.Dialer, network, address string) (net.Conn, error) {
+// hook, a host name is resolved by it and each address is tried in turn;
+// otherwise the resolver of ctx resolves it. A context from WithNetwork
+// dials each address through that network.
+func Dial(ctx context.Context, dialer Dialer, network, address string) (net.Conn, error) {
 	if through, _ := ctx.Value(networkKey{}).(NetworkDial); through != nil {
 		return dialNetwork(ctx, dialer, network, address, through)
 	}
-	hooks := From(ctx)
-	if hooks.Control == nil && hooks.Lookup == nil {
-		return dialer.DialContext(ctx, network, address)
-	}
-	d := *dialer
-	d.Control = Control(ctx, dialer.Control)
+	d := dialer.host(ctx)
+	lookup := From(ctx).Lookup
 	host, port, err := net.SplitHostPort(address)
-	if err != nil || hooks.Lookup == nil {
+	if err != nil || lookup == nil {
 		return d.DialContext(ctx, network, address)
 	}
 	if _, err := netip.ParseAddr(host); err == nil {
@@ -94,7 +171,7 @@ func Dial(ctx context.Context, dialer *net.Dialer, network, address string) (net
 	case "tcp6", "udp6":
 		family = "ip6"
 	}
-	addresses, err := hooks.Lookup(ctx, family, host)
+	addresses, err := lookup(ctx, family, host)
 	if err != nil {
 		return nil, err
 	}
@@ -112,9 +189,23 @@ func Dial(ctx context.Context, dialer *net.Dialer, network, address string) (net
 	return nil, errs
 }
 
+// Listen opens a stream listener with GraphNet's socket options control
+// plus the hooks of ctx.
+func Listen(ctx context.Context, control func(network, address string, c syscall.RawConn) error, network, address string) (net.Listener, error) {
+	config := net.ListenConfig{Control: Control(ctx, control)}
+	return config.Listen(ctx, network, address)
+}
+
+// ListenPacket opens a packet socket with GraphNet's socket options control
+// plus the hooks of ctx.
+func ListenPacket(ctx context.Context, control func(network, address string, c syscall.RawConn) error, network, address string) (net.PacketConn, error) {
+	config := net.ListenConfig{Control: Control(ctx, control)}
+	return config.ListenPacket(ctx, network, address)
+}
+
 // dialNetwork resolves address as Dial does and dials each address through
 // the network, each within dialer's timeout.
-func dialNetwork(ctx context.Context, dialer *net.Dialer, network, address string, through NetworkDial) (net.Conn, error) {
+func dialNetwork(ctx context.Context, dialer Dialer, network, address string, through NetworkDial) (net.Conn, error) {
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, fmt.Errorf("dial %s %s through the network: only TCP is supported", network, address)
 	}

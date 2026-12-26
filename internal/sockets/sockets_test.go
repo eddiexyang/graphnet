@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -38,7 +39,7 @@ func TestDialThroughNetwork(t *testing.T) {
 		}
 		return client, nil
 	})
-	conn, err := Dial(ctx, &net.Dialer{Timeout: time.Second}, "tcp", "controller.example:8443")
+	conn, err := Dial(ctx, Dialer{Timeout: time.Second}, "tcp", "controller.example:8443")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,10 +62,132 @@ func TestDialThroughNetwork(t *testing.T) {
 	failing := WithNetwork(ctx, func(context.Context, netip.AddrPort) (net.Conn, error) {
 		return nil, errors.New("no route")
 	})
-	if _, err := Dial(failing, &net.Dialer{}, "tcp", "198.51.100.7:443"); err == nil || looked != "" {
+	if _, err := Dial(failing, Dialer{}, "tcp", "198.51.100.7:443"); err == nil || looked != "" {
 		t.Fatalf("literal address: err %v, lookup %q", err, looked)
 	}
-	if _, err := Dial(failing, &net.Dialer{}, "udp", "198.51.100.7:443"); err == nil {
+	if _, err := Dial(failing, Dialer{}, "udp", "198.51.100.7:443"); err == nil {
 		t.Fatal("UDP dialed through the network")
+	}
+}
+
+// Names are resolved by the pure Go resolver, whose sockets to DNS servers
+// take the Control hook; a dial reports each address to the observer of its
+// context before connecting; Carry moves both to another context.
+// Without GoResolver, names are resolved by net.DefaultResolver, as without
+// hooks, also when there is a Control hook.
+func TestLookupDefaultsToDefaultResolver(t *testing.T) {
+	var queried, controlled []string
+	saved := net.DefaultResolver
+	defer func() { net.DefaultResolver = saved }()
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(_ context.Context, network, address string) (net.Conn, error) {
+		queried = append(queried, network+" "+address)
+		return nil, errors.New("no DNS in this test")
+	}}
+	ctx := With(context.Background(), Hooks{Control: func(network, address string, _ syscall.RawConn) error {
+		controlled = append(controlled, network+" "+address)
+		return nil
+	}})
+	if Resolver(ctx) != net.DefaultResolver || Resolver(context.Background()) != net.DefaultResolver {
+		t.Fatal("the resolver without GoResolver is not net.DefaultResolver")
+	}
+	if _, err := LookupNetIP(ctx, "ip4", "graphnet-test.example"); err == nil {
+		t.Fatal("lookup without DNS succeeded")
+	}
+	lookups := len(queried)
+	if lookups == 0 {
+		t.Fatal("LookupNetIP did not use net.DefaultResolver")
+	}
+	if _, err := Dial(ctx, Dialer{Timeout: time.Second}, "tcp4", "graphnet-test.example:1"); err == nil {
+		t.Fatal("dial without DNS succeeded")
+	}
+	if len(queried) == lookups {
+		t.Fatal("Dial did not resolve with net.DefaultResolver")
+	}
+	if len(controlled) != 0 {
+		t.Fatalf("Control ran for %v", controlled)
+	}
+}
+
+// With GoResolver, LookupNetIP resolves with the pure Go resolver, whose
+// sockets to DNS servers take the Control hook.
+func TestGoResolverDialsThroughControl(t *testing.T) {
+	var controlled []string
+	ctx := With(context.Background(), Hooks{GoResolver: true, Control: func(network, address string, _ syscall.RawConn) error {
+		controlled = append(controlled, network+" "+address)
+		return errors.New("no DNS in this test")
+	}})
+	if r := Resolver(ctx); r == net.DefaultResolver || !r.PreferGo || r.Dial == nil {
+		t.Fatal("GoResolver gives no pure Go resolver with a dial of its own")
+	}
+	if _, err := LookupNetIP(ctx, "ip4", "graphnet-test.example"); err == nil {
+		t.Fatal("lookup without DNS succeeded")
+	}
+	if len(controlled) == 0 {
+		t.Fatal("the DNS socket did not take Control")
+	}
+	for _, c := range controlled {
+		if !strings.HasPrefix(c, "udp") && !strings.HasPrefix(c, "tcp") || !strings.HasSuffix(c, ":53") {
+			t.Fatalf("Control ran for %q, not a DNS server", c)
+		}
+	}
+}
+
+func TestResolverAndObserverTakeTheHooks(t *testing.T) {
+	var controlled []string
+	ctx := With(context.Background(), Hooks{GoResolver: true, Control: func(network, address string, _ syscall.RawConn) error {
+		controlled = append(controlled, network+" "+address)
+		return nil
+	}})
+	resolver := Resolver(ctx)
+	if !resolver.PreferGo || resolver.Dial == nil {
+		t.Fatal("not the pure Go resolver with a dial of its own")
+	}
+	// The resolver's connection to a DNS server: UDP connects without a
+	// server answering.
+	conn, err := resolver.Dial(ctx, "udp", "127.0.0.1:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if len(controlled) != 1 || controlled[0] != "udp4 127.0.0.1:53" {
+		t.Fatalf("DNS socket controls %v", controlled)
+	}
+
+	listener, err := Listen(ctx, nil, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	var observed []netip.AddrPort
+	observe := func(a netip.AddrPort) { observed = append(observed, a) }
+	carried := Carry(context.Background(), WithDialObserver(ctx, observe))
+	controlled = nil
+	conn, err = Dial(carried, Dialer{Timeout: time.Second}, "tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if len(observed) != 1 || observed[0].String() != listener.Addr().String() {
+		t.Fatalf("observed %v, dialed %s", observed, listener.Addr())
+	}
+	if len(controlled) != 1 {
+		t.Fatalf("carried context lost the Control hook: %v", controlled)
+	}
+	packet, err := ListenPacket(ctx, nil, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet.Close()
+	if len(controlled) != 2 || !strings.HasPrefix(controlled[1], "udp4 ") {
+		t.Fatalf("packet socket controls %v", controlled)
 	}
 }

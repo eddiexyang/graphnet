@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
-	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/carrier"
 	"github.com/eddiexyang/graphnet/internal/link"
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/sockets"
 )
 
 // dial connects to candidate and registers the Link; handshaking is set once
@@ -60,8 +60,7 @@ func (g *Edge) connect(ctx context.Context, candidate link.Candidate, handshakin
 		}
 		raw = conn
 	} else if candidate.Endpoint.Transport == model.TCP {
-		dialer := net.Dialer{Control: carrier.LinkBuffers}
-		conn, err := carrier.DialTCP(ctx, &dialer, "tcp"+strconv.Itoa(candidate.Family), address)
+		conn, err := carrier.DialTCP(ctx, sockets.Dialer{Control: carrier.LinkBuffers}, "tcp"+strconv.Itoa(candidate.Family), address)
 		if err != nil {
 			return nil, linkSetup{}, err
 		}

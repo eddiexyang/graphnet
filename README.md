@@ -87,6 +87,8 @@ sudo graphnet agent service start
 
 ## Operations guide
 
+### Performance
+
 The kernel gives a Link the same share of a fair qdisc and of the shared TCP
 memory as any other TCP connection. On hosts that carry Links, the following
 settings keep Links from being starved:
@@ -98,3 +100,28 @@ settings keep Links from being starved:
   for 1 Gbit/s at 86 ms.
 - Lower the `net.ipv4.tcp_rmem` and `tcp_wmem` autotuning maximum, particularly
   on hosts with little memory.
+
+### Routing traffic into a GraphNet interface
+
+GraphNet never installs routes to advertised subnets on hosts.
+Packets that would loop are dropped and counted in
+`graphnet_agent_loop_dropped_packets_total`.
+
+To route traffic such as `0.0.0.0/0` into a GraphNet interface, keep the
+Agent's own sockets out of it with one of:
+
+- `--fwmark <mark>` (`GRAPHNET_FWMARK`) on Linux marks every socket the Agent
+  opens.
+- `--bind-interface auto|<name>` (`GRAPHNET_BIND_INTERFACE`) on macOS and
+  Windows binds every socket to an interface; `auto` picks the interface of
+  the default route outside GraphNet.
+
+On Linux, with mark `0xca6c` and table `51820`:
+
+```sh
+ip route add default dev gn<id> table 51820
+ip rule add not fwmark 0xca6c table 51820
+ip rule add table main suppress_prefixlength 0
+```
+
+and the same with `ip -6` for IPv6.

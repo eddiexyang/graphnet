@@ -13,7 +13,7 @@ import (
 const TCPNotSentLowWater = 64 * 1024
 
 // DialTCP applies the same backlog policy before any TLS/HTTP framing is added.
-func DialTCP(ctx context.Context, dialer *net.Dialer, network, address string) (net.Conn, error) {
+func DialTCP(ctx context.Context, dialer sockets.Dialer, network, address string) (net.Conn, error) {
 	conn, err := sockets.Dial(ctx, dialer, network, address)
 	if err != nil {
 		return nil, err

@@ -103,6 +103,8 @@ func Open(config Config) (Device, error) {
 	if err := d.routes().ensure(config.Address); err != nil {
 		return nil, err
 	}
+	release := holdInterface(d.index)
+	d.cleanup = func() error { release(); return nil }
 	success = true
 	return d, nil
 }

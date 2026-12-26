@@ -38,6 +38,8 @@ type ringDevice struct {
 	active     sync.WaitGroup
 	once       sync.Once
 	closeError error
+	// release forgets the device's interface as one this process holds.
+	release func()
 }
 
 func (d *ringDevice) Name() string { return d.config.Name }
@@ -119,6 +121,9 @@ func (d *ringDevice) Close() error {
 		// operations finish before any mapped packet memory or handle is freed.
 		d.active.Wait()
 		d.closeError = errors.Join(wakeError, d.ring.close())
+		if d.release != nil {
+			d.release()
+		}
 	})
 	return d.closeError
 }

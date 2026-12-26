@@ -121,7 +121,8 @@ func normalizeEventKind(kind string) string {
 		model.EventEdgeDamped,
 		model.EventMTUError,
 		model.EventHandshakeFailed,
-		model.EventRoutes:
+		model.EventRoutes,
+		model.EventRoutingLoop:
 		return kind
 	default:
 		return "other"
@@ -249,7 +250,7 @@ func (s *Server) recordMetricsLocked(id model.ID, report model.AgentReport, now 
 
 	// Agent data-plane counters (monotonic, whitelisted).
 	for k, v := range report.Counters {
-		if !meteredAgentCounters[k] {
+		if _, _, loop := model.ParseLoopCounter(k); !meteredAgentCounters[k] && !loop {
 			continue
 		}
 		if !m.initialized {
@@ -426,6 +427,11 @@ func loadProcessMetrics(am *AgentMetrics, allowed map[LinkMetricKey]bool) {
 	am.Counters = make(map[string]uint64)
 	for k := range meteredAgentCounters {
 		if v, ok := st.Counters[k]; ok {
+			am.Counters[k] = v
+		}
+	}
+	for k, v := range st.Counters {
+		if _, _, loop := model.ParseLoopCounter(k); loop {
 			am.Counters[k] = v
 		}
 	}

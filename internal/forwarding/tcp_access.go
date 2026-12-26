@@ -39,11 +39,21 @@ func (r *Router) tcpIngress(networkID model.ID, raw []byte, segmentSize int) err
 	if err != nil {
 		return err
 	}
+	if err := r.agentTraffic(n, info.Destination); err != nil {
+		return err
+	}
 	if !n.admits(n.byAddress[n.self.Address], info.Source) {
 		return ErrSource
 	}
 	if !n.hasDestination(info.Destination) {
 		return ErrDestination
+	}
+	if r.loopGuard.Load() != nil {
+		// The access stack would take the connection, and its exit, this
+		// Agent, would connect it from the host: into the interface again.
+		if exit, err := n.exit(info.Destination, func() uint64 { return 0 }); err == nil && exit.id == n.self.ID && r.ownExit(n) {
+			return ErrHostLoop
+		}
 	}
 	return nil
 }

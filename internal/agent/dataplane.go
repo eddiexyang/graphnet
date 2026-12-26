@@ -84,6 +84,12 @@ type DataPlane struct {
 	// from peers the router refused. Each new Router counts in them.
 	mtuDropped atomic.Uint64
 	drops      forwarding.DropCounts
+	// loop drops the packets the host routed into the GraphNet interfaces
+	// that would loop; nil when embedded, which reads no host interface.
+	loop *loopGuard
+	// rebuildEdges makes the next configuration replace the edge manager,
+	// and with it the sockets to peers.
+	rebuildEdges bool
 }
 
 func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options DataPlaneOptions) (*DataPlane, error) {
@@ -100,6 +106,19 @@ func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options D
 	runtime := &DataPlane{identity: append(ed25519.PrivateKey{}, identity...), options: options, ctx: ctx, cancel: cancel, discoveryWake: make(chan struct{}, 1), repairWake: make(chan struct{}, 1), events: eventlog.New()}
 	runtime.linkState = runtime.newLinkState()
 	runtime.sessions.init()
+	if !options.Embedded {
+		runtime.loop = newLoopGuard(runtime.events.Add)
+		runtime.wg.Add(1)
+		go func() {
+			defer runtime.wg.Done()
+			runtime.loop.run(ctx, func() []model.LinkStatus {
+				if state := runtime.state.Load(); state != nil {
+					return state.edges.Report()
+				}
+				return nil
+			})
+		}()
+	}
 	runtime.wg.Add(3)
 	go runtime.rerouteLoop()
 	go runtime.repairLoop()
@@ -113,6 +132,10 @@ func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options D
 func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
+	return r.applyLocked(ctx, snapshot)
+}
+
+func (r *DataPlane) applyLocked(ctx context.Context, snapshot model.Snapshot) error {
 	if r.closed {
 		return errors.New("agent runtime is closed")
 	}
@@ -208,7 +231,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		prepared = append(prepared, device)
 		next.devices[network.ID] = newRuntimeTunnel(device)
 	}
-	if previous != nil && (r.options.Embedded || previous.snapshot.ListenPort == snapshot.ListenPort) {
+	if previous != nil && !r.rebuildEdges && (r.options.Embedded || previous.snapshot.ListenPort == snapshot.ListenPort) {
 		next.edges = previous.edges
 	} else {
 		var err error
@@ -218,7 +241,7 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 		}
 		next.edges, err = edge.New(r.ctx, r.identity, r.options.BindHost, port, r.receiveBatch, headers{r}, edge.Options{
 			Track:        r.totals.track,
-			Record:       r.events.Add,
+			Record:       r.recordEdgeEvent,
 			StreamWindow: r.options.StreamReceiveWindow,
 		})
 		if err != nil {
@@ -237,6 +260,9 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	router.SetMTUDropped(&r.mtuDropped)
 	router.SetDropCounts(&r.drops)
 	router.SetSessionReplay(r.handleReplayRequest)
+	if r.loop != nil {
+		router.SetLoopGuard(r.loop)
+	}
 	next.router = router
 	for _, network := range snapshot.Networks {
 		next.tcpProxy[network.ID] = network.TCPProxy
@@ -311,6 +337,12 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	default:
 	}
 	committed = true
+	if newManager {
+		r.rebuildEdges = false
+	}
+	if r.loop != nil {
+		r.loop.refreshSoon()
+	}
 	if previous != nil {
 		r.retimeSessions(previous, next)
 	}
@@ -424,6 +456,15 @@ func (r *DataPlane) Report() []model.LinkStatus {
 	return links
 }
 
+// recordEdgeEvent keeps an event of a Link; one that brings a Link up or
+// down changes the peers the loop guard knows.
+func (r *DataPlane) recordEdgeEvent(e model.AgentEvent) {
+	r.events.Add(e)
+	if r.loop != nil && (e.Kind == model.EventLinkUp || e.Kind == model.EventLinkDown) {
+		r.loop.refreshSoon()
+	}
+}
+
 // Events returns this Agent's kept events numbered after seq.
 func (r *DataPlane) Events(seq uint64) []model.AgentEvent { return r.events.Since(seq) }
 
@@ -442,6 +483,9 @@ func (r *DataPlane) Counters() map[string]uint64 {
 	}
 	counters["tcp_access_refused_remote"] = remote
 	counters["tcp_access_refused_local"] = local
+	if r.loop != nil {
+		r.loop.counters(counters, state.snapshot.Networks)
+	}
 	for k, v := range state.router.Dropped() {
 		counters[k] = v
 	}

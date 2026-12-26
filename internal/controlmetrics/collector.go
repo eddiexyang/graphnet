@@ -71,6 +71,7 @@ type Collector struct {
 	agentTCPAccessRefused     *prometheus.Desc
 	agentPeerPacketsDropped   *prometheus.Desc
 	agentHandshakeFailures    *prometheus.Desc
+	agentLoopDroppedPackets   *prometheus.Desc
 	agentLinkStateSPFRan      *prometheus.Desc
 	agentLinkStateApplyErrors *prometheus.Desc
 }
@@ -130,6 +131,7 @@ func NewCollector(source Source) *Collector {
 		agentMTUDroppedPackets:    prometheus.NewDesc("graphnet_agent_mtu_dropped_packets_total", "Monotonic packets dropped exceeding network MTU.", []string{"agent_id"}, nil),
 		agentTCPAccessRefused:     prometheus.NewDesc("graphnet_agent_tcp_access_refused_total", "Monotonic TCP proxy connections refused by scope.", []string{"agent_id", "scope"}, nil),
 		agentPeerPacketsDropped:   prometheus.NewDesc("graphnet_agent_peer_packets_dropped_total", "Monotonic packets from peers dropped by reason.", []string{"agent_id", "reason"}, nil),
+		agentLoopDroppedPackets:   prometheus.NewDesc("graphnet_agent_loop_dropped_packets_total", "Monotonic packets an agent read from a GraphNet interface and dropped because they would loop, by network and reason: tun_packet_routed_back_to_own_exit (the agent is the exit of their destination, so the host routing them into the interface would bring them back to it) or agent_traffic_routed_into_tun (the agent's own traffic to a link peer, a controller or a STUN server, routed into the interface).", []string{"agent_id", "network_id", "reason"}, nil),
 		agentHandshakeFailures:    prometheus.NewDesc("graphnet_agent_handshake_failures_total", "Monotonic link handshake failures by reason.", []string{"agent_id", "reason"}, nil),
 		agentLinkStateSPFRan:      prometheus.NewDesc("graphnet_agent_linkstate_spf_runs_total", "Monotonic link-state SPF recalculations.", []string{"agent_id"}, nil),
 		agentLinkStateApplyErrors: prometheus.NewDesc("graphnet_agent_linkstate_route_apply_errors_total", "Monotonic link-state route apply errors.", []string{"agent_id"}, nil),
@@ -196,6 +198,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.agentTCPAccessRefused
 	ch <- c.agentPeerPacketsDropped
 	ch <- c.agentHandshakeFailures
+	ch <- c.agentLoopDroppedPackets
 	ch <- c.agentLinkStateSPFRan
 	ch <- c.agentLinkStateApplyErrors
 }
@@ -389,7 +392,9 @@ func (c *Collector) collectAgentCounters(ch chan<- prometheus.Metric, aid string
 		case "tcp_access_refused_local":
 			ch <- prometheus.MustNewConstMetric(c.agentTCPAccessRefused, prometheus.CounterValue, val, aid, "local")
 		default:
-			if reason, ok := strings.CutPrefix(k, "peer_packets_dropped_"); ok {
+			if network, reason, ok := model.ParseLoopCounter(k); ok {
+				ch <- prometheus.MustNewConstMetric(c.agentLoopDroppedPackets, prometheus.CounterValue, val, aid, string(network), reason)
+			} else if reason, ok := strings.CutPrefix(k, "peer_packets_dropped_"); ok {
 				ch <- prometheus.MustNewConstMetric(c.agentPeerPacketsDropped, prometheus.CounterValue, val, aid, reason)
 			} else if reason, ok := strings.CutPrefix(k, "handshake_failed_"); ok {
 				ch <- prometheus.MustNewConstMetric(c.agentHandshakeFailures, prometheus.CounterValue, val, aid, reason)
