@@ -559,11 +559,26 @@ func (e *End) markOrphanLocked(since time.Time) {
 }
 
 // SetOrphanLifetime sets how long the end waits for a working chain before
-// it resets the connection. It is called before the end is used.
+// it resets the connection. A wait under way counts the new lifetime from
+// when the path was lost.
 func (e *End) SetOrphanLifetime(d time.Duration) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.lifetime = d
-	e.mu.Unlock()
+	if e.done || e.orphan.IsZero() || e.orphanTimer == nil {
+		return
+	}
+	e.orphanTimer.Stop()
+	since := e.orphan
+	e.orphan = time.Time{}
+	e.markOrphanLocked(since)
+}
+
+// OrphanLifetime is how long the end waits for a working chain.
+func (e *End) OrphanLifetime() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.orphanLifetimeLocked()
 }
 
 func (e *End) orphanLifetimeLocked() time.Duration {

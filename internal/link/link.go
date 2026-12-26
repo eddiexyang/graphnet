@@ -152,6 +152,8 @@ type Link struct {
 	// up, set by its Edge, then runs once.
 	loggedUp atomic.Bool
 	up       atomic.Pointer[func()]
+	// renew asks for a replacement before RenewAfter.
+	renew atomic.Bool
 	// keep, set by its Edge, lets a selected Link keep probing and carrying
 	// traffic after missed health checks until a replacement takes over.
 	keep           atomic.Pointer[func() bool]
@@ -406,8 +408,13 @@ func (l *Link) Info() Info            { return l.info }
 func (l *Link) Done() <-chan struct{} { return l.done }
 func (l *Link) Created() time.Time    { return l.channel.Created() }
 func (l *Link) RenewalDue() bool {
-	return l.channel.RenewalDue(l.options.RenewAfter)
+	return l.renew.Load() || l.channel.RenewalDue(l.options.RenewAfter)
 }
+
+// Renew has the Link replaced as at its renewal time; KeepRenewing(false)
+// withdraws that.
+func (l *Link) Renew()                 { l.renew.Store(true) }
+func (l *Link) KeepRenewing(keep bool) { l.renew.Store(keep) }
 func (l *Link) stop() {
 	l.stopOnce.Do(func() { l.queueMu.Lock(); l.cancel(); l.queueMu.Unlock(); l.channel.Close() })
 }

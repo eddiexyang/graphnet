@@ -164,6 +164,11 @@ func (g *Edge) handleRetirement(winner *link.Link, message link.Retirement) {
 	}
 	g.replaceLocked(old, winner)
 	g.retiring[old.ID()].acked = true
+	if winner.Created().Before(old.Created()) {
+		// The peer keeps the older Link: it does not renew it, so redialing
+		// would only be retired again.
+		winner.KeepRenewing(false)
+	}
 	// Record suppression before acknowledging. A lost ACK is retried on winner;
 	// both sides remember the result even after the redundant UDP Link closes.
 	winner.SendRetirement(old.ID(), true)

@@ -227,14 +227,16 @@ func (r *DataPlane) startSession(ctx context.Context, request streamproxy.Reques
 		return nil, err
 	}
 	entry.end = end
-	lifetime := state.pathLoss(request.Network)
-	end.SetOrphanLifetime(lifetime)
 	// Only a session entering here as its source Node is asked to replay
 	// here, so only it needs a tombstone.
 	own := key.source == state.selfID(key.network)
+	if testSessionPublishing != nil {
+		testSessionPublishing()
+	}
 	r.sessions.mu.Lock()
 	r.sessions.ingress[key] = entry
 	r.sessions.mu.Unlock()
+	r.setOrphanLifetime(end, request.Network)
 	go func() {
 		<-end.Done()
 		clean := end.Clean()
@@ -244,7 +246,7 @@ func (r *DataPlane) startSession(ctx context.Context, request streamproxy.Reques
 			// An egress asks for a chain for up to the path loss lifetime
 			// after its own chain failed, which may be that long after this
 			// end finished.
-			r.sessions.tombstoneLocked(key, entry.request.Destination, clean, time.Now(), 2*lifetime)
+			r.sessions.tombstoneLocked(key, entry.request.Destination, clean, time.Now(), 2*r.pathLoss(key.network))
 		}
 		r.sessions.mu.Unlock()
 	}()
@@ -512,12 +514,15 @@ func (r *DataPlane) acceptEgress(ctx context.Context, state *runtimeState, netwo
 		return
 	}
 	end := streamproxy.NewEgress(r.ctx, hop, func(gen uint32) { r.askReplay(key, gen) }, &r.sessions.counters)
-	end.SetOrphanLifetime(state.pathLoss(request.Network))
 	end.SetDebugAttrs("session", key.conn, "role", "egress", "from", request.From, "to", request.To)
+	if testSessionPublishing != nil {
+		testSessionPublishing()
+	}
 	// The entry is already published: rerouteSessions reads end under the lock.
 	r.sessions.mu.Lock()
 	entry.end = end
 	r.sessions.mu.Unlock()
+	r.setOrphanLifetime(end, request.Network)
 	close(entry.ready)
 	// The session outlives the chain it came on, and the Edge that chain
 	// crossed: a later chain may come on another. Only the Agent ending, or
@@ -564,6 +569,68 @@ func (s *sessions) tombstoneLocked(key sessionKey, destination model.ID, clean b
 		}
 	}
 	s.gone[key] = goneSession{at: now, keep: keep, destination: destination, clean: clean}
+}
+
+// testSessionPublishing, set by tests, runs before a session end is
+// published, where a configuration applied would not retime it.
+var testSessionPublishing func()
+
+// orphanTimed is a session end's orphan lifetime setting.
+type orphanTimed interface{ SetOrphanLifetime(time.Duration) }
+
+// setOrphanLifetime gives a published session end the path loss lifetime of
+// the configuration in force. One applied meanwhile retimes the end as well;
+// reading the configuration again after setting keeps the newer lifetime.
+func (r *DataPlane) setOrphanLifetime(end orphanTimed, network model.ID) {
+	for {
+		state := r.state.Load()
+		if state == nil {
+			return
+		}
+		end.SetOrphanLifetime(state.pathLoss(network))
+		if r.state.Load() == state {
+			return
+		}
+	}
+}
+
+// pathLoss is the path loss lifetime of network in the configuration in force.
+func (r *DataPlane) pathLoss(network model.ID) time.Duration {
+	if state := r.state.Load(); state != nil {
+		return state.pathLoss(network)
+	}
+	return model.PathLossLifetime(model.DefaultFailoverTime)
+}
+
+// retimeSessions gives the session ends of every network whose failover time
+// changed the new path loss lifetime.
+func (r *DataPlane) retimeSessions(previous, next *runtimeState) {
+	changed := map[model.ID]time.Duration{}
+	for _, n := range next.snapshot.Networks {
+		if lifetime := next.pathLoss(n.ID); lifetime != previous.pathLoss(n.ID) {
+			changed[n.ID] = lifetime
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+	var ends []*streamproxy.End
+	var lifetimes []time.Duration
+	r.sessions.mu.Lock()
+	for key, s := range r.sessions.ingress {
+		if lifetime, ok := changed[key.network]; ok && s.end != nil {
+			ends, lifetimes = append(ends, s.end), append(lifetimes, lifetime)
+		}
+	}
+	for key, s := range r.sessions.egress {
+		if lifetime, ok := changed[key.network]; ok && s.end != nil {
+			ends, lifetimes = append(ends, s.end), append(lifetimes, lifetime)
+		}
+	}
+	r.sessions.mu.Unlock()
+	for i, end := range ends {
+		end.SetOrphanLifetime(lifetimes[i])
+	}
 }
 
 // pathLoss is how long a session end of network waits for a chain: the path

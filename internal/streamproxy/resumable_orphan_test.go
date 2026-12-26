@@ -61,6 +61,26 @@ func TestOrphanLifetimeCountsFromPathLoss(t *testing.T) {
 	}
 }
 
+// A shorter lifetime set while an end waits, as on a shorter failover time,
+// ends the wait that long after the path was lost; a longer one extends it.
+func TestOrphanLifetimeChangesWhileWaiting(t *testing.T) {
+	e, _ := orphanedEgress(t, newAbortTestHop(false), time.Hour)
+	time.Sleep(100 * time.Millisecond)
+	e.SetOrphanLifetime(300 * time.Millisecond)
+	if doneWithin(e, 100*time.Millisecond) {
+		t.Fatal("the end gave up before its new lifetime")
+	}
+	if !doneWithin(e, 300*time.Millisecond) {
+		t.Fatal("the end kept waiting its old lifetime")
+	}
+
+	e, _ = orphanedEgress(t, newAbortTestHop(false), 200*time.Millisecond)
+	e.SetOrphanLifetime(time.Hour)
+	if doneWithin(e, 500*time.Millisecond) {
+		t.Fatal("the end gave up on its old, shorter lifetime")
+	}
+}
+
 // An egress takes its ingress's word that the session is gone at once,
 // releasing what it kept, and resets the connection.
 func TestEgressGoneEndsAtOnce(t *testing.T) {

@@ -365,9 +365,29 @@ type e2ePipeConn struct{ net.Conn }
 
 func (p e2ePipeConn) CloseWrite() error { return nil }
 
+// stalledConn is an upstream that takes nothing: the relay hands it the
+// access connection through ReadFrom, which never reads, until Close.
+type stalledConn struct {
+	e2ePipeConn
+	closed chan struct{}
+	once   *sync.Once
+}
+
+func (c stalledConn) ReadFrom(io.Reader) (int64, error) {
+	<-c.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (c stalledConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.e2ePipeConn.Close()
+}
+
 // TestE2EAccessForwarderUsesConfiguredReceiveBuffer verifies streamproxy's
-// gVisor forwarder honors the configured 256 KiB default receive buffer rather
-// than falling back to gVisor's 1 MiB default.
+// gVisor forwarder takes the configured 256 KiB receive buffer rather than
+// gVisor's 1 MiB default. Nothing reads the access connection, so receive
+// buffer autotuning never runs, and the stack takes half the buffer, the
+// window gVisor advertises for it: 128 KiB, against 512 KiB at the default.
 func TestE2EAccessForwarderUsesConfiguredReceiveBuffer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -394,7 +414,7 @@ func TestE2EAccessForwarderUsesConfiguredReceiveBuffer(t *testing.T) {
 			<-blockCh
 			b.Close()
 		}()
-		return e2ePipeConn{a}, nil
+		return stalledConn{e2ePipeConn{a}, make(chan struct{}), new(sync.Once)}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -428,10 +448,10 @@ func TestE2EAccessForwarderUsesConfiguredReceiveBuffer(t *testing.T) {
 			break
 		}
 	}
-	const wantMax = (256 << 10) + appSend + 4096
+	const wantMax = appSend + (128 << 10) + 4096
 	t.Logf("E2E_ACCESS_FORWARDER unread_sent=%d (appSend=%d, access_buf_effective=%d)", sent, appSend, sent-appSend)
 	if sent > wantMax {
-		t.Fatalf("unread access connection took %d bytes, want <= %d (256 KiB + appSend)", sent, wantMax)
+		t.Fatalf("unread access connection took %d bytes, want <= %d (appSend + half of 256 KiB)", sent, wantMax)
 	}
 }
 

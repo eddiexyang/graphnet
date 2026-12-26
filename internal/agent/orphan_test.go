@@ -145,3 +145,27 @@ func TestEgressWaitsOneLifetimeWhenTheIngressGoes(t *testing.T) {
 		t.Errorf("the egress let the connection go %v after the ingress's Agent closed, want one orphan lifetime, %v, after the relay noticed", took, lifetime)
 	}
 }
+
+// A failover time changed while an egress waits for a chain gives the wait
+// the new lifetime, counted from when the path was lost: a session that
+// started under 12 s, a 30 s lifetime, ends 5 s after its ingress went once
+// the failover time is 2 s.
+func TestEgressWaitFollowsANewFailoverTime(t *testing.T) {
+	agents, devices, state := graphAgents(t, model.TCP, streamOptions{}, 3, 2, func(s *model.State) {
+		s.Networks[0].FailoverTime = 12000
+	})
+	_, server := orphanSession(t, devices, state, 8097)
+	shorter := model.PathLossLifetime(2 * time.Second)
+
+	agents[0].Close() // the ingress's Agent goes without a word
+	state.Revision++
+	state.Networks[0].FailoverTime = 2000
+	applyAll(t, []*DataPlane{nil, agents[1], agents[2]}, state)
+	took := released(t, server, 30*time.Second)
+	t.Logf("the egress let the connection go %v after the ingress's Agent closed; new lifetime %v", took, shorter)
+	// The relay notices within a second; the egress then waits the new
+	// lifetime from when its path was lost.
+	if took > shorter+3*time.Second {
+		t.Errorf("the egress let the connection go %v after the ingress's Agent closed, want within the new lifetime, %v, and 3 s", took, shorter)
+	}
+}

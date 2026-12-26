@@ -293,6 +293,9 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	default:
 	}
 	committed = true
+	if previous != nil {
+		r.retimeSessions(previous, next)
+	}
 	r.setNetworkMTU(snapshot.Networks)
 	r.routesChanged()
 	r.options.Logger.Info("configuration applied", "revision", snapshot.Revision, "networks", len(snapshot.Networks), "listen_port", snapshot.ListenPort)

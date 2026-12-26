@@ -113,10 +113,23 @@ func (g *Edge) updatePolicy(cfg *policy) []*link.Link {
 	previous := g.policy.Load()
 	g.policy.Store(cfg)
 	if previous != nil && previous.failover != cfg.failover && g.manager.linkOptions.Heartbeat == 0 {
-		// A new failover time applies to the live Links in place: rebuilding
-		// them would cut every session they carry.
+		// A new failover time applies to the live Links in place. An
+		// acceptor times a Link by the heartbeat its dialer's HELLO stated,
+		// and the dialer never probes more slowly than that. A faster
+		// heartbeat takes a renewal, whose HELLO states it, so the acceptor's
+		// timeout follows; streams move to the new Link before the old one
+		// retires. Both ends see the renewal due, as at a Link's renewal
+		// time: the end that settles duplicates keeps the new Link.
 		for id, l := range g.links {
-			l.SetTiming(linkTiming(cfg.failover, g.linkSetups[id]))
+			setup := g.linkSetups[id]
+			l.SetTiming(linkTiming(cfg.failover, setup))
+			stated := setup.heartbeat
+			if setup.accepted {
+				stated = setup.peerHeartbeat
+			}
+			if dialer, _ := linkTiming(cfg.failover, linkSetup{heartbeat: stated}); dialer < stated {
+				l.Renew()
+			}
 		}
 	}
 	g.selector.SetPreferred(cfg.peer.Edge.PreferredCandidate)

@@ -116,10 +116,9 @@ func newMux(g *Edge, even bool, handler func(*muxStream)) *mux {
 
 func (m *mux) peerStream(id uint64) bool { return (id%2 == 0) != m.even }
 
+// endedLocked remembers a stream that ended, this end's or the peer's, so a
+// late frame for it is told apart from one for a stream this mux never had.
 func (m *mux) endedLocked(id uint64) {
-	if !m.peerStream(id) {
-		return
-	}
 	now := time.Now()
 	if len(m.ended) >= muxMaxTombstones || now.Sub(m.lastPurge) > muxTombstoneLifetime {
 		m.lastPurge = now
@@ -671,7 +670,24 @@ func (m *mux) receiveData(id, offset uint64, flags byte, data []byte, owner *pac
 func (m *mux) receiveAck(id, received, limit, consumed, delivered uint64, explicit bool) {
 	m.mu.Lock()
 	s := m.streams[id]
-	if s == nil || s.err != nil {
+	if s == nil {
+		if _, ended := m.ended[id]; ended || m.closed {
+			m.mu.Unlock()
+			return
+		}
+		// The peer holds a stream this mux never had, as when this Agent
+		// restarted while the peer's Link came back before its streams
+		// waited out the path loss: tell it the stream is gone.
+		m.resetLocked(id)
+		m.endedLocked(id)
+		l := m.current
+		m.mu.Unlock()
+		if l != nil {
+			l.WakeStreams()
+		}
+		return
+	}
+	if s.err != nil {
 		m.mu.Unlock()
 		return
 	}
