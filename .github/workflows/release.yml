@@ -24,7 +24,7 @@ jobs:
     name: Test
     if: ${{ !github.event.deleted }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       checks: read
@@ -71,6 +71,33 @@ jobs:
       - name: Run Go tests
         if: ${{ steps.tested.outputs.skip != 'true' }}
         run: sudo -E env "PATH=$PATH" go test -count=1 ./...
+      # Released controllers and Agents, installed as systemd services, must
+      # upgrade to this build and the controller roll back: a release gate.
+      - name: Download released binaries for the upgrade test
+        if: ${{ steps.tested.outputs.skip != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/releases"
+          for v in v0.2.13 v0.2.12; do
+            asset="graphnet-$v-linux-amd64"
+            gh release download "$v" --repo "${{ github.repository }}" --pattern "$asset" --dir "$RUNNER_TEMP/releases"
+            want=$(gh api "repos/${{ github.repository }}/releases/tags/$v" --jq ".assets[] | select(.name == \"$asset\") | .digest")
+            got="sha256:$(sha256sum "$RUNNER_TEMP/releases/$asset" | cut -d' ' -f1)"
+            if [ "$got" != "$want" ]; then
+              echo "$asset: digest $got, release says $want"
+              exit 1
+            fi
+            chmod +x "$RUNNER_TEMP/releases/$asset"
+          done
+      - name: Run upgrade test
+        if: ${{ steps.tested.outputs.skip != 'true' }}
+        run: |
+          set -o pipefail
+          sudo -E env "PATH=$PATH" GRAPHNET_UPGRADE_E2E_RELEASES="$RUNNER_TEMP/releases" GRAPHNET_UPGRADE_E2E_FROM=v0.2.13,v0.2.12 \
+            go test -v -count=1 -timeout 30m ./internal/agent -run '^TestUpgradeE2E$' | tee "$RUNNER_TEMP/upgrade.log"
+          grep -q -- '--- PASS: TestUpgradeE2E ' "$RUNNER_TEMP/upgrade.log"
       - name: Check non-Linux builds
         if: ${{ steps.tested.outputs.skip != 'true' }}
         run: |
