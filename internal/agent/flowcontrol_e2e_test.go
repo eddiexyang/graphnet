@@ -1398,7 +1398,13 @@ func TestE2EUDPQueue2048SingleStreamZeroDrop(t *testing.T) {
 	if droppedA != 0 || droppedB != 0 {
 		t.Fatalf("userspace Link drops on 80ms single-stream UDP: dropped_a=%d dropped_b=%d", droppedA, droppedB)
 	}
-	if mbps < 80 {
-		t.Fatalf("80ms single-stream UDP throughput = %.1f Mbps, want >= 80 Mbps", mbps)
+	// In a race detector build, 80% of the least that build carried over 40
+	// runs on 24 and on 2 cores: 69.9-81.5 Mbps, median 75.4.
+	floor := 80.0
+	if raceEnabled {
+		floor = 55
+	}
+	if mbps < floor {
+		t.Fatalf("80ms single-stream UDP throughput = %.1f Mbps, want >= %.0f Mbps", mbps, floor)
 	}
 }

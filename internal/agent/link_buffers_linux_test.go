@@ -47,6 +47,30 @@ const (
 	snatConns    = 32
 )
 
+// linkTestFloor is what a measurement must carry at least, in bytes per
+// second: linkTestRate, and in a race detector build, 80% of the least that
+// build carried over 18 runs of this test on 24 and on 2 cores (Mbit/s):
+//
+//	one connection, download  372-680, median 638 -> 295
+//	one connection, upload    69-323, median 285  -> 55
+//	SNAT, download            556-790, median 667 -> 440
+//	SNAT, upload              79-985, median 714  -> 60
+//
+// The race build's Agent reads so slowly that the receiving socket's queue
+// overflows its buffer: the kernel drops there (skmem d5 at 95 Mbit/s), and
+// the sender's cubic window, cut at an 86 ms round trip, collapses an upload
+// to under 100 Mbit/s in 3 of the 36 uploads (69, 79, 95).
+func linkTestFloor(snat bool, mode byte) float64 {
+	if !raceEnabled {
+		return linkTestRate
+	}
+	mbits := map[[2]bool]float64{
+		{false, false}: 295, {false, true}: 55,
+		{true, false}: 440, {true, true}: 60,
+	}[[2]bool{snat, mode == 'u'}]
+	return mbits * 1e6 / 8
+}
+
 var skmem = regexp.MustCompile(`skmem:\(r\d+,rb(\d+),t\d+,tb(\d+)`)
 
 // Links ask for the host's socket buffer limits and fill a path whose
@@ -130,8 +154,8 @@ func TestLinkFillsBDPAndSNATAutotunes(t *testing.T) {
 			return devices[0].dialTCP(ctx, address, 5201, ipv4.ProtocolNumber)
 		}, func() { links = linkSockets(t) })
 		t.Logf("one overlay connection, %s: %.0f Mbit/s", direction(mode), rate*8/1e6)
-		if rate < linkTestRate {
-			t.Errorf("one overlay connection, %s: %.0f Mbit/s, want at least %.0f; the Links' TCP:\n%s", direction(mode), rate*8/1e6, linkTestRate*8/1e6, links)
+		if floor := linkTestFloor(false, mode); rate < floor {
+			t.Errorf("one overlay connection, %s: %.0f Mbit/s, want at least %.0f; the Links' TCP:\n%s", direction(mode), rate*8/1e6, floor*8/1e6, links)
 		}
 	}
 
@@ -145,8 +169,8 @@ func TestLinkFillsBDPAndSNATAutotunes(t *testing.T) {
 			return devices[0].dialTCP(ctx, outside, 443, ipv4.ProtocolNumber)
 		}, func() { buffers, links = snatSocketBuffers(t), linkSockets(t) })
 		t.Logf("%d SNAT connections, %s: %.0f Mbit/s", snatConns, direction(mode), rate*8/1e6)
-		if rate < linkTestRate {
-			t.Errorf("%d SNAT connections, %s: %.0f Mbit/s, want at least %.0f; the Links' TCP:\n%s", snatConns, direction(mode), rate*8/1e6, linkTestRate*8/1e6, links)
+		if floor := linkTestFloor(true, mode); rate < floor {
+			t.Errorf("%d SNAT connections, %s: %.0f Mbit/s, want at least %.0f; the Links' TCP:\n%s", snatConns, direction(mode), rate*8/1e6, floor*8/1e6, links)
 		}
 		if len(buffers) != snatConns {
 			t.Fatalf("found %d SNAT sockets, want %d", len(buffers), snatConns)
