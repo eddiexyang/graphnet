@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -1055,15 +1054,23 @@ func TestUnderlayLoopGuardDropsAgentTraffic(t *testing.T) {
 }
 
 // a, the exit for 0.0.0.0/0, routing its default route into its own
-// interface: what it would deliver back there it drops as its own exit,
-// once each, with one event.
-func TestUnderlayLoopGuardDropsOwnExit(t *testing.T) {
+// interface, with --fwmark: what it is the exit for is ordinary routing, not
+// a loop, so it delivers it as usual and counts no packet as a loop.
+func TestUnderlayLoopGuardDeliversOwnExit(t *testing.T) {
 	l := newUnderlayLab(t, map[string][]string{"a": {"--fwmark", ulMark}, "b": {"--fwmark", ulMark}})
 	l.routeIntoTUN(t, "a")
 	if route := l.inNS(t, "a", "ip", "route", "get", "192.0.2.77"); !strings.Contains(route, "dev gn") {
 		t.Fatalf("a's rules route %q", route)
 	}
-	packets := l.tunPackets(t, "a")
+	_, tun, err := l.tunOf("a", ulOverlayA)
+	e2eMust(t, err)
+	// Into the interface the Agent reads, out of it the Agent delivers.
+	stats := func() (in, out uint64) {
+		link, err := l.link["a"].LinkByName(tun)
+		e2eMust(t, err)
+		return link.Attrs().Statistics.TxPackets, link.Attrs().Statistics.RxPackets
+	}
+	in, out := stats()
 	const sent = 50
 	e2eMust(t, e2eInNS(l.ns["a"], func() error {
 		conn, err := net.Dial("udp4", "192.0.2.77:9")
@@ -1079,21 +1086,86 @@ func TestUnderlayLoopGuardDropsOwnExit(t *testing.T) {
 		return nil
 	}))
 	time.Sleep(2 * time.Second)
+	inNow, outNow := stats()
+	t.Logf("a read %d packets from its interface and delivered %d into it for %d sent", inNow-in, outNow-out, sent)
+	if outNow-out < sent {
+		t.Errorf("a delivered %d packets of the %d it is the exit for", outNow-out, sent)
+	}
+	// Past the Agent's idle report interval, 10 s: the controller has its counts
+	// after the packets.
+	time.Sleep(12 * time.Second)
+	for _, reason := range []string{model.LoopOwnExit, model.LoopAgentTraffic} {
+		if n := l.loopDrops(t, "a", reason); n != 0 {
+			t.Errorf("a dropped %d packets as %s", n, reason)
+		}
+	}
+	if events := l.loopEvents(t, "a"); len(events) != 0 {
+		t.Errorf("routing loop events of a: %+v", events)
+	}
+}
+
+// a, the exit, with --fwmark, its host routing its marked packets to the
+// external host into its own interface: the connection a's Agent opens there
+// for b is its own traffic from the first SYN on, which it drops. It does
+// not take the SYN as a new connection to proxy, and so does not open one
+// connection inside another.
+func TestUnderlayLoopGuardDropsFirstSYN(t *testing.T) {
+	l := newUnderlayLab(t, map[string][]string{"a": {"--fwmark", ulMark}, "b": {"--fwmark", ulMark}})
+	l.routeIntoTUN(t, "b")
+	_, tun, err := l.tunOf("a", ulOverlayA)
+	e2eMust(t, err)
+	for _, command := range [][]string{
+		{"ip", "route", "add", ulExt + "/32", "dev", tun, "table", ulTable},
+		{"ip", "rule", "add", "fwmark", ulMark, "table", ulTable},
+	} {
+		l.inNS(t, "a", command...)
+	}
+	if route := l.inNS(t, "a", "ip", "route", "get", ulExt, "mark", ulMark); !strings.Contains(route, "dev "+tun) {
+		t.Fatalf("a's rules route its marked packets %q", route)
+	}
+	for len(l.extPeers) > 0 {
+		<-l.extPeers
+	}
+	packets := l.tunPackets(t, "a")
+	dialed := make(chan error, 1)
+	go func() {
+		dialed <- e2eInNS(l.ns["b"], func() error {
+			conn, err := (&net.Dialer{Timeout: ulWindow}).Dial("tcp4", net.JoinHostPort(ulExt, strconv.Itoa(ulExtPort)))
+			if err == nil {
+				_, err = conn.Write([]byte("graphnet"))
+				conn.Close()
+			}
+			return err
+		})
+	}()
+	// a's Agent's connections to the external host, at most, while b tries.
+	most := 0
+	deadline := time.Now().Add(ulWindow)
+	for time.Now().Before(deadline) {
+		count := 0
+		for _, socket := range l.agentSockets(t, "a") {
+			if strings.HasPrefix(socket, "tcp") && strings.Contains(socket, ulExt+":"+strconv.Itoa(ulExtPort)) {
+				count++
+			}
+		}
+		most = max(most, count)
+		time.Sleep(100 * time.Millisecond)
+	}
+	<-dialed
 	packets = l.tunPackets(t, "a") - packets
-	t.Logf("a read %d packets from its interface for %d sent", packets, sent)
-	if packets > 3*sent {
-		t.Errorf("packet storm: %d packets into the interface for %d sent", packets, sent)
+	t.Logf("a read %d packets from its interface; at most %d of its connections to the external host at once", packets, most)
+	if most > 1 {
+		t.Errorf("a opened %d connections to the external host at once: the SYN of one became another", most)
 	}
-	e2eUntil(t, "a's count of packets it is the exit for", 30*time.Second, func() bool {
-		return l.loopDrops(t, "a", model.LoopOwnExit) >= sent
+	select {
+	case peer := <-l.extPeers:
+		t.Errorf("the external host took a connection from %s through a's interface", peer)
+	default:
+	}
+	e2eUntil(t, "a's count of its own traffic in the interface", 30*time.Second, func() bool {
+		return l.loopDrops(t, "a", model.LoopAgentTraffic) > 0
 	})
-	if n := l.loopDrops(t, "a", model.LoopAgentTraffic); n != 0 {
-		t.Errorf("%d packets of a counted as its own traffic", n)
+	if dropped := l.loopDrops(t, "a", model.LoopAgentTraffic); dropped > packets {
+		t.Errorf("%d drops counted for %d packets read", dropped, packets)
 	}
-	events := l.loopEvents(t, "a")
-	if len(events) != 1 || !strings.Contains(events[0].Reason, "exit") {
-		t.Fatalf("routing loop events of a: %+v", events)
-	}
-	raw, _ := json.Marshal(events[0])
-	t.Logf("event: %s", raw)
 }

@@ -17,24 +17,19 @@ var ErrHostLoop = errors.New("the host routed into the GraphNet interface a pack
 type LoopReason uint8
 
 const (
-	// LoopOwnExit: this Agent is the exit of the packet's destination, so it
-	// would write the packet back into the interface the host routed it into.
-	LoopOwnExit LoopReason = iota
 	// LoopAgentTraffic: the packet is one of the Agent's own sockets
 	// underneath, a Link's, the controller connection's, a STUN probe's or an
 	// exit's: same protocol, source port and destination. The host routed the
 	// Agent's own traffic into the interface.
-	LoopAgentTraffic
+	LoopAgentTraffic LoopReason = iota
 )
 
 // LoopReasons are every LoopReason, in order.
-var LoopReasons = [...]LoopReason{LoopOwnExit, LoopAgentTraffic}
+var LoopReasons = [...]LoopReason{LoopAgentTraffic}
 
 // String is the reason's metric label.
 func (r LoopReason) String() string {
 	switch r {
-	case LoopOwnExit:
-		return model.LoopOwnExit
 	case LoopAgentTraffic:
 		return model.LoopAgentTraffic
 	}
@@ -56,8 +51,7 @@ type LoopGuard interface {
 type loopGuard struct{ LoopGuard }
 
 // SetLoopGuard checks every packet from the interface with guard: one of the
-// Agent's own sockets, or one this Agent is the exit of, is dropped rather
-// than forwarded or delivered.
+// Agent's own sockets is dropped rather than forwarded or delivered.
 func (r *Router) SetLoopGuard(guard LoopGuard) {
 	if guard == nil {
 		r.loopGuard.Store(nil)
@@ -79,14 +73,4 @@ func (r *Router) agentTraffic(n *network, raw []byte, destination netip.Addr) er
 		return ErrHostLoop
 	}
 	return nil
-}
-
-// ownExit drops a packet whose exit is this Agent; without a guard the
-// packet is delivered.
-func (r *Router) ownExit(n *network) bool {
-	if guard := r.loopGuard.Load(); guard != nil {
-		guard.Dropped(n.id, LoopOwnExit)
-		return true
-	}
-	return false
 }

@@ -282,3 +282,73 @@ func TestRegistryHoldsSocketsWhileOpen(t *testing.T) {
 		t.Fatal("a tuple both holders removed is kept")
 	}
 }
+
+// A dial holds its socket from before it connects: the listener already
+// finds it held when it accepts, as the first SYN was sent from it. A
+// connect that fails leaves nothing held, and a dial from a given address
+// on a port the host picks is held by the port it got.
+func TestRegistryHoldsADialBeforeItConnects(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	server := netip.MustParseAddrPort(listener.Addr().String())
+	registry := NewRegistry()
+	ctx := With(context.Background(), Hooks{Registry: registry})
+	heldAtAccept := make(chan bool, 4)
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			client := c.RemoteAddr().(*net.TCPAddr)
+			heldAtAccept <- registry.Has(Tuple{TCP, uint16(client.Port), server})
+			c.Close()
+		}
+	}()
+	for _, local := range []net.Addr{nil, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}} {
+		conn, err := Dial(ctx, Dialer{Timeout: time.Second, LocalAddr: local}, "tcp4", server.String())
+		if err != nil {
+			t.Fatalf("from %v: %v", local, err)
+		}
+		if !<-heldAtAccept {
+			t.Fatalf("from %v: the socket was not held when the listener accepted it", local)
+		}
+		port := uint16(conn.LocalAddr().(*net.TCPAddr).Port)
+		if !registry.Has(Tuple{TCP, port, server}) || registry.Len() != 1 {
+			t.Fatalf("from %v: registry holds %d, not the socket's port %d", local, registry.Len(), port)
+		}
+		conn.Close()
+		if registry.Len() != 0 {
+			t.Fatalf("from %v: registry holds %d after the socket closed", local, registry.Len())
+		}
+	}
+	// A refused connect is removed with its socket.
+	refused, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := refused.Addr().String()
+	refused.Close()
+	if _, err := Dial(ctx, Dialer{Timeout: time.Second}, "tcp4", address); err == nil {
+		t.Fatal("a dial to a closed port connected")
+	}
+	if registry.Len() != 0 {
+		t.Fatalf("registry holds %d after a refused connect", registry.Len())
+	}
+	// UDP alike.
+	udp, err := Dial(ctx, Dialer{}, "udp4", "127.0.0.1:9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(udp.LocalAddr().(*net.UDPAddr).Port)
+	if !registry.Has(Tuple{UDP, port, netip.MustParseAddrPort("127.0.0.1:9")}) || registry.Len() != 1 {
+		t.Fatalf("the UDP socket is not held: %d", registry.Len())
+	}
+	udp.Close()
+	if registry.Len() != 0 {
+		t.Fatalf("registry holds %d after the UDP socket closed", registry.Len())
+	}
+}

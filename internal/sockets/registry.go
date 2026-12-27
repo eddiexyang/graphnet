@@ -23,8 +23,8 @@ type Tuple struct {
 }
 
 // Registry holds the tuples of the sockets the Agent has open underneath:
-// each one is added when its socket connects or starts to send to a peer,
-// and removed when it closes or stops.
+// each one is added before its socket connects or starts to send to a peer,
+// and removed when its connect failed, or it closes or stops.
 type Registry struct {
 	mu     sync.Mutex
 	counts map[Tuple]int

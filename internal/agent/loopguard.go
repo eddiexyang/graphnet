@@ -19,8 +19,6 @@ const loopQuiet = 30 * time.Second
 
 // loopEvents are the event texts of each forwarding.LoopReason.
 var loopEvents = [...]string{
-	forwarding.LoopOwnExit: "the host routed into this network's interface packets that this Agent is the exit for, so they would come back to it: they are dropped. " +
-		"The host must not route the prefixes this Agent advertises into its own interface",
 	forwarding.LoopAgentTraffic: "the host routed the Agent's own traffic into this network's interface: it is dropped. " +
 		"The host's routing must keep the sockets marked with --fwmark, or bound with --bind-interface, out of the interface",
 }

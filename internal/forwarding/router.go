@@ -366,9 +366,6 @@ func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*pack
 		return nil, "", err
 	}
 	if destination.id == n.self.ID {
-		if r.ownExit(n) {
-			return nil, "", ErrHostLoop
-		}
 		return nil, "", r.deliver(ctx, n.id, raw)
 	}
 	nextHop, ok := n.next(destination.id, flow)

@@ -76,12 +76,15 @@ func Resolver(ctx context.Context) *net.Resolver {
 	}
 	control, registry := Control(ctx, nil), From(ctx).Registry
 	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-		d := net.Dialer{Control: control}
+		pending := newEarly(registry)
+		d := net.Dialer{}
+		d.Control, d.LocalAddr = pending.wrap(control, nil)
 		conn, err := d.DialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
+		if pending == nil || err != nil {
+			pending.done(nil, err)
+			return conn, err
 		}
-		return hold(registry, conn), nil
+		return pending.done(conn, nil), nil
 	}}
 }
 
@@ -110,10 +113,11 @@ func (d Dialer) DialContext(ctx context.Context, network, address string) (net.C
 	return Dial(ctx, d, network, address)
 }
 
-// host is the net.Dialer of d under ctx.
-func (d Dialer) host(ctx context.Context) *net.Dialer {
-	control := Control(ctx, d.Control)
-	return &net.Dialer{Timeout: d.Timeout, KeepAlive: d.KeepAlive, LocalAddr: d.LocalAddr, Control: control, Resolver: Resolver(ctx)}
+// host is the net.Dialer of d under ctx; with pending, each socket it
+// opens is added to a Registry before it connects.
+func (d Dialer) host(ctx context.Context, pending *early) *net.Dialer {
+	control, local := pending.wrap(Control(ctx, d.Control), d.LocalAddr)
+	return &net.Dialer{Timeout: d.Timeout, KeepAlive: d.KeepAlive, LocalAddr: local, Control: control, Resolver: Resolver(ctx)}
 }
 
 // NetworkDial connects to a TCP address through a network GraphNet runs,
@@ -131,21 +135,27 @@ func WithNetwork(ctx context.Context, dial NetworkDial) context.Context {
 // Dial connects with dialer's options plus the hooks of ctx. With a Lookup
 // hook, a host name is resolved by it and each address is tried in turn;
 // otherwise the resolver of ctx resolves it. A context from WithNetwork
-// dials each address through that network. With a Registry hook, the
-// connected socket is held in it until it closes.
+// dials each address through that network. With a Registry hook, each
+// socket is held in it from before it connects until it closes, or its
+// connect failed.
 func Dial(ctx context.Context, dialer Dialer, network, address string) (net.Conn, error) {
 	if through, _ := ctx.Value(networkKey{}).(NetworkDial); through != nil {
 		return dialNetwork(ctx, dialer, network, address, through)
 	}
-	conn, err := dialHost(ctx, dialer, network, address)
+	pending := newEarly(From(ctx).Registry)
+	conn, err := dialHost(ctx, dialer, network, address, pending)
 	if err != nil {
+		pending.done(nil, err)
 		return nil, err
 	}
-	return hold(From(ctx).Registry, conn), nil
+	if pending == nil {
+		return conn, nil
+	}
+	return pending.done(conn, nil), nil
 }
 
-func dialHost(ctx context.Context, dialer Dialer, network, address string) (net.Conn, error) {
-	d := dialer.host(ctx)
+func dialHost(ctx context.Context, dialer Dialer, network, address string, pending *early) (net.Conn, error) {
+	d := dialer.host(ctx, pending)
 	lookup := From(ctx).Lookup
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || lookup == nil {

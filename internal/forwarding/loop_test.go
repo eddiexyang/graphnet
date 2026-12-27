@@ -54,9 +54,9 @@ func portsv4(protocol uint8, src string, sport uint16, dst string, dport uint16)
 	return b
 }
 
-// A packet the host routed into the interface that this Agent is the exit
-// for, or that is one of the Agent's own sockets', same protocol, source port
-// and destination address and port, is dropped and counted by its reason;
+// A packet the host routed into the interface that is one of the Agent's own
+// sockets', same protocol, source port and destination address and port, is
+// dropped and counted; a packet this Agent is the exit for is delivered, as
 // any other packet to the same address is forwarded, and without a guard
 // nothing is dropped.
 func TestLoopGuardDropsHostRoutedLoops(t *testing.T) {
@@ -107,18 +107,19 @@ func TestLoopGuardDropsHostRoutedLoops(t *testing.T) {
 
 	guard := &loopRecorder{sockets: map[socketTuple]bool{link: true, stun: true}, dropped: map[forwarding.LoopReason]int{}}
 	c.SetLoopGuard(guard)
+	// This Agent is the exit: the packet is delivered, not dropped.
 	delivered = 0
-	if err := c.FromTunnel(ctx, n.ID, ipv4(self, "192.168.10.7")); !errors.Is(err, forwarding.ErrHostLoop) || delivered != 0 {
+	if err := c.FromTunnel(ctx, n.ID, ipv4(self, "192.168.10.7")); err != nil || delivered != 1 {
 		t.Fatalf("own exit: %v, delivered %d", err, delivered)
 	}
-	if err := c.FromTunnelBatch(ctx, n.ID, [][]byte{ipv4(self, "192.168.10.8"), ipv4(self, "192.168.10.9")}); !errors.Is(err, forwarding.ErrHostLoop) || delivered != 0 {
+	if err := c.FromTunnelBatch(ctx, n.ID, [][]byte{ipv4(self, "192.168.10.8"), ipv4(self, "192.168.10.9")}); err != nil || delivered != 3 {
 		t.Fatalf("own exit in a batch: %v, delivered %d", err, delivered)
 	}
-	if err := c.TCPIngress(n.ID, tcpv4(self, "192.168.10.7")); !errors.Is(err, forwarding.ErrHostLoop) {
+	if err := c.TCPIngress(n.ID, tcpv4(self, "192.168.10.7")); err != nil {
 		t.Fatalf("own exit, TCP: %v", err)
 	}
-	if guard.dropped[forwarding.LoopOwnExit] != 4 || guard.network != n.ID {
-		t.Fatalf("own exit counted %v in %s", guard.dropped, guard.network)
+	if len(guard.dropped) != 0 {
+		t.Fatalf("own exit counted as a loop: %v", guard.dropped)
 	}
 
 	// A packet of the Agent's own socket is dropped before an exit, here
@@ -137,8 +138,8 @@ func TestLoopGuardDropsHostRoutedLoops(t *testing.T) {
 	if err := c.FromTunnel(ctx, n.ID, portsv4(6, "198.51.100.3", link.local, "203.0.113.9", link.remote.Port())); !errors.Is(err, forwarding.ErrHostLoop) {
 		t.Fatalf("agent traffic from an underlay source: %v", err)
 	}
-	if guard.dropped[forwarding.LoopAgentTraffic] != 4 {
-		t.Fatalf("agent traffic counted %v", guard.dropped)
+	if guard.dropped[forwarding.LoopAgentTraffic] != 4 || guard.network != n.ID {
+		t.Fatalf("agent traffic counted %v in %s", guard.dropped, guard.network)
 	}
 	// The same address on another port, from another port, of the other
 	// protocol, without ports, or another address: none is the Agent's.
@@ -160,10 +161,10 @@ func TestLoopGuardDropsHostRoutedLoops(t *testing.T) {
 	if err := c.TCPIngress(n.ID, portsv4(6, self, link.local, "203.0.113.9", 22)); err != nil {
 		t.Fatalf("other port of a Link peer, TCP: %v", err)
 	}
-	if guard.dropped[forwarding.LoopOwnExit] != 4 || guard.dropped[forwarding.LoopAgentTraffic] != 4 {
+	if len(guard.dropped) != 1 || guard.dropped[forwarding.LoopAgentTraffic] != 4 {
 		t.Fatalf("forwarded packets counted as loops: %v", guard.dropped)
 	}
-	if forwarding.LoopOwnExit.String() != model.LoopOwnExit || forwarding.LoopAgentTraffic.String() != model.LoopAgentTraffic {
+	if forwarding.LoopAgentTraffic.String() != model.LoopAgentTraffic || len(forwarding.LoopReasons) != 1 {
 		t.Fatal("loop reasons do not name their metric labels")
 	}
 }

@@ -14,8 +14,8 @@ import (
 )
 
 // A network that starts to loop records one event, however many packets it
-// drops, and records one again only after a quiet period; each network and
-// reason counts on its own, and configured networks report zeros.
+// drops, and records one again only after a quiet period; each network
+// counts on its own, and configured networks report zeros.
 func TestLoopGuardCountsAndRecordsOnce(t *testing.T) {
 	var mu sync.Mutex
 	var events []model.AgentEvent
@@ -24,17 +24,17 @@ func TestLoopGuardCountsAndRecordsOnce(t *testing.T) {
 	for range 1000 {
 		g.Dropped(network, forwarding.LoopAgentTraffic)
 	}
-	g.Dropped(network, forwarding.LoopOwnExit)
+	g.Dropped(other, forwarding.LoopAgentTraffic)
 	if len(events) != 2 {
 		t.Fatalf("%d events for two loops starting", len(events))
 	}
-	for _, e := range events {
-		if e.Kind != model.EventRoutingLoop || e.NetworkID != network || !strings.Contains(e.Reason, "dropped") {
+	for i, e := range events {
+		if e.Kind != model.EventRoutingLoop || e.NetworkID != []model.ID{network, other}[i] || !strings.Contains(e.Reason, "dropped") {
 			t.Fatalf("event %+v", e)
 		}
-	}
-	if !strings.Contains(events[0].Reason, "--fwmark") || !strings.Contains(events[1].Reason, "exit") {
-		t.Fatalf("event texts do not say what happened: %q, %q", events[0].Reason, events[1].Reason)
+		if !strings.Contains(e.Reason, "--fwmark") {
+			t.Fatalf("event text does not say what happened: %q", e.Reason)
+		}
 	}
 	// The controller refuses a report with a longer event reason.
 	for _, e := range events {
@@ -52,10 +52,8 @@ func TestLoopGuardCountsAndRecordsOnce(t *testing.T) {
 	counters := map[string]uint64{}
 	g.counters(counters, []model.NetworkConfig{{ID: network}, {ID: other}})
 	want := map[string]uint64{
-		"loop_dropped_packets/" + string(network) + "/agent_traffic_routed_into_tun":      1001,
-		"loop_dropped_packets/" + string(network) + "/tun_packet_routed_back_to_own_exit": 1,
-		"loop_dropped_packets/" + string(other) + "/agent_traffic_routed_into_tun":        0,
-		"loop_dropped_packets/" + string(other) + "/tun_packet_routed_back_to_own_exit":   0,
+		"loop_dropped_packets/" + string(network) + "/agent_traffic_routed_into_tun": 1001,
+		"loop_dropped_packets/" + string(other) + "/agent_traffic_routed_into_tun":   1,
 	}
 	if len(counters) != len(want) {
 		t.Fatalf("counters %v", counters)
