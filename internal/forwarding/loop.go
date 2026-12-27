@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/netip"
 
+	"github.com/eddiexyang/graphnet/internal/ippkt"
 	"github.com/eddiexyang/graphnet/internal/model"
 )
 
@@ -19,9 +20,10 @@ const (
 	// LoopOwnExit: this Agent is the exit of the packet's destination, so it
 	// would write the packet back into the interface the host routed it into.
 	LoopOwnExit LoopReason = iota
-	// LoopAgentTraffic: the packet goes to an address the Agent itself
-	// sends to underneath: a Link peer, a controller or a STUN server. The
-	// host routed the Agent's own traffic into the interface.
+	// LoopAgentTraffic: the packet is one of the Agent's own sockets
+	// underneath, a Link's, the controller connection's, a STUN probe's or an
+	// exit's: same protocol, source port and destination. The host routed the
+	// Agent's own traffic into the interface.
 	LoopAgentTraffic
 )
 
@@ -40,19 +42,22 @@ func (r LoopReason) String() string {
 }
 
 // LoopGuard drops the packets read from a GraphNet interface that would
-// loop. Whoever reads the interface gives each Router the same one.
+// loop. Whoever reads the interface gives each Router the same one; there is
+// one only while the Agent's sockets are kept out of the interface, by a mark
+// or a bound interface.
 type LoopGuard interface {
-	// Underlay reports whether the Agent itself sends to ip underneath.
-	Underlay(ip netip.Addr) bool
+	// Agent reports whether one of the Agent's own sockets sends packets of
+	// protocol from local port to remote underneath.
+	Agent(protocol uint8, local uint16, remote netip.AddrPort) bool
 	// Dropped counts one packet of network dropped for reason.
 	Dropped(network model.ID, reason LoopReason)
 }
 
 type loopGuard struct{ LoopGuard }
 
-// SetLoopGuard checks every packet from the interface with guard: one to an
-// underlay address of the Agent, or one this Agent is the exit of, is
-// dropped rather than forwarded or delivered.
+// SetLoopGuard checks every packet from the interface with guard: one of the
+// Agent's own sockets, or one this Agent is the exit of, is dropped rather
+// than forwarded or delivered.
 func (r *Router) SetLoopGuard(guard LoopGuard) {
 	if guard == nil {
 		r.loopGuard.Store(nil)
@@ -61,9 +66,15 @@ func (r *Router) SetLoopGuard(guard LoopGuard) {
 	r.loopGuard.Store(&loopGuard{guard})
 }
 
-// agentTraffic drops a packet to an underlay address of the Agent.
-func (r *Router) agentTraffic(n *network, destination netip.Addr) error {
-	if guard := r.loopGuard.Load(); guard != nil && guard.Underlay(destination) {
+// agentTraffic drops a packet of one of the Agent's own sockets; without a
+// guard no packet is checked.
+func (r *Router) agentTraffic(n *network, raw []byte, destination netip.Addr) error {
+	guard := r.loopGuard.Load()
+	if guard == nil {
+		return nil
+	}
+	protocol, source, port, ok := ippkt.Ports(raw)
+	if ok && guard.Agent(protocol, source, netip.AddrPortFrom(destination, port)) {
 		guard.Dropped(n.id, LoopAgentTraffic)
 		return ErrHostLoop
 	}

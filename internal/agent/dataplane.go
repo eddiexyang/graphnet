@@ -23,6 +23,7 @@ import (
 	"github.com/eddiexyang/graphnet/internal/linkstate"
 	"github.com/eddiexyang/graphnet/internal/model"
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/sockets"
 	"github.com/eddiexyang/graphnet/internal/tunnel"
 	"github.com/eddiexyang/graphnet/internal/wire"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -107,17 +108,12 @@ func NewDataPlane(parent context.Context, identity ed25519.PrivateKey, options D
 	runtime.linkState = runtime.newLinkState()
 	runtime.sessions.init()
 	if !options.Embedded {
-		runtime.loop = newLoopGuard(runtime.events.Add)
-		runtime.wg.Add(1)
-		go func() {
-			defer runtime.wg.Done()
-			runtime.loop.run(ctx, func() []model.LinkStatus {
-				if state := runtime.state.Load(); state != nil {
-					return state.edges.Report()
-				}
-				return nil
-			})
-		}()
+		// Only sockets kept out of the interfaces, by a mark or a bound
+		// interface, hold their tuples: then a packet of one in the
+		// interfaces is a loop.
+		if owned := sockets.From(ctx).Registry; owned != nil {
+			runtime.loop = newLoopGuard(owned, runtime.events.Add)
+		}
 	}
 	runtime.wg.Add(3)
 	go runtime.rerouteLoop()
@@ -340,9 +336,6 @@ func (r *DataPlane) applyLocked(ctx context.Context, snapshot model.Snapshot) er
 	if newManager {
 		r.rebuildEdges = false
 	}
-	if r.loop != nil {
-		r.loop.refreshSoon()
-	}
 	if previous != nil {
 		r.retimeSessions(previous, next)
 	}
@@ -456,13 +449,9 @@ func (r *DataPlane) Report() []model.LinkStatus {
 	return links
 }
 
-// recordEdgeEvent keeps an event of a Link; one that brings a Link up or
-// down changes the peers the loop guard knows.
+// recordEdgeEvent keeps an event of a Link.
 func (r *DataPlane) recordEdgeEvent(e model.AgentEvent) {
 	r.events.Add(e)
-	if r.loop != nil && (e.Kind == model.EventLinkUp || e.Kind == model.EventLinkDown) {
-		r.loop.refreshSoon()
-	}
 }
 
 // Events returns this Agent's kept events numbered after seq.

@@ -39,7 +39,7 @@ func (r *Router) tcpIngress(networkID model.ID, raw []byte, segmentSize int) err
 	if err != nil {
 		return err
 	}
-	if err := r.agentTraffic(n, info.Destination); err != nil {
+	if err := r.agentTraffic(n, raw, info.Destination); err != nil {
 		return err
 	}
 	if !n.admits(n.byAddress[n.self.Address], info.Source) {

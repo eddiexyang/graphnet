@@ -172,7 +172,7 @@ func runAgentContext(parent context.Context, args []string) error {
 		// Once registered, ignore any residual one-time token left in the environment.
 		token = ""
 	}
-	client, err = agentcontrolsync.NewClient(cache, runtime, agentcontrolsync.Options{Updater: updater, Server: *server, ServerTransport: *serverTransport, Name: *name, EnrollmentToken: token, Roots: roots, GatewayRoots: gatewayRoots, Version: version, ControllerAddress: runtime.ControllerAddress})
+	client, err = agentcontrolsync.NewClient(cache, runtime, agentcontrolsync.Options{Updater: updater, Server: *server, ServerTransport: *serverTransport, Name: *name, EnrollmentToken: token, Roots: roots, GatewayRoots: gatewayRoots, Version: version})
 	if err != nil {
 		return err
 	}
@@ -345,7 +345,10 @@ func runAgentGenkey(args []string) error {
 // underlayHooks are the socket hooks of an underlay policy's control, if it
 // has one. Every socket of the Agent, to peers, the controller, STUN and DNS
 // servers and an exit's destinations, takes the policy's mark or interface:
-// the host's routing rules keep them out of the GraphNet interfaces.
+// the host's routing rules keep them out of the GraphNet interfaces. Each
+// one is held in a Registry while open, so that a packet of one read from a
+// GraphNet interface is dropped as a loop. Without a policy there is no
+// Registry, and no packet is checked.
 // net.DefaultResolver opens its DNS sockets without the hook, so names are
 // resolved by the Go resolver, whose DNS sockets take it. Without a policy,
 // the Agent resolves names with net.DefaultResolver.
@@ -353,5 +356,5 @@ func underlayHooks(control func(network, address string, c syscall.RawConn) erro
 	if control == nil {
 		return sockets.Hooks{}, false
 	}
-	return sockets.Hooks{Control: control, GoResolver: true}, true
+	return sockets.Hooks{Control: control, GoResolver: true, Registry: sockets.NewRegistry()}, true
 }

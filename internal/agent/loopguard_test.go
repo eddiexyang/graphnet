@@ -1,7 +1,7 @@
 package agent
 
 import (
-	"context"
+	"crypto/ed25519"
 	"net/netip"
 	"strings"
 	"sync"
@@ -10,6 +10,7 @@ import (
 
 	"github.com/eddiexyang/graphnet/internal/forwarding"
 	"github.com/eddiexyang/graphnet/internal/model"
+	"github.com/eddiexyang/graphnet/internal/sockets"
 )
 
 // A network that starts to loop records one event, however many packets it
@@ -18,7 +19,7 @@ import (
 func TestLoopGuardCountsAndRecordsOnce(t *testing.T) {
 	var mu sync.Mutex
 	var events []model.AgentEvent
-	g := newLoopGuard(func(e model.AgentEvent) { mu.Lock(); events = append(events, e); mu.Unlock() })
+	g := newLoopGuard(sockets.NewRegistry(), func(e model.AgentEvent) { mu.Lock(); events = append(events, e); mu.Unlock() })
 	network, other := model.ID("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"), model.ID("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2")
 	for range 1000 {
 		g.Dropped(network, forwarding.LoopAgentTraffic)
@@ -34,6 +35,12 @@ func TestLoopGuardCountsAndRecordsOnce(t *testing.T) {
 	}
 	if !strings.Contains(events[0].Reason, "--fwmark") || !strings.Contains(events[1].Reason, "exit") {
 		t.Fatalf("event texts do not say what happened: %q, %q", events[0].Reason, events[1].Reason)
+	}
+	// The controller refuses a report with a longer event reason.
+	for _, e := range events {
+		if len(e.Reason) > 256 {
+			t.Fatalf("event reason of %d bytes, past the controller's 256: %q", len(e.Reason), e.Reason)
+		}
 	}
 	// After a quiet period the loop starting again is a new event.
 	value, _ := g.counts.Load(loopKey{network, forwarding.LoopAgentTraffic})
@@ -63,32 +70,51 @@ func TestLoopGuardCountsAndRecordsOnce(t *testing.T) {
 	}
 }
 
-// The underlay addresses are the Links' peers, the controllers dialed and
-// the STUN servers probed, each kept to its bound.
-func TestLoopGuardUnderlayAddresses(t *testing.T) {
-	g := newLoopGuard(func(model.AgentEvent) {})
-	links := []model.LinkStatus{{Remote: "198.51.100.1:24752"}, {Remote: "[2001:db8::1]:24752"}, {Remote: "198.51.100.1:443"}, {Remote: "not an address"}}
-	g.controller(netip.MustParseAddr("::ffff:192.0.2.10"))
-	for i := range recentSTUN + 1 {
-		g.stunServer(netip.AddrFrom4([4]byte{203, 0, 113, byte(i)}))
+// The guard exists only when the Agent's sockets are kept out of its
+// interfaces, which puts a Registry in their hooks; it then matches exactly
+// the tuples the Registry holds.
+func TestLoopGuardOnlyWithASocketPolicy(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	seed[0] = 7
+	plain, err := NewDataPlane(t.Context(), ed25519.NewKeyFromSeed(seed), DataPlaneOptions{BindHost: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	runCtx, stop := context.WithCancel(t.Context())
-	go func() { g.run(runCtx, func() []model.LinkStatus { return links }); close(done) }()
-	deadline := time.Now().Add(5 * time.Second)
-	for !g.Underlay(netip.MustParseAddr("198.51.100.1")) && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	defer plain.Close()
+	if plain.loop != nil {
+		t.Fatal("a loop guard without --fwmark or --bind-interface")
 	}
-	stop()
-	<-done
-	for _, ip := range []string{"198.51.100.1", "2001:db8::1", "192.0.2.10", "::ffff:192.0.2.10", "203.0.113.1", "203.0.113.32"} {
-		if !g.Underlay(netip.MustParseAddr(ip)) {
-			t.Errorf("%s is not an underlay address: %v", ip, g.underlayAddresses())
+	registry := sockets.NewRegistry()
+	ctx := sockets.With(t.Context(), sockets.Hooks{Registry: registry})
+	marked, err := NewDataPlane(ctx, ed25519.NewKeyFromSeed(seed), DataPlaneOptions{BindHost: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer marked.Close()
+	if marked.loop == nil {
+		t.Fatal("no loop guard with a socket policy")
+	}
+	peer := netip.MustParseAddrPort("198.51.100.1:24752")
+	remove := registry.Add(sockets.Tuple{Protocol: sockets.TCP, Local: 40000, Remote: peer})
+	if !marked.loop.Agent(sockets.TCP, 40000, peer) {
+		t.Fatal("a held socket is not the Agent's")
+	}
+	for _, other := range []struct {
+		protocol uint8
+		local    uint16
+		remote   netip.AddrPort
+	}{
+		{sockets.UDP, 40000, peer},
+		{sockets.TCP, 40001, peer},
+		{sockets.TCP, 40000, netip.MustParseAddrPort("198.51.100.1:22")},
+		{sockets.TCP, 40000, netip.MustParseAddrPort("198.51.100.2:24752")},
+	} {
+		if marked.loop.Agent(other.protocol, other.local, other.remote) {
+			t.Fatalf("%+v is not a socket of the Agent", other)
 		}
 	}
-	for _, ip := range []string{"203.0.113.0", "198.51.100.2", "100.96.0.1"} {
-		if g.Underlay(netip.MustParseAddr(ip)) {
-			t.Errorf("%s is an underlay address", ip)
-		}
+	remove()
+	if marked.loop.Agent(sockets.TCP, 40000, peer) {
+		t.Fatal("a closed socket is still the Agent's")
 	}
 }

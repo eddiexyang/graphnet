@@ -21,6 +21,9 @@ type Hooks struct {
 	// resolver, whose sockets to DNS servers take Control like every other
 	// socket. Without it, net.DefaultResolver resolves them.
 	GoResolver bool
+	// Registry, when set, holds every socket made under these hooks that
+	// connects to a peer, from its connect to its close.
+	Registry *Registry
 }
 
 type hooksKey struct{}
@@ -36,28 +39,14 @@ func From(ctx context.Context) Hooks {
 	return hooks
 }
 
-type observerKey struct{}
-
-// WithDialObserver returns a context whose dials report each host address
-// they connect a socket to, before connecting it.
-func WithDialObserver(ctx context.Context, observe func(netip.AddrPort)) context.Context {
-	if observe == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, observerKey{}, observe)
-}
-
-// Carry returns dst with the hooks and the dial observer of src, for a dial
-// that runs under another context than the one it is made for.
+// Carry returns dst with the hooks of src, for a dial that runs under
+// another context than the one it is made for.
 func Carry(dst, src context.Context) context.Context {
 	if src == nil {
 		return dst
 	}
 	if hooks, ok := src.Value(hooksKey{}).(Hooks); ok {
 		dst = With(dst, hooks)
-	}
-	if observe, ok := src.Value(observerKey{}).(func(netip.AddrPort)); ok {
-		dst = WithDialObserver(dst, observe)
 	}
 	return dst
 }
@@ -85,10 +74,14 @@ func Resolver(ctx context.Context) *net.Resolver {
 	if !From(ctx).GoResolver {
 		return net.DefaultResolver
 	}
-	control := Control(ctx, nil)
+	control, registry := Control(ctx, nil), From(ctx).Registry
 	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 		d := net.Dialer{Control: control}
-		return d.DialContext(ctx, network, address)
+		conn, err := d.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return hold(registry, conn), nil
 	}}
 }
 
@@ -120,18 +113,6 @@ func (d Dialer) DialContext(ctx context.Context, network, address string) (net.C
 // host is the net.Dialer of d under ctx.
 func (d Dialer) host(ctx context.Context) *net.Dialer {
 	control := Control(ctx, d.Control)
-	if observe, ok := ctx.Value(observerKey{}).(func(netip.AddrPort)); ok {
-		inner := control
-		control = func(network, address string, c syscall.RawConn) error {
-			if remote, err := netip.ParseAddrPort(address); err == nil {
-				observe(netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port()))
-			}
-			if inner == nil {
-				return nil
-			}
-			return inner(network, address, c)
-		}
-	}
 	return &net.Dialer{Timeout: d.Timeout, KeepAlive: d.KeepAlive, LocalAddr: d.LocalAddr, Control: control, Resolver: Resolver(ctx)}
 }
 
@@ -150,11 +131,20 @@ func WithNetwork(ctx context.Context, dial NetworkDial) context.Context {
 // Dial connects with dialer's options plus the hooks of ctx. With a Lookup
 // hook, a host name is resolved by it and each address is tried in turn;
 // otherwise the resolver of ctx resolves it. A context from WithNetwork
-// dials each address through that network.
+// dials each address through that network. With a Registry hook, the
+// connected socket is held in it until it closes.
 func Dial(ctx context.Context, dialer Dialer, network, address string) (net.Conn, error) {
 	if through, _ := ctx.Value(networkKey{}).(NetworkDial); through != nil {
 		return dialNetwork(ctx, dialer, network, address, through)
 	}
+	conn, err := dialHost(ctx, dialer, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return hold(From(ctx).Registry, conn), nil
+}
+
+func dialHost(ctx context.Context, dialer Dialer, network, address string) (net.Conn, error) {
 	d := dialer.host(ctx)
 	lookup := From(ctx).Lookup
 	host, port, err := net.SplitHostPort(address)
@@ -190,14 +180,23 @@ func Dial(ctx context.Context, dialer Dialer, network, address string) (net.Conn
 }
 
 // Listen opens a stream listener with GraphNet's socket options control
-// plus the hooks of ctx.
+// plus the hooks of ctx. With a Registry hook, each connection it accepts is
+// held in it until it closes.
 func Listen(ctx context.Context, control func(network, address string, c syscall.RawConn) error, network, address string) (net.Listener, error) {
 	config := net.ListenConfig{Control: Control(ctx, control)}
-	return config.Listen(ctx, network, address)
+	listener, err := config.Listen(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	if registry := From(ctx).Registry; registry != nil {
+		return heldListener{listener, registry}, nil
+	}
+	return listener, nil
 }
 
 // ListenPacket opens a packet socket with GraphNet's socket options control
-// plus the hooks of ctx.
+// plus the hooks of ctx. Its owner holds each peer it sends to in the
+// Registry of ctx, if any.
 func ListenPacket(ctx context.Context, control func(network, address string, c syscall.RawConn) error, network, address string) (net.PacketConn, error) {
 	config := net.ListenConfig{Control: Control(ctx, control)}
 	return config.ListenPacket(ctx, network, address)

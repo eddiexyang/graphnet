@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 
+	"github.com/eddiexyang/graphnet/internal/sockets"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,7 +23,7 @@ func UseKernelTCPBacklog(conn net.Conn) error {
 }
 
 func setTCPWriteBacklog(conn net.Conn, lowWater int) error {
-	tcp, ok := conn.(*net.TCPConn)
+	tcp, ok := sockets.TCPSocket(conn)
 	if !ok {
 		return nil
 	}
@@ -45,7 +46,7 @@ func setTCPWriteBacklog(conn net.Conn, lowWater int) error {
 // TCPReceiveWindow reports a TCP connection's receive buffer, which the
 // kernel tunes as the connection's transfer needs it: SO_RCVBUF.
 func TCPReceiveWindow(conn net.Conn) (int, bool) {
-	tcp, ok := conn.(*net.TCPConn)
+	tcp, ok := sockets.TCPSocket(conn)
 	if !ok {
 		return 0, false
 	}

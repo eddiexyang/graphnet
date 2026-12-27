@@ -95,3 +95,53 @@ func TCPFlowHash(source, destination netip.AddrPort) uint64 {
 	h.Write(tail[:])
 	return h.Sum64()
 }
+
+// Ports returns the protocol and the ports of a TCP or UDP packet, or of the
+// first fragment of one; ok is false for any other packet.
+func Ports(raw []byte) (protocol uint8, source, destination uint16, ok bool) {
+	if len(raw) < 20 {
+		return
+	}
+	var offset int
+	switch raw[0] >> 4 {
+	case 4:
+		offset = int(raw[0]&15) * 4
+		protocol = raw[9]
+		if offset < 20 || binary.BigEndian.Uint16(raw[6:8])&0x1fff != 0 {
+			return 0, 0, 0, false
+		}
+	case 6:
+		if len(raw) < 40 {
+			return
+		}
+		protocol, offset = raw[6], 40
+	walk:
+		for range 16 {
+			switch protocol {
+			case 0, 43, 60, 51:
+				if offset+2 > len(raw) {
+					return 0, 0, 0, false
+				}
+				length := (int(raw[offset+1]) + 1) * 8
+				if protocol == 51 {
+					length = (int(raw[offset+1]) + 2) * 4
+				}
+				protocol, offset = raw[offset], offset+length
+			case 44:
+				// A later fragment carries no ports.
+				if offset+8 > len(raw) || binary.BigEndian.Uint16(raw[offset+2:offset+4])&^7 != 0 {
+					return 0, 0, 0, false
+				}
+				protocol, offset = raw[offset], offset+8
+			default:
+				break walk
+			}
+		}
+	default:
+		return
+	}
+	if protocol != 6 && protocol != 17 || offset+4 > len(raw) {
+		return 0, 0, 0, false
+	}
+	return protocol, binary.BigEndian.Uint16(raw[offset : offset+2]), binary.BigEndian.Uint16(raw[offset+2 : offset+4]), true
+}

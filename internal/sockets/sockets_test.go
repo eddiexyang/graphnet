@@ -132,7 +132,7 @@ func TestGoResolverDialsThroughControl(t *testing.T) {
 	}
 }
 
-func TestResolverAndObserverTakeTheHooks(t *testing.T) {
+func TestResolverAndCarriedDialsTakeTheHooks(t *testing.T) {
 	var controlled []string
 	ctx := With(context.Background(), Hooks{GoResolver: true, Control: func(network, address string, _ syscall.RawConn) error {
 		controlled = append(controlled, network+" "+address)
@@ -167,18 +167,13 @@ func TestResolverAndObserverTakeTheHooks(t *testing.T) {
 			c.Close()
 		}
 	}()
-	var observed []netip.AddrPort
-	observe := func(a netip.AddrPort) { observed = append(observed, a) }
-	carried := Carry(context.Background(), WithDialObserver(ctx, observe))
+	carried := Carry(context.Background(), ctx)
 	controlled = nil
 	conn, err = Dial(carried, Dialer{Timeout: time.Second}, "tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	conn.Close()
-	if len(observed) != 1 || observed[0].String() != listener.Addr().String() {
-		t.Fatalf("observed %v, dialed %s", observed, listener.Addr())
-	}
 	if len(controlled) != 1 {
 		t.Fatalf("carried context lost the Control hook: %v", controlled)
 	}
@@ -189,5 +184,101 @@ func TestResolverAndObserverTakeTheHooks(t *testing.T) {
 	packet.Close()
 	if len(controlled) != 2 || !strings.HasPrefix(controlled[1], "udp4 ") {
 		t.Fatalf("packet socket controls %v", controlled)
+	}
+}
+
+// Under a Registry hook every connected socket, dialed, accepted or the
+// resolver's, holds its tuple, protocol, local port and peer, from its
+// connect to its close; without one nothing is held and the sockets are the
+// kernel's own types.
+func TestRegistryHoldsSocketsWhileOpen(t *testing.T) {
+	plain, err := Listen(context.Background(), nil, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	go func() {
+		for {
+			c, err := plain.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	conn, err := Dial(context.Background(), Dialer{Timeout: time.Second}, "tcp", plain.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := conn.(*net.TCPConn); !ok {
+		t.Fatalf("without a Registry a dial returns %T", conn)
+	}
+	conn.Close()
+
+	registry := NewRegistry()
+	ctx := With(context.Background(), Hooks{Registry: registry, GoResolver: true})
+	listener, err := Listen(ctx, nil, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := listener.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	dialed, err := Dial(Carry(context.Background(), ctx), Dialer{Timeout: time.Second}, "tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := <-accepted
+	tuple := func(c net.Conn) Tuple {
+		local, remote := c.LocalAddr().(*net.TCPAddr), c.RemoteAddr().(*net.TCPAddr)
+		return Tuple{TCP, uint16(local.Port), remote.AddrPort()}
+	}
+	if !registry.Has(tuple(dialed)) || !registry.Has(tuple(server)) || registry.Len() != 2 {
+		t.Fatalf("dialed %v, accepted %v: registry holds %d", tuple(dialed), tuple(server), registry.Len())
+	}
+	if raw, ok := TCPSocket(dialed); !ok || raw == nil {
+		t.Fatalf("no TCP socket in %T", dialed)
+	}
+	// Another port, protocol or peer is not the socket's.
+	other := tuple(dialed)
+	other.Local++
+	if registry.Has(other) || registry.Has(Tuple{UDP, tuple(dialed).Local, tuple(dialed).Remote}) {
+		t.Fatal("a tuple no socket has is held")
+	}
+	dialTuple := tuple(dialed)
+	dialed.Close()
+	dialed.Close()
+	if registry.Has(dialTuple) || registry.Len() != 1 {
+		t.Fatalf("a closed socket is still held: %d", registry.Len())
+	}
+	server.Close()
+	dns, err := Resolver(ctx).Dial(ctx, "udp", "127.0.0.1:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := dns.LocalAddr().(*net.UDPAddr)
+	if !registry.Has(Tuple{UDP, uint16(local.Port), netip.MustParseAddrPort("127.0.0.1:53")}) {
+		t.Fatal("the resolver's socket is not held")
+	}
+	dns.Close()
+	if registry.Len() != 0 {
+		t.Fatalf("registry holds %d after every socket closed", registry.Len())
+	}
+	// Two holders of one tuple keep it until both removed it.
+	tcp := Tuple{TCP, 1, netip.MustParseAddrPort("[::ffff:192.0.2.1]:2")}
+	first, second := registry.Add(tcp), registry.Add(tcp)
+	first()
+	first()
+	if !registry.Has(Tuple{TCP, 1, netip.MustParseAddrPort("192.0.2.1:2")}) {
+		t.Fatal("a tuple another holder keeps was removed")
+	}
+	second()
+	if registry.Len() != 0 {
+		t.Fatal("a tuple both holders removed is kept")
 	}
 }

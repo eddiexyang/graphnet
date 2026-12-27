@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/sockets"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -52,21 +53,26 @@ type UDP struct {
 	wg           sync.WaitGroup
 	stunMu       sync.Mutex
 	stunPending  map[[12]byte]*stunTransaction
+	// registry holds each peer and STUN server the sockets send to, while
+	// they do; nil without one.
+	registry *sockets.Registry
 }
 
 // Datagram is one Link's frames on the UDP socket, received under its own
 // index.
 type Datagram struct {
-	short         uint16
-	mtu           mtuCounter
-	replyControl  []byte
-	batchSend     *udpBatchSend
-	hub           *UDP
-	index         uint32
-	remote        netip.AddrPort // guarded by hub.mu
-	roaming       map[[wire.TagSize]byte]netip.AddrPort
-	roamPending   atomic.Bool
-	init          *initKey
+	short        uint16
+	mtu          mtuCounter
+	replyControl []byte
+	batchSend    *udpBatchSend
+	hub          *UDP
+	index        uint32
+	remote       netip.AddrPort // guarded by hub.mu
+	roaming      map[[wire.TagSize]byte]netip.AddrPort
+	roamPending  atomic.Bool
+	init         *initKey
+	// unhold removes remote from the hub's registry; guarded by hub.mu.
+	unhold        func()
 	incoming      *packetbuf.Queue
 	done          chan struct{}
 	closeOnce     sync.Once
@@ -81,10 +87,20 @@ func ListenUDP(ctx context.Context, address string) (*UDP, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newUDP(listened)
+	return newUDP(listened, sockets.From(ctx).Registry)
 }
 
-func newUDP(sockets []*net.UDPConn) (*UDP, error) {
+// hold adds the tuple of the socket that sends to remote to the registry,
+// and returns what removes it.
+func (h *UDP) hold(remote netip.AddrPort) func() {
+	if h.registry == nil {
+		return func() {}
+	}
+	local := h.socketFor(remote.Addr()).LocalAddr().(*net.UDPAddr)
+	return h.registry.Add(sockets.Tuple{Protocol: sockets.UDP, Local: uint16(local.Port), Remote: remote})
+}
+
+func newUDP(sockets []*net.UDPConn, registry *sockets.Registry) (*UDP, error) {
 	for _, socket := range sockets {
 		// macOS defaults may be smaller than one permitted GraphNet message.
 		if runtime.GOOS == "darwin" {
@@ -97,7 +113,7 @@ func newUDP(sockets []*net.UDPConn) (*UDP, error) {
 			return nil, err
 		}
 	}
-	hub := &UDP{sockets: sockets, peers: map[uint32]*Datagram{}, inits: map[initKey]*Datagram{}, accept: make(chan *Datagram, 64), done: make(chan struct{})}
+	hub := &UDP{sockets: sockets, registry: registry, peers: map[uint32]*Datagram{}, inits: map[initKey]*Datagram{}, accept: make(chan *Datagram, 64), done: make(chan struct{})}
 	hub.batchSockets = make(map[*net.UDPConn]*udpBatchSocket, len(sockets))
 	for _, socket := range sockets {
 		hub.batchSockets[socket] = newUDPBatchSocket(socket)
@@ -139,6 +155,7 @@ func (h *UDP) stop() {
 		defer h.mu.Unlock()
 		for _, peer := range h.peers {
 			peer.closeOnce.Do(func() { close(peer.done); peer.incoming.Close() })
+			peer.unhold()
 		}
 		clear(h.peers)
 		clear(h.short)
@@ -155,7 +172,7 @@ func (h *UDP) newPeerLocked(remote netip.AddrPort, reply []byte) *Datagram {
 		rand.Read(raw[:])
 		index = binary.BigEndian.Uint32(raw[:])
 	}
-	peer := &Datagram{replyControl: reply, hub: h, index: index, remote: remote, incoming: packetbuf.NewQueue(udpQueueSize), done: make(chan struct{})}
+	peer := &Datagram{replyControl: reply, hub: h, index: index, remote: remote, unhold: h.hold(remote), incoming: packetbuf.NewQueue(udpQueueSize), done: make(chan struct{})}
 	peer.lastSeen.Store(time.Now().UnixNano())
 	h.peers[index] = peer
 	h.pending++
@@ -356,6 +373,8 @@ func (d *Datagram) Roamed(tag [wire.TagSize]byte) {
 	d.roamPending.Store(false)
 	// The batch sender is rebuilt for the new address on the next send.
 	d.remote, d.replyControl, d.batchSend = remote, nil, nil
+	d.unhold()
+	d.unhold = d.hub.hold(remote)
 }
 
 // Index is the index the peer addresses this Datagram's frames to.
@@ -436,6 +455,7 @@ func (d *Datagram) closeLocked() {
 	d.closeOnce.Do(func() {
 		close(d.done)
 		d.incoming.Close()
+		d.unhold()
 		if d.hub.peers[d.index] == d {
 			delete(d.hub.peers, d.index)
 			if d.short != 0 {

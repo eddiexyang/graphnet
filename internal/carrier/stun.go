@@ -43,6 +43,8 @@ func (h *UDP) STUNBinding(ctx context.Context, server netip.AddrPort) (netip.Add
 	}
 	h.stunPending[id] = transaction
 	h.stunMu.Unlock()
+	// The server is a peer of the socket while the transaction lasts.
+	defer h.hold(server)()
 	defer func() { h.stunMu.Lock(); delete(h.stunPending, id); h.stunMu.Unlock() }()
 	for attempt := range 7 {
 		select {

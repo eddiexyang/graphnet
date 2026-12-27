@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/eddiexyang/graphnet/internal/packetbuf"
+	"github.com/eddiexyang/graphnet/internal/sockets"
 	"github.com/eddiexyang/graphnet/internal/wire"
 )
 
@@ -65,7 +66,7 @@ var ErrCreditOverrun = errors.New("peer sent past its credit")
 // Links share.
 func NewStream(conn net.Conn, shared bool) *Stream {
 	s := &Stream{negotiated: make(chan struct{}), conn: conn, reader: bufio.NewReaderSize(conn, 64<<10), links: map[uint32]*StreamLink{}, retired: map[uint32]bool{}, accept: make(chan *StreamLink, 16), done: make(chan struct{})}
-	if tcp, ok := conn.(*net.TCPConn); ok {
+	if tcp, ok := sockets.TCPSocket(conn); ok {
 		s.writeBuffers = func(parts net.Buffers) (int64, error) { return parts.WriteTo(tcp) }
 	} else if writer, ok := conn.(buffersWriter); ok {
 		s.writeBuffers = writer.WriteBuffers

@@ -354,7 +354,7 @@ func (r *Router) encapsulate(ctx context.Context, n *network, raw []byte) (*pack
 	}
 	// Before the source: the Agent's own connections keep their underlay
 	// source when the host routes them into the interface.
-	if err := r.agentTraffic(n, info.Destination); err != nil {
+	if err := r.agentTraffic(n, raw, info.Destination); err != nil {
 		return nil, "", err
 	}
 	if info.Source != n.self.Address && !n.admits(n.byAddress[n.self.Address], info.Source) {

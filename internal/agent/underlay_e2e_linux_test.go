@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -641,16 +643,390 @@ func TestUnderlayMarkKeepsAgentTrafficOutOfTUN(t *testing.T) {
 	}
 }
 
-// Without --fwmark, b's own traffic follows its rules into its GraphNet
-// interface. The Agent drops it there as its own traffic, once each: the
-// interface takes a bounded number of packets and the Agent little CPU, and
-// one event says what happened.
-func TestUnderlayLoopGuardDropsAgentTraffic(t *testing.T) {
+// The user traffic the probes send from b: from source ports in
+// ulUserPorts, to other ports of the addresses b's Agent itself sends to
+// underneath, a's (its Link peer) and the hub's (its controller and STUN
+// server), and to the same ports from other source ports.
+const (
+	ulUserPorts = "30000-31999"
+	ulUserTCP   = 30000
+	ulUserUDP   = 31900
+	// ulProbing is how long the probes run: several of the Agent's STUN
+	// rounds, 20 s apart, and many refreshes of whatever it keeps.
+	ulProbing = 60 * time.Second
+)
+
+// serveEcho echoes TCP and UDP on address in ns.
+func serveEcho(t *testing.T, ns netns.NsHandle, address string) {
+	t.Helper()
+	var listener net.Listener
+	var packet net.PacketConn
+	e2eMust(t, e2eInNS(ns, func() (err error) {
+		if listener, err = net.Listen("tcp4", address); err != nil {
+			return err
+		}
+		packet, err = net.ListenPacket("udp4", address)
+		return err
+	}))
+	t.Cleanup(func() { listener.Close(); packet.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(conn, conn); conn.Close() }()
+		}
+	}()
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := packet.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = packet.WriteTo(buf[:n], from)
+		}
+	}()
+}
+
+// ulProbeResult counts the probes of one target.
+type ulProbeResult struct {
+	sent, failed int
+	errors       []string
+	// refused is, for an ICMP echo target, the replies its kernel failed
+	// to allocate while the probes ran (Icmp OutErrors). Linux sends every
+	// ICMP message of a CPU, in every network namespace of the host, from
+	// one socket of that CPU, whose 2 × 64 KiB send buffer anything else on
+	// the host may hold full: then each echo answered on that CPU fails with
+	// EAGAIN, before any packet leaves. Measured on this host: one CPU's
+	// socket stayed full, so that ping on lo in an empty namespace pinned to
+	// that CPU lost 100 of 100 and on the others none. Such an echo is lost
+	// by the host, not by GraphNet.
+	refused uint64
+}
+
+// icmpOutErrors reads the ICMP messages the kernel of ns failed to send.
+func icmpOutErrors(t *testing.T, ns netns.NsHandle) uint64 {
+	t.Helper()
+	var raw []byte
+	e2eMust(t, e2eInNS(ns, func() (err error) {
+		raw, err = os.ReadFile("/proc/thread-self/net/snmp")
+		return err
+	}))
+	var names []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "Icmp:" {
+			continue
+		}
+		if names == nil {
+			names = fields
+			continue
+		}
+		for i, name := range names {
+			if name == "OutErrors" && i < len(fields) {
+				n, err := strconv.ParseUint(fields[i], 10, 64)
+				e2eMust(t, err)
+				return n
+			}
+		}
+	}
+	t.Fatal("no Icmp OutErrors in /proc/net/snmp")
+	return 0
+}
+
+// probeUserTraffic sends from node n, for d, every 200 ms to each target:
+// a TCP echo on port 22 of a and of the hub, a TCP connection to the
+// controller's port 8443 and to a's Link port, a UDP echo on a's port 7, a
+// STUN binding request to the hub's STUN server, and an ICMP echo to a and
+// to the hub. Each probe tries once, within two seconds.
+func (l *underlayLab) probeUserTraffic(t *testing.T, n string, d time.Duration) map[string]*ulProbeResult {
+	t.Helper()
+	type target struct {
+		name  string
+		probe func(attempt int) error
+	}
+	tcp := func(index int, address string, echo bool) func(int) error {
+		return func(attempt int) error {
+			var conn net.Conn
+			err := e2eInNS(l.ns[n], func() (err error) {
+				d := net.Dialer{Timeout: 2 * time.Second, LocalAddr: &net.TCPAddr{Port: ulUserTCP + index*400 + attempt%400}, Control: e2eSockopts(false)}
+				conn, err = d.Dial("tcp4", address)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			if !echo {
+				return nil
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			want := []byte(fmt.Sprintf("probe %d", attempt))
+			if _, err := conn.Write(want); err != nil {
+				return err
+			}
+			got := make([]byte, len(want))
+			if _, err := io.ReadFull(conn, got); err != nil {
+				return err
+			}
+			if string(got) != string(want) {
+				return fmt.Errorf("echo %q, sent %q", got, want)
+			}
+			return nil
+		}
+	}
+	udp := func(index int, address string, stun bool) func(int) error {
+		var conn *net.UDPConn
+		e2eMust(t, e2eInNS(l.ns[n], func() (err error) {
+			conn, err = net.ListenUDP("udp4", &net.UDPAddr{Port: ulUserUDP + index})
+			return err
+		}))
+		t.Cleanup(func() { conn.Close() })
+		remote := net.UDPAddrFromAddrPort(netip.MustParseAddrPort(address))
+		return func(attempt int) error {
+			request := []byte(fmt.Sprintf("probe %d", attempt))
+			if stun {
+				request = make([]byte, 20)
+				binary.BigEndian.PutUint16(request[0:2], 0x0001)
+				binary.BigEndian.PutUint32(request[4:8], 0x2112a442)
+				binary.BigEndian.PutUint64(request[8:16], uint64(attempt))
+			}
+			if _, err := conn.WriteToUDP(request, remote); err != nil {
+				return err
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, 1500)
+			for {
+				size, _, err := conn.ReadFromUDP(buf)
+				if err != nil {
+					return err
+				}
+				if stun && size >= 20 && binary.BigEndian.Uint16(buf[0:2]) == 0x0101 && string(buf[8:20]) == string(request[8:20]) {
+					return nil
+				}
+				if !stun && string(buf[:size]) == string(request) {
+					return nil
+				}
+			}
+		}
+	}
+	icmp := func(address string) func(int) error {
+		return func(int) error {
+			if !l.ping(n, address) {
+				return fmt.Errorf("no echo reply from %s", address)
+			}
+			return nil
+		}
+	}
+	targets := []target{
+		{"tcp a:22 echo", tcp(0, e2eV4["a"]+":22", true)},
+		{"tcp hub:22 echo", tcp(1, e2eCtl+":22", true)},
+		{"tcp controller:8443", tcp(2, e2eCtl+":8443", false)},
+		{fmt.Sprintf("tcp a:%d (Link port)", e2ePort), tcp(3, fmt.Sprintf("%s:%d", e2eV4["a"], e2ePort), false)},
+		{"udp a:7 echo", udp(0, e2eV4["a"]+":7", false)},
+		{"udp STUN " + ulSTUN, udp(1, ulSTUN, true)},
+		{"icmp a", icmp(e2eV4["a"])},
+		{"icmp hub", icmp(e2eCtl)},
+	}
+	responders := map[string]netns.NsHandle{"icmp a": l.ns["a"], "icmp hub": l.hub}
+	refusedBefore := map[string]uint64{}
+	for name, ns := range responders {
+		refusedBefore[name] = icmpOutErrors(t, ns)
+	}
+	results := map[string]*ulProbeResult{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	end := time.Now().Add(d)
+	for _, target := range targets {
+		result := &ulProbeResult{}
+		results[target.name] = result
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(200 * time.Millisecond)
+			defer ticker.Stop()
+			for attempt := 0; time.Now().Before(end); attempt++ {
+				err := target.probe(attempt)
+				mu.Lock()
+				result.sent++
+				if err != nil {
+					result.failed++
+					if len(result.errors) < 5 {
+						result.errors = append(result.errors, time.Now().Format("15:04:05.000")+" "+err.Error())
+					}
+				}
+				mu.Unlock()
+				<-ticker.C
+			}
+		}()
+	}
+	wg.Wait()
+	for name, ns := range responders {
+		results[name].refused = icmpOutErrors(t, ns) - refusedBefore[name]
+	}
+	return results
+}
+
+// checkProbes fails the test for any probe of results that failed, but for
+// ICMP echoes its responder's kernel could not answer (see refused).
+func checkProbes(t *testing.T, results map[string]*ulProbeResult) {
+	t.Helper()
+	names := slices.Sorted(maps.Keys(results))
+	for _, name := range names {
+		r := results[name]
+		t.Logf("%-28s sent %4d failed %d (replies the responder's kernel could not send: %d) %v", name, r.sent, r.failed, r.refused, r.errors)
+		if r.sent < int(ulProbing/time.Second) || uint64(r.failed) > r.refused {
+			t.Errorf("%s: %d of %d probes failed, %d of them unanswered by the responder's kernel: %v", name, r.failed, r.sent, r.refused, r.errors)
+		}
+	}
+}
+
+// countInto counts, in node n, the packets its host sends into its GraphNet
+// interface that match each nft expression of matches.
+func (l *underlayLab) countInto(t *testing.T, n string, matches map[string]string) (read func() map[string]uint64) {
+	t.Helper()
+	_, tun, err := l.tunOf(n, map[string]string{"a": ulOverlayA, "b": ulOverlayB}[n])
+	e2eMust(t, err)
+	l.inNS(t, n, "nft", "add", "table", "inet", "gnprobe")
+	l.inNS(t, n, "nft", "add chain inet gnprobe out { type filter hook output priority 0; }")
+	for name, match := range matches {
+		l.inNS(t, n, "nft", fmt.Sprintf("add rule inet gnprobe out oifname %q %s counter comment %q", tun, match, name))
+	}
+	t.Cleanup(func() {
+		_ = e2eInNS(l.ns[n], func() error { return exec.Command("nft", "delete", "table", "inet", "gnprobe").Run() })
+	})
+	return func() map[string]uint64 {
+		counts := map[string]uint64{}
+		for _, line := range strings.Split(l.inNS(t, n, "nft", "list", "chain", "inet", "gnprobe", "out"), "\n") {
+			fields := strings.Fields(line)
+			for i := range fields {
+				if fields[i] == "packets" && i+1 < len(fields) {
+					for name := range matches {
+						if strings.Contains(line, `comment "`+name+`"`) {
+							counts[name], _ = strconv.ParseUint(fields[i+1], 10, 64)
+						}
+					}
+				}
+			}
+		}
+		return counts
+	}
+}
+
+// noLoopDrops fails the test for any packet a or b dropped as a loop, and
+// any routing loop event of b.
+func (l *underlayLab) noLoopDrops(t *testing.T) {
+	t.Helper()
+	for _, n := range []string{"a", "b"} {
+		for _, reason := range []string{model.LoopOwnExit, model.LoopAgentTraffic} {
+			if dropped := l.loopDrops(t, n, reason); dropped != 0 {
+				t.Errorf("%s dropped %d packets as %s", n, dropped, reason)
+			}
+		}
+	}
+	if events := l.loopEvents(t, "b"); len(events) != 0 {
+		t.Errorf("routing loop events of b: %+v", events)
+	}
+}
+
+// Without --fwmark or --bind-interface no packet is checked as a loop: b's
+// rules send user traffic, from source ports of its own, into its GraphNet
+// interface, to a, its Link peer, and to the hub, its controller and STUN
+// server, on other ports and on the very ports its Agent uses; and they send
+// the Agent's own STUN requests there too. For a minute every probe is
+// answered, and nothing is counted as a loop.
+func TestUnderlayNoLoopGuardWithoutMark(t *testing.T) {
 	l := newUnderlayLab(t, map[string][]string{"a": {"--fwmark", ulMark}})
+	serveEcho(t, l.ns["a"], e2eV4["a"]+":22")
+	serveEcho(t, l.ns["a"], e2eV4["a"]+":7")
+	serveEcho(t, l.hub, e2eCtl+":22")
+	_, tun, err := l.tunOf("b", ulOverlayB)
+	e2eMust(t, err)
+	l.inNS(t, "b", "ip", "route", "add", "default", "dev", tun, "table", ulTable)
+	for _, rule := range [][]string{
+		{"sport", ulUserPorts},
+		{"ipproto", "icmp"},
+		{"ipproto", "udp", "dport", strconv.Itoa(3478)},
+	} {
+		l.inNS(t, "b", append(append([]string{"ip", "rule", "add"}, rule...), "table", ulTable)...)
+	}
+	for _, check := range []struct{ route, want string }{
+		{l.inNS(t, "b", "ip", "route", "get", e2eV4["a"], "ipproto", "tcp", "sport", "30000", "dport", "22"), "dev " + tun},
+		{l.inNS(t, "b", "ip", "route", "get", e2eV4["a"], "ipproto", "tcp", "dport", strconv.Itoa(e2ePort)), "dev eth0"},
+		{l.inNS(t, "b", "ip", "route", "get", e2eCtl, "ipproto", "udp", "sport", strconv.Itoa(e2ePort), "dport", "3478"), "dev " + tun},
+	} {
+		if !strings.Contains(check.route, check.want) {
+			t.Fatalf("the host's rules route %q, want %s", check.route, check.want)
+		}
+	}
+	read := l.countInto(t, "b", map[string]string{
+		"user":       "meta l4proto { tcp, udp } th sport " + ulUserPorts,
+		"agent stun": fmt.Sprintf("udp sport %d udp dport 3478", e2ePort),
+	})
+	results := l.probeUserTraffic(t, "b", ulProbing)
+	counts := read()
+	t.Logf("packets into b's interface: %v", counts)
+	checkProbes(t, results)
+	if counts["user"] == 0 {
+		t.Error("no user packet went into b's interface")
+	}
+	if counts["agent stun"] == 0 {
+		t.Error("none of the Agent's STUN requests went into b's interface")
+	}
+	l.noLoopDrops(t)
+	l.waitConnected(t, "both Agents connected")
+	l.waitLink(t, "the Link a-b up")
+}
+
+// With --fwmark and the README's rules, all of b's user traffic goes into
+// its GraphNet interface, to the addresses and ports its Agent uses too, from
+// other source ports: for a minute every probe is answered, and nothing is
+// counted as a loop.
+func TestUnderlayLoopGuardKeepsUserTraffic(t *testing.T) {
+	l := newUnderlayLab(t, map[string][]string{"a": {"--fwmark", ulMark}, "b": {"--fwmark", ulMark}})
+	serveEcho(t, l.ns["a"], e2eV4["a"]+":22")
+	serveEcho(t, l.ns["a"], e2eV4["a"]+":7")
+	serveEcho(t, l.hub, e2eCtl+":22")
+	l.routeIntoTUN(t, "b")
+	read := l.countInto(t, "b", map[string]string{
+		"user":  "meta l4proto { tcp, udp } th sport " + ulUserPorts,
+		"agent": "meta mark " + ulMark,
+	})
+	results := l.probeUserTraffic(t, "b", ulProbing)
+	counts := read()
+	t.Logf("packets into b's interface: %v", counts)
+	checkProbes(t, results)
+	if counts["user"] == 0 {
+		t.Error("no user packet went into b's interface")
+	}
+	if counts["agent"] != 0 {
+		t.Errorf("%d of the Agent's marked packets went into b's interface", counts["agent"])
+	}
+	l.noLoopDrops(t)
+	l.waitConnected(t, "both Agents connected")
+	l.waitLink(t, "the Link a-b up")
+}
+
+// With --fwmark, a rule that sends the marked packets too into b's GraphNet
+// interface routes the Agent's own traffic there. The Agent drops it as its
+// own traffic, once each: the interface takes a bounded number of packets
+// and the Agent little CPU, and one event says what happened.
+func TestUnderlayLoopGuardDropsAgentTraffic(t *testing.T) {
+	l := newUnderlayLab(t, map[string][]string{"a": {"--fwmark", ulMark}, "b": {"--fwmark", ulMark}})
+	_, tun, err := l.tunOf("b", ulOverlayB)
+	e2eMust(t, err)
 	packets, cpu := l.tunPackets(t, "b"), l.cpu(t, "b")
-	undo := l.routeIntoTUN(t, "b")
+	for _, family := range [][]string{{"ip"}, {"ip", "-6"}} {
+		l.inNS(t, "b", append(slices.Clone(family), "route", "add", "default", "dev", tun, "table", ulTable)...)
+		l.inNS(t, "b", append(slices.Clone(family), "rule", "add", "fwmark", ulMark, "table", ulTable)...)
+	}
 	time.Sleep(ulWindow)
-	undo()
+	for _, family := range [][]string{{"ip"}, {"ip", "-6"}} {
+		l.inNS(t, "b", append(slices.Clone(family), "rule", "del", "fwmark", ulMark, "table", ulTable)...)
+		l.inNS(t, "b", append(slices.Clone(family), "route", "flush", "table", ulTable)...)
+	}
 	packets, cpu = l.tunPackets(t, "b")-packets, l.cpu(t, "b")-cpu
 	t.Logf("in %s with its own traffic routed into the interface, b read %d packets from it and used %s of CPU", ulWindow, packets, cpu)
 	if packets > 600 || cpu > 600*time.Millisecond {
